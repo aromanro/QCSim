@@ -275,13 +275,13 @@ template <class VectorClass = Eigen::VectorXcd, class MatrixClass = Eigen::Matri
 
     // Apply a dense map on up to three index bits and return the squared norm of the resulting state.
     // The map pass sums |amplitude|^2 in a fixed order independent of the thread count. If individual
-    // squares may have underflowed, check the output in fixed blocks and scale the nonzero blocks.
-    template <unsigned Bits>
+    // squares may have underflowed and the output is occupied, recompute the norm in scaled blocks.
+    template <unsigned Bits, bool PreserveBranchWeightOrder = false>
     static inline double ApplyLocalMapNorm(VectorClass &state, const std::complex<double> *matrix,
                                            const std::array<size_t, Bits> &bits, size_t count, bool parallel)
     {
-        return parallel ? LocalMapNorm<Bits, true>(state, matrix, bits, count)
-                        : LocalMapNorm<Bits, false>(state, matrix, bits, count);
+        return parallel ? LocalMapNorm<Bits, true>(state, matrix, bits, count, PreserveBranchWeightOrder)
+                        : LocalMapNorm<Bits, false>(state, matrix, bits, count, PreserveBranchWeightOrder);
     }
 
     // Compatibility entry points. The state is always updated in place.
@@ -1416,6 +1416,31 @@ template <class VectorClass = Eigen::VectorXcd, class MatrixClass = Eigen::Matri
         return true;
     }
 
+    template <bool Real, size_t Dim>
+    static EIGEN_STRONG_INLINE void PreparePairedDenseRows(const std::complex<double> *matrix,
+                                                           const std::array<size_t, Dim> &offsets,
+                                                           std::array<size_t, Dim / 2> &outputOffsets,
+                                                           __m256d (&re)[Dim / 2][Dim], __m256d (&im)[Dim / 2][Dim])
+    {
+        size_t lowBit = 1;
+        while (!(offsets[lowBit] & 1))
+            lowBit <<= 1;
+        const size_t lowMask = lowBit - 1;
+        for (size_t pair = 0; pair < Dim / 2; ++pair)
+        {
+            // Insert a zero at the logical index bit that represents physical qubit zero.
+            const size_t row = (pair & lowMask) | ((pair & ~lowMask) << 1);
+            outputOffsets[pair] = offsets[row];
+            for (size_t col = 0; col < Dim; ++col)
+            {
+                const auto a = matrix[row * Dim + col], b = matrix[(row | lowBit) * Dim + col];
+                re[pair][col] = _mm256_set_pd(b.real(), b.real(), a.real(), a.real());
+                if constexpr (!Real)
+                    im[pair][col] = _mm256_set_pd(b.imag(), -b.imag(), a.imag(), -a.imag());
+            }
+        }
+    }
+
     // With index bit zero targeted, two consecutive outputs share an AVX register.
     // Broadcast each input to both halves so both rows sum columns in matrix order.
     // Reordering a row can erase a small residual or overflow an otherwise finite sum.
@@ -1425,25 +1450,9 @@ template <class VectorClass = Eigen::VectorXcd, class MatrixClass = Eigen::Matri
                                                           size_t targets, ControlMasks controls, size_t count)
     {
         constexpr size_t dim = size_t{1} << Bits;
-        size_t lowBit = 1;
-        while (!(offsets[lowBit] & 1))
-            lowBit <<= 1;
         std::array<size_t, dim / 2> outputOffsets;
         __m256d re[dim / 2][dim], im[dim / 2][dim];
-        for (size_t pair = 0, row = 0; row < dim; ++row)
-        {
-            if (row & lowBit)
-                continue;
-            outputOffsets[pair] = offsets[row];
-            for (size_t col = 0; col < dim; ++col)
-            {
-                const auto a = matrix[row * dim + col], b = matrix[(row | lowBit) * dim + col];
-                re[pair][col] = _mm256_set_pd(b.real(), b.real(), a.real(), a.real());
-                if constexpr (!Real)
-                    im[pair][col] = _mm256_set_pd(b.imag(), -b.imag(), a.imag(), -a.imag());
-            }
-            ++pair;
-        }
+        PreparePairedDenseRows<Real>(matrix, offsets, outputOffsets, re, im);
         ForEachSelected<Parallel>(count, targets | controls.zeros, controls.ones, [&](size_t base) {
             constexpr size_t size = size_t{1} << Bits;
             __m256d input[size], swapped[size];
@@ -2045,6 +2054,59 @@ template <class VectorClass = Eigen::VectorXcd, class MatrixClass = Eigen::Matri
     }
 #endif
 
+#ifdef QCSIM_AVX2
+    template <unsigned Bits, bool Parallel, bool Real>
+    static EIGEN_DONT_INLINE void PairedLocalMapNormBlocks(const Amplitudes &state, const std::complex<double> *matrix,
+                                                           const std::array<size_t, size_t{1} << Bits> &offsets,
+                                                           const IndexPlan &plan, size_t blockSize, size_t blocks,
+                                                           int threads, MapNormBlock *partial)
+    {
+        constexpr size_t dim = size_t{1} << Bits;
+        std::array<size_t, dim / 2> outputOffsets;
+        __m256d re[dim / 2][dim], im[dim / 2][dim];
+        PreparePairedDenseRows<Real>(matrix, offsets, outputOffsets, re, im);
+        ForEachTile<Parallel>(threads, blocks, [&](size_t block) {
+            __m256d norm = _mm256_setzero_pd(), components = _mm256_setzero_pd();
+            for (size_t i = block * blockSize; i < (block + 1) * blockSize; ++i)
+            {
+                const size_t base = plan.template Expand<Bits>(i);
+                constexpr size_t size = size_t{1} << Bits;
+                __m256d input[size], swapped[size];
+                for (size_t col = 0; col < size; ++col)
+                {
+                    input[col] = _mm256_broadcast_pd(reinterpret_cast<const __m128d *>(&state(base | offsets[col])));
+                    if constexpr (!Real)
+                        swapped[col] = _mm256_permute_pd(input[col], 5);
+                }
+                for (size_t pair = 0; pair < size / 2; ++pair)
+                {
+                    __m256d sum = _mm256_setzero_pd();
+                    for (size_t col = 0; col < size; ++col)
+                    {
+                        __m256d term = _mm256_mul_pd(re[pair][col], input[col]);
+                        if constexpr (!Real)
+                        {
+#if defined(__FMA__) && defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 12
+                            // The SSE2 dot rounds the real product before adding the imaginary product.
+                            // Contracting the other product can turn a finite cancellation into an infinity.
+                            term = __builtin_assoc_barrier(term);
+#endif
+                            term = _mm256_add_pd(term, _mm256_mul_pd(im[pair][col], swapped[col]));
+                        }
+                        sum = _mm256_add_pd(sum, term);
+                    }
+                    _mm256_storeu_pd(reinterpret_cast<double *>(&state(base | outputOffsets[pair])), sum);
+                    norm = _mm256_add_pd(norm, _mm256_mul_pd(sum, sum));
+                    components = _mm256_or_pd(components, sum);
+                }
+            }
+            alignas(32) double lanes[4];
+            _mm256_store_pd(lanes, norm);
+            partial[block] = {(lanes[0] + lanes[1]) + (lanes[2] + lanes[3]), HasNonzeroComponent(components)};
+        });
+    }
+#endif
+
     // Recover a small positive norm using a fixed physical order even when individual squares underflow.
     template <bool Parallel>
     static EIGEN_DONT_INLINE double SmallMapSquaredNorm(const Amplitudes &state, size_t count, size_t blocks,
@@ -2073,7 +2135,8 @@ template <class VectorClass = Eigen::VectorXcd, class MatrixClass = Eigen::Matri
     // input of a block of amplitudes is read before any output is written.
     template <unsigned Bits, bool Parallel>
     static inline double LocalMapNorm(VectorClass &vector, const std::complex<double> *matrix,
-                                      const std::array<size_t, Bits> &bits, size_t count)
+                                      const std::array<size_t, Bits> &bits, size_t count,
+                                      [[maybe_unused]] bool preserveBranchWeightOrder)
     {
         static_assert(Bits >= 1 && Bits <= 3, "A local map with its norm acts on one to three index bits");
         constexpr size_t dimension = size_t{1} << Bits;
@@ -2125,8 +2188,27 @@ template <class VectorClass = Eigen::VectorXcd, class MatrixClass = Eigen::Matri
             };
             if constexpr (Amplitudes::contiguous)
             {
-                // Without a target on index bit 0 the same amplitude of two consecutive blocks is adjacent, so one
-                // 256 bit vector holds both. A run of such indices is expanded once.
+                // Exceptional Kraus weights use the original two-lane accumulation at sampling boundaries.
+                if ((targets & 1) && !preserveBranchWeightOrder)
+                {
+                    if (std::all_of(matrix, matrix + dimension * dimension,
+                                    [](auto value) { return value.imag() == 0.; }))
+                    {
+                        PairedLocalMapNormBlocks<Bits, Parallel, true>(state, matrix, offsets, plan, blockSize, blocks,
+                                                                       threads, partial);
+                        return total();
+                    }
+                    // Retain the SSE2 complex dot when the compiler may reassociate these products.
+#if !defined(_M_FP_CONTRACT) && !defined(_M_FP_FAST) && !defined(__FAST_MATH__) &&                                     \
+    !(defined(_MSC_VER) && defined(__clang__)) &&                                                                      \
+    (!defined(__FMA__) || (defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 12))
+                    PairedLocalMapNormBlocks<Bits, Parallel, false>(state, matrix, offsets, plan, blockSize, blocks,
+                                                                    threads, partial);
+                    return total();
+#endif
+                }
+                // With bit 0 free, consecutive groups supply adjacent inputs. Each input column
+                // contributes to all rows before advancing to the next column in the matrix.
                 const size_t run = std::min(plan.tileSize, blockSize);
                 if (plan.strideShift == 0 && run >= 2)
                 {
@@ -2136,8 +2218,8 @@ template <class VectorClass = Eigen::VectorXcd, class MatrixClass = Eigen::Matri
                         for (size_t c = 0; c < dimension; ++c)
                         {
                             const std::complex<double> value = matrix[r * dimension + c];
-                            re[r][c] = _mm256_set1_pd(value.real());
-                            im[r][c] = _mm256_set_pd(value.imag(), -value.imag(), value.imag(), -value.imag());
+                            re[c][r] = _mm256_set1_pd(value.real());
+                            im[c][r] = _mm256_set_pd(value.imag(), -value.imag(), value.imag(), -value.imag());
                             real &= value.imag() == 0.;
                         }
                     applyBlocks(real, [&](auto realCoefficients, size_t block) {
@@ -2147,27 +2229,68 @@ template <class VectorClass = Eigen::VectorXcd, class MatrixClass = Eigen::Matri
                         for (size_t i = block * blockSize; i < (block + 1) * blockSize; i += run)
                         {
                             const size_t first = plan.template Expand<Bits>(i);
+                            std::array<Scalar *, dim> columns;
+                            for (size_t c = 0; c < dim; ++c)
+                                columns[c] = &state(first | offsets[c]);
+                            // Four complex rows fit eight independent sums for two AVX vectors. Reuse each
+                            // coefficient across both, then accumulate their norms in the original order.
+                            if constexpr (Bits == 2 && !decltype(realCoefficients)::value)
+                            {
+                                if (run % 4 == 0)
+                                {
+                                    for (size_t k = 0; k < run; k += 4)
+                                    {
+                                        __m256d acc[2][dim]{};
+                                        for (size_t c = 0; c < dim; ++c)
+                                        {
+                                            const __m256d x =
+                                                _mm256_loadu_pd(reinterpret_cast<const double *>(columns[c] + k));
+                                            const __m256d y =
+                                                _mm256_loadu_pd(reinterpret_cast<const double *>(columns[c] + k + 2));
+                                            const __m256d sx = _mm256_permute_pd(x, 5);
+                                            const __m256d sy = _mm256_permute_pd(y, 5);
+                                            for (size_t r = 0; r < dim; ++r)
+                                            {
+                                                const __m256d cr = re[c][r], ci = im[c][r];
+                                                acc[0][r] = AddProduct(acc[0][r], cr, ci, x, sx);
+                                                acc[1][r] = AddProduct(acc[1][r], cr, ci, y, sy);
+                                            }
+                                        }
+                                        for (size_t j = 0; j < 2; ++j)
+                                            for (size_t r = 0; r < dim; ++r)
+                                            {
+                                                const __m256d v = acc[j][r];
+                                                _mm256_storeu_pd(reinterpret_cast<double *>(columns[r] + k + 2 * j), v);
+                                                norm = _mm256_add_pd(norm, _mm256_mul_pd(v, v));
+                                                components = _mm256_or_pd(components, v);
+                                            }
+                                    }
+                                    continue;
+                                }
+                            }
                             for (size_t k = 0; k < run; k += 2)
                             {
-                                const size_t base = first + k;
-                                __m256d v[dim], swapped[dim];
+                                __m256d acc[dim];
+                                for (size_t r = 0; r < dim; ++r)
+                                    acc[r] = _mm256_setzero_pd();
                                 for (size_t c = 0; c < dim; ++c)
                                 {
-                                    v[c] = _mm256_loadu_pd(reinterpret_cast<const double *>(&state(base | offsets[c])));
-                                    if constexpr (!decltype(realCoefficients)::value)
-                                        swapped[c] = _mm256_permute_pd(v[c], 5);
+                                    const __m256d v = _mm256_loadu_pd(reinterpret_cast<const double *>(columns[c] + k));
+                                    if constexpr (decltype(realCoefficients)::value)
+                                        for (size_t r = 0; r < dim; ++r)
+                                            acc[r] = MultiplyAdd(re[c][r], v, acc[r]);
+                                    else
+                                    {
+                                        const __m256d swapped = _mm256_permute_pd(v, 5);
+                                        for (size_t r = 0; r < dim; ++r)
+                                            acc[r] = AddProduct(acc[r], re[c][r], im[c][r], v, swapped);
+                                    }
                                 }
                                 for (size_t r = 0; r < dim; ++r)
                                 {
-                                    __m256d acc = _mm256_setzero_pd();
-                                    for (size_t c = 0; c < dim; ++c)
-                                        if constexpr (decltype(realCoefficients)::value)
-                                            acc = MultiplyAdd(re[r][c], v[c], acc);
-                                        else
-                                            acc = AddProduct(acc, re[r][c], im[r][c], v[c], swapped[c]);
-                                    _mm256_storeu_pd(reinterpret_cast<double *>(&state(base | offsets[r])), acc);
-                                    norm = _mm256_add_pd(norm, _mm256_mul_pd(acc, acc));
-                                    components = _mm256_or_pd(components, acc);
+                                    _mm256_storeu_pd(reinterpret_cast<double *>(columns[r] + k), acc[r]);
+                                    norm = _mm256_add_pd(norm, _mm256_mul_pd(acc[r], acc[r]));
+                                    components = _mm256_or_pd(components, acc[r]);
                                 }
                             }
                         }

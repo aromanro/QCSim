@@ -872,6 +872,58 @@ static bool StatevectorKrausTrajectoryTest()
         }
     }
 
+    // Rows sharing physical bit zero must still accumulate in matrix-column order.
+    // Reordering the first row can overflow, and reordering the second can lose its unit residual.
+    {
+        std::array<size_t, 3> bits{1, 2, 4};
+        const double huge = std::numeric_limits<double>::max();
+        do
+        {
+            for (const auto phase : {std::complex<double>{1., 0.}, std::complex<double>{0., 1.}})
+            {
+                std::array<std::complex<double>, 64> map{};
+                map[0] = map[2] = map[4 * 8] = phase * huge;
+                map[1] = map[3] = map[4 * 8 + 1] = -map[0];
+                map[4 * 8 + 2] = phase;
+                Eigen::VectorXcd state = Eigen::VectorXcd::Ones(8);
+                const double weight =
+                    QC::QubitRegisterCalculator<>::ApplyLocalMapNorm<3>(state, map.data(), bits, 8, false);
+                if (weight != 1. || state[bits[2]] != phase || (state.array() != std::complex<double>{}).count() != 1)
+                {
+                    std::cout << "A local map changed its column order when pairing output rows" << std::endl;
+                    return false;
+                }
+            }
+        } while (std::next_permutation(bits.begin(), bits.end()));
+    }
+
+#ifdef QCSIM_AVX2
+    // Changing which part of a complex multiply is rounded before addition can turn a
+    // finite component into infinity, even when both parts of the coefficient are bounded by one.
+    {
+        const std::complex<double> coefficient{0x1.b1b0761b0da3ap-1, -0x1.b203c202749cep-1};
+        const std::complex<double> input{0x1.888e6987fd31ep+1023, 0x1.a778d55081b74p+1022};
+        using Strided = Eigen::Map<Eigen::VectorXcd, 0, Eigen::InnerStride<2>>;
+        for (bool swap : {false, true})
+        {
+            std::array<std::complex<double>, 4> map{};
+            map[0] = swap ? std::complex<double>{-coefficient.imag(), -coefficient.real()} : coefficient;
+            Eigen::VectorXcd state = Eigen::VectorXcd::Zero(2), padded(4);
+            state[0] = swap ? std::complex<double>{input.imag(), input.real()} : input;
+            Strided reference(padded.data(), 2);
+            reference = state;
+            const double expected =
+                QC::QubitRegisterCalculator<Strided>::ApplyLocalMapNorm<1>(reference, map.data(), {1}, 2, false);
+            const double actual = QC::QubitRegisterCalculator<>::ApplyLocalMapNorm<1>(state, map.data(), {1}, 2, false);
+            if (actual != expected || state[0] != reference[0])
+            {
+                std::cout << "Paired output rows changed complex multiplication near overflow" << std::endl;
+                return false;
+            }
+        }
+    }
+#endif
+
     std::mt19937_64 random(0xC0FFEEULL);
     std::normal_distribution<double> normal;
     const auto randomState = [&](size_t nrQubits) {

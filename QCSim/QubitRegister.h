@@ -1042,8 +1042,9 @@ class QubitRegister : public QubitRegisterCalculator<VectorClass, MatrixClass>,
                     diagonal += std::norm(z) * populations[c];
                 }
             image = scaled;
-            const double weight = BaseClass::template ApplyLocalMapNorm<Qubits>(image, coefficients.data(), bits,
-                                                                                NrBasisStates, UseMultithreading());
+            // The exact cumulative comparison below depends on the rounding order of each weight.
+            const double weight = BaseClass::template ApplyLocalMapNorm<Qubits, true>(
+                image, coefficients.data(), bits, NrBasisStates, UseMultithreading());
             if (weight <= 0. || weight < (AmplitudeRounding * AmplitudeRounding * dimension) * diagonal)
                 continue;
             w.significand = static_cast<std::uint64_t>(std::ldexp(std::frexp(weight, &w.exponent), precision));
