@@ -22,6 +22,7 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 // A density-matrix quantum computing simulator.
@@ -53,6 +54,15 @@ class DensityMatrix : public StructuredGateOperations<DensityMatrix<VectorClass,
     using FlatVector = Eigen::Matrix<Scalar, Eigen::Dynamic, 1>;
     using FlatView = Eigen::Map<FlatVector>;
     using FlatCalculator = QubitRegisterCalculator<FlatView, MatrixClass>;
+
+    // A one- or two-qubit local channel with the same indexing as ApplySuperoperator.
+    struct AppliedSuperoperator
+    {
+        MatrixClass matrix;
+        size_t qubit;
+        size_t secondQubit = 0;
+    };
+    using Operation = std::variant<Gates::AppliedGate<MatrixClass>, AppliedSuperoperator>;
 
     // An immutable probability snapshot. It stays valid after the simulator changes;
     // callers explicitly prepare a new snapshot when they want the new distribution.
@@ -377,10 +387,7 @@ class DensityMatrix : public StructuredGateOperations<DensityMatrix<VectorClass,
                 ApplyDensityDiagonal<3>(U, qubits);
             return;
         }
-        if (gateQubits == 1 &&
-            NrQubits >= (structure.kind == Gates::GateStructure::Kind::Antidiagonal ? AntidiagonalSuperoperatorQubits
-                                                                                    : OneQubitSuperoperatorQubits) &&
-            ApplyOneQubitGateSuperoperator(U, qubit))
+        if (UseOneQubitSuperoperator(gateQubits, structure) && ApplyOneQubitGateSuperoperator(U, qubit))
             return;
         const MatrixClass Uconj = U.conjugate(); // only the small operator
         ApplyGateToBuffer(U, structure, gateQubits, qubit, controllingQubit1, controllingQubit2, true);
@@ -422,8 +429,13 @@ class DensityMatrix : public StructuredGateOperations<DensityMatrix<VectorClass,
 
     void ApplyGates(const std::vector<Gates::AppliedGate<MatrixClass>> &gates)
     {
-        for (const auto &gate : gates)
-            ApplyGate(gate);
+        ApplyBatch(gates);
+    }
+
+    // Measurements, observations and conditionals are performed between synchronous batches.
+    void ApplyOperations(const std::vector<Operation> &operations)
+    {
+        ApplyBatch(operations);
     }
 
     void ApplyStructuredGate(const Gates::StructuredGate &gate)
@@ -662,13 +674,7 @@ class DensityMatrix : public StructuredGateOperations<DensityMatrix<VectorClass,
     // one map; ApplyChannel is the one that validates Kraus operators.
     void ApplySuperoperator(const MatrixClass &superoperator, size_t qubit, size_t controllingQubit1 = 0)
     {
-        const size_t gateQubits = superoperator.rows() == 4 ? 1 : superoperator.rows() == 16 ? 2 : 0;
-        if (gateQubits == 0 || superoperator.cols() != superoperator.rows())
-            throw std::invalid_argument("A superoperator must be a 4x4 (one qubit) or 16x16 (two qubits) matrix");
-        if (!superoperator.allFinite())
-            throw std::invalid_argument("A superoperator must contain only finite values");
-        ValidateQubits(gateQubits, qubit, controllingQubit1, 0);
-
+        const size_t gateQubits = ValidateSuperoperator(superoperator, qubit, controllingQubit1);
         const size_t blockSize = static_cast<size_t>(superoperator.rows());
         std::array<std::complex<double>, 256> coefficients{};
         for (size_t output = 0; output < blockSize; ++output)
@@ -1180,6 +1186,147 @@ class DensityMatrix : public StructuredGateOperations<DensityMatrix<VectorClass,
         return qubits;
     }
 
+    size_t ValidateSuperoperator(const MatrixClass &superoperator, size_t qubit, size_t controllingQubit1) const
+    {
+        const size_t gateQubits = superoperator.rows() == 4 ? 1 : superoperator.rows() == 16 ? 2 : 0;
+        if (gateQubits == 0 || superoperator.cols() != superoperator.rows())
+            throw std::invalid_argument("A superoperator must be a 4x4 (one qubit) or 16x16 (two qubits) matrix");
+        if (!superoperator.allFinite())
+            throw std::invalid_argument("A superoperator must contain only finite values");
+        ValidateQubits(gateQubits, qubit, controllingQubit1, 0);
+        return gateQubits;
+    }
+
+    bool UseOneQubitSuperoperator(size_t arity, const Gates::GateStructure &structure) const
+    {
+        return arity == 1 &&
+               NrQubits >= (structure.kind == Gates::GateStructure::Kind::Antidiagonal ? AntidiagonalSuperoperatorQubits
+                                                                                       : OneQubitSuperoperatorQubits);
+    }
+
+    using GateBatch = detail::DenseGateBatch<MatrixClass>;
+
+    std::array<size_t, 3> GateBits(const std::array<size_t, 3> &qubits, unsigned arity, bool ket) const
+    {
+        const size_t shift = (ket == bool(MatrixClass::IsRowMajor)) ? NrQubits : 0;
+        std::array<size_t, 3> bits{};
+        for (unsigned k = 0; k < arity; ++k)
+            bits[k] = size_t{1} << (qubits[k] + shift);
+        return bits;
+    }
+
+    void QueueOperation(GateBatch &batch, const Gates::AppliedGate<MatrixClass> &gate)
+    {
+        if (gate.getCompactPayload())
+        {
+            batch.Flush();
+            ApplyGate(gate);
+            return;
+        }
+        const std::array<size_t, 3> qubits{gate.getQubit1(), gate.getQubit2(), gate.getQubit3()};
+        const auto arity = static_cast<unsigned>(ValidateGateAndQubits(gate, qubits[0], qubits[1], qubits[2]));
+        const auto ket = GateBits(qubits, arity, true), bra = GateBits(qubits, arity, false);
+        const auto structure = gate.getStructure();
+        const auto &matrix = gate.getRawOperatorMatrix();
+        if (structure.kind == Gates::GateStructure::Kind::Diagonal)
+        {
+            // Match the ordinary density kernel's multiplication order, including exact identity entries.
+            auto diagonal = std::make_unique<Gates::StructuredGate>();
+            for (unsigned k = 0; k < arity; ++k)
+                diagonal->qubits.push_back(Clifford::detail::TrailingZero(ket[k]));
+            for (unsigned k = 0; k < arity; ++k)
+                diagonal->qubits.push_back(Clifford::detail::TrailingZero(bra[k]));
+            const auto dimension = matrix.rows();
+            for (Eigen::Index c = 0; c < dimension; ++c)
+                for (Eigen::Index r = 0; r < dimension; ++r)
+                {
+                    const auto factor = matrix(r, r) * std::conj(matrix(c, c));
+                    if (!std::isfinite(factor.real()) || !std::isfinite(factor.imag()))
+                    {
+                        batch.Flush();
+                        ApplyGate(gate);
+                        return;
+                    }
+                    diagonal->diagonal.push_back(factor);
+                }
+            batch.AddDiagonal(std::move(diagonal));
+            return;
+        }
+        if (UseOneQubitSuperoperator(arity, structure))
+        {
+            std::array<std::complex<double>, 16> coefficients;
+            if (OneQubitSuperoperator(matrix, coefficients))
+            {
+                batch.AddMap({coefficients.begin(), coefficients.end()}, {ket[0], bra[0], 0, 0}, 1);
+                return;
+            }
+        }
+        // Make both owning matrices before either pass can flush. Adding the prepared passes and
+        // executing a tile use preallocated storage, so allocation failure cannot leave half a gate.
+        MatrixClass conjugate = matrix.conjugate();
+        batch.AddGate(matrix, structure, ket, arity);
+        batch.AddGate(std::move(conjugate), structure, bra, arity);
+    }
+
+    void ApplyImmediate(const AppliedSuperoperator &op)
+    {
+        ApplySuperoperator(op.matrix, op.qubit, op.secondQubit);
+    }
+
+    void ApplyImmediate(const Gates::AppliedGate<MatrixClass> &gate)
+    {
+        ApplyGate(gate);
+    }
+
+    void QueueOperation(GateBatch &batch, const AppliedSuperoperator &op)
+    {
+        const auto arity = static_cast<unsigned>(ValidateSuperoperator(op.matrix, op.qubit, op.secondQubit));
+        const std::array<size_t, 3> qubits{op.qubit, op.secondQubit, 0};
+        const auto ket = GateBits(qubits, arity, true), bra = GateBits(qubits, arity, false);
+        const std::array<size_t, 4> bits = arity == 1 ? std::array<size_t, 4>{ket[0], bra[0], 0, 0}
+                                                      : std::array<size_t, 4>{ket[0], ket[1], bra[0], bra[1]};
+        std::vector<std::complex<double>> coefficients;
+        coefficients.reserve(static_cast<size_t>(op.matrix.size()));
+        for (Eigen::Index row = 0; row < op.matrix.rows(); ++row)
+            for (Eigen::Index col = 0; col < op.matrix.cols(); ++col)
+                coefficients.emplace_back(op.matrix(row, col));
+        batch.AddMap(std::move(coefficients), bits, arity);
+    }
+
+    template <class Item> void ApplyBatch(const std::vector<Item> &operations)
+    {
+        const auto visit = [](const auto &fn, const Item &item) {
+            if constexpr (std::is_same_v<Item, Operation>)
+                std::visit(fn, item);
+            else
+                fn(item);
+        };
+        const size_t count = static_cast<size_t>(rho.size());
+        if constexpr (std::is_same_v<Scalar, std::complex<double>>)
+        {
+            if (GateBatch::Enabled(count, operations.size(), UseParallel(count)))
+            {
+                GateBatch batch(rho.data(), count);
+                for (const auto &op : operations)
+                {
+                    try
+                    {
+                        visit([&](const auto &item) { QueueOperation(batch, item); }, op);
+                    }
+                    catch (const std::invalid_argument &)
+                    {
+                        batch.Flush();
+                        throw;
+                    }
+                }
+                batch.Flush();
+                return;
+            }
+        }
+        for (const auto &op : operations)
+            visit([&](const auto &item) { ApplyImmediate(item); }, op);
+    }
+
     size_t ValidateGateAndQubits(const GateClass &gate, size_t qubit, size_t controllingQubit1,
                                  size_t controllingQubit2) const
     {
@@ -1449,9 +1596,8 @@ class DensityMatrix : public StructuredGateOperations<DensityMatrix<VectorClass,
     // 1e-200 it rounds to zero (and rho, scaled up by an earlier operator, loses what the two passes
     // keep). If a product of two nonzero entries is not finite, or its magnitude is not a normal
     // number, nothing is applied and false is returned, for the caller to use the two passes.
-    bool ApplyOneQubitGateSuperoperator(const MatrixClass &U, size_t qubit)
+    static bool OneQubitSuperoperator(const MatrixClass &U, std::array<std::complex<double>, 16> &coefficients)
     {
-        std::array<std::complex<double>, 16> coefficients;
         for (size_t output = 0; output < 4; ++output)
             for (size_t input = 0; input < 4; ++input)
             {
@@ -1464,6 +1610,14 @@ class DensityMatrix : public StructuredGateOperations<DensityMatrix<VectorClass,
                     return false;
                 coefficients[output * 4 + input] = value;
             }
+        return true;
+    }
+
+    bool ApplyOneQubitGateSuperoperator(const MatrixClass &U, size_t qubit)
+    {
+        std::array<std::complex<double>, 16> coefficients;
+        if (!OneQubitSuperoperator(U, coefficients))
+            return false;
         ApplyLocalSuperoperator<1>(coefficients.data(), {qubit, 0});
         return true;
     }
@@ -1543,10 +1697,7 @@ class DensityMatrix : public StructuredGateOperations<DensityMatrix<VectorClass,
     void ApplyGateToBuffer(const MatrixClass &matrix, const Gates::GateStructure &structure, size_t gateQubits,
                            size_t qubit, size_t qubit2, size_t qubit3, bool ket)
     {
-        const size_t shift = (ket == bool(MatrixClass::IsRowMajor)) ? NrQubits : 0;
-        const std::array<size_t, 3> bits{size_t{1} << (qubit + shift),
-                                         gateQubits > 1 ? size_t{1} << (qubit2 + shift) : 0,
-                                         gateQubits > 2 ? size_t{1} << (qubit3 + shift) : 0};
+        const auto bits = GateBits({qubit, qubit2, qubit3}, static_cast<unsigned>(gateQubits), ket);
         FlatView state(rho.data(), rho.size());
         FlatCalculator::ApplyGateInPlace(state, matrix, structure, bits, static_cast<unsigned>(gateQubits),
                                          static_cast<size_t>(rho.size()), UseParallel(static_cast<size_t>(rho.size())));

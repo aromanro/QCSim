@@ -1,6 +1,6 @@
 #pragma once
 
-#include "QubitRegisterCalculator.h"
+#include "DenseGateBatch.h"
 
 #include <cstdint>
 #include <iomanip>
@@ -456,15 +456,7 @@ class QubitRegister : public QubitRegisterCalculator<VectorClass, MatrixClass>,
     void ApplyGate(const GateClass &gate, size_t qubit, size_t controllingQubit1 = 0, size_t controllingQubit2 = 0)
     {
         const auto &matrix = gate.getRawOperatorMatrix();
-        const auto dimension = matrix.rows();
-        if (dimension != matrix.cols() || (dimension != 2 && dimension != 4 && dimension != 8))
-            throw std::invalid_argument("Statevector gates must have a 2x2, 4x4 or 8x8 operator matrix");
-        const size_t gateQubits = gate.getQubitsNumber();
-        const size_t matrixQubits = dimension == 2 ? 1 : (dimension == 4 ? 2 : 3);
-        if (gateQubits != matrixQubits)
-            throw std::invalid_argument("Gate arity does not match its operator matrix");
-
-        CheckQubits(gate, qubit, controllingQubit1, controllingQubit2, gateQubits);
+        const size_t gateQubits = ValidateDenseGate(gate, qubit, controllingQubit1, controllingQubit2);
 
 #define OPTIMIZED_TENSOR_PRODUCT 1
 #ifdef OPTIMIZED_TENSOR_PRODUCT
@@ -505,6 +497,41 @@ class QubitRegister : public QubitRegisterCalculator<VectorClass, MatrixClass>,
 
     void ApplyGates(const std::vector<Gates::AppliedGate<MatrixClass>> &gates)
     {
+        using Batch = detail::DenseGateBatch<MatrixClass>;
+        if constexpr (VectorClass::InnerStrideAtCompileTime == 1 &&
+                      std::is_same_v<typename VectorClass::Scalar, std::complex<double>> &&
+                      std::is_same_v<typename MatrixClass::Scalar, std::complex<double>>)
+        {
+            if (!recordGates && Batch::Enabled(NrBasisStates, gates.size(), UseMultithreading()))
+            {
+                Batch batch(registerStorage.data(), NrBasisStates);
+                for (const auto &gate : gates)
+                {
+                    if (gate.getCompactPayload())
+                    {
+                        batch.Flush();
+                        ApplyGate(gate);
+                        continue;
+                    }
+                    const auto q1 = gate.getQubit1(), q2 = gate.getQubit2(), q3 = gate.getQubit3();
+                    size_t arity;
+                    try
+                    {
+                        arity = ValidateDenseGate(gate, q1, q2, q3);
+                    }
+                    catch (const std::invalid_argument &)
+                    {
+                        batch.Flush();
+                        throw;
+                    }
+                    batch.AddGate(gate.getRawOperatorMatrix(), gate.getStructure(),
+                                  {size_t{1} << q1, arity > 1 ? size_t{1} << q2 : 0, arity > 2 ? size_t{1} << q3 : 0},
+                                  static_cast<unsigned>(arity));
+                }
+                batch.Flush();
+                return;
+            }
+        }
         for (const auto &gate : gates)
             ApplyGate(gate);
     }
@@ -1431,6 +1458,22 @@ class QubitRegister : public QubitRegisterCalculator<VectorClass, MatrixClass>,
             for (Eigen::Index col = 0; col < dimension; ++col)
                 result(row, col) = typename MatrixClass::Scalar(rho[static_cast<size_t>(row * dimension + col)]);
         return result;
+    }
+
+    size_t ValidateDenseGate(const GateClass &gate, size_t qubit, size_t controllingQubit1,
+                             size_t controllingQubit2) const
+    {
+        const auto &matrix = gate.getRawOperatorMatrix();
+        const auto dimension = matrix.rows();
+        if (dimension != matrix.cols() || (dimension != 2 && dimension != 4 && dimension != 8))
+            throw std::invalid_argument("Statevector gates must have a 2x2, 4x4 or 8x8 operator matrix");
+        const size_t gateQubits = gate.getQubitsNumber();
+        const size_t matrixQubits = dimension == 2 ? 1 : (dimension == 4 ? 2 : 3);
+        if (gateQubits != matrixQubits)
+            throw std::invalid_argument("Gate arity does not match its operator matrix");
+
+        CheckQubits(gate, qubit, controllingQubit1, controllingQubit2, gateQubits);
+        return gateQubits;
     }
 
     inline void CheckQubits(const GateClass & /*gate*/, size_t qubit, size_t controllingQubit1,
