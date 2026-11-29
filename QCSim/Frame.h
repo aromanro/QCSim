@@ -280,9 +280,9 @@ class CliffordBasisMap
     }
 
     // Scratch rows carry no state and are not copied.
-    CliffordBasisMap(const CliffordBasisMap &other)
-        : inverseX(other.inverseX), inverseZ(other.inverseZ), work(WorkRows, other.GetNrQubits())
+    CliffordBasisMap(const CliffordBasisMap &other) : work(WorkRows, other.GetNrQubits())
     {
+        Tableau::CloneInversePair(inverseX, inverseZ, other.inverseX, other.inverseZ);
     }
 
     CliffordBasisMap &operator=(const CliffordBasisMap &other)
@@ -292,8 +292,7 @@ class CliffordBasisMap
         // SaveState/RestoreState copy equal shapes without allocating.
         if (inverseX.HasSameShape(other.inverseX))
         {
-            inverseX.CopyFrom(other.inverseX);
-            inverseZ.CopyFrom(other.inverseZ);
+            Tableau::CopyInversePair(inverseX, inverseZ, other.inverseX, other.inverseZ);
         }
         else
         {
@@ -478,14 +477,18 @@ class CliffordBasisMap
     // pivot) with the pivot set to the outcome.
     void MeasureZ(size_t physicalQubit, size_t pivot, bool outcome, Word *label, bool multithreading) noexcept
     {
-        const auto measured = inverseZ[physicalQubit];
+        RelabelZ(ImageZ(physicalQubit), pivot, outcome, label);
+        RebaseZ(physicalQubit, pivot, multithreading);
+    }
+
+    static void RelabelZ(const Row &measured, size_t pivot, bool outcome, Word *label) noexcept
+    {
         const size_t pivotWord = pivot / BitsPerWord;
         const Word mask = Word(1) << (pivot % BitsPerWord);
         if (label[pivotWord] & mask)
             for (size_t word = 0; word < measured.Words(); ++word)
                 label[word] ^= measured.X.words[word];
         label[pivotWord] = outcome ? (label[pivotWord] | mask) : (label[pivotWord] & ~mask);
-        RebaseZ(physicalQubit, pivot, multithreading);
     }
 
     // Rebase only the map, with the same pivot. Component labels carry
@@ -493,7 +496,7 @@ class CliffordBasisMap
     // directly when post-measurement labels were built in the new basis.
     void RebaseZ(size_t physicalQubit, size_t pivot, bool multithreading) noexcept
     {
-        assert(inverseZ[physicalQubit].X[pivot]);
+        assert(std::as_const(inverseZ)[physicalQubit].X[pivot]);
         Map().CollapseZ(physicalQubit, pivot, false, work[MeasuredRow],
                         Clifford::detail::CollapseWorkers(GetNrQubits(), multithreading));
     }

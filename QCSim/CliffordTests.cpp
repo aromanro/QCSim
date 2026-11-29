@@ -399,6 +399,36 @@ bool CliffordPackedRegression()
     signedRows[0].CopyFrom(signedRows[1]);
     if (!CliffordCheck(signedRows[0] == signedRows[1], "Explicit row copy includes sign"))
         return false;
+    // A const image follows its logical observable across exchanged row handles. A
+    // retained writable image also keeps a stable address and the Hermitian-sign convention.
+    QC::Clifford::detail::PackedTableau x(257), z(257);
+    QC::Clifford::detail::InverseMap map(x, z);
+    map.SetIdentity();
+    const auto physicalX = std::as_const(x)[2];
+    auto writable = x[7];
+    auto *const writableWords = writable.X.words;
+    map.ApplyH(2);
+    if (!CliffordCheck(physicalX.Z[2] && !physicalX.X[2], "Held image follows H"))
+        return false;
+    map.ApplySwap(2, 256);
+    if (!CliffordCheck(physicalX.X[256] && !physicalX.Z[256], "Held image follows SWAP"))
+        return false;
+    map.ApplyS(7);
+    map.ApplyH(7);
+    if (!CliffordCheck(writable.X.words == writableWords && writable.Z[7] && !writable.X[7],
+                       "Writable image keeps its address during exchange"))
+        return false;
+    writableWords[1] ^= uint64_t(1) << 1;
+    writable.PhaseSign = true;
+    map.ApplyS(7);
+    QC::Clifford::detail::PackedTableau copy(x);
+    if (!CliffordCheck(copy == x && writable.X[7] && writable.X[65] && !writable.Z[7] && bool(writable.PhaseSign),
+                       "Ordered product reads an edited row"))
+        return false;
+    const auto copyBefore = copy;
+    map.SetIdentity();
+    if (!CliffordCheck(copy == copyBefore && !(copy == x), "Copied rows own their storage"))
+        return false;
     std::mt19937 rng(9173);
     for (size_t n : {0, 1, 2, 63, 64, 65, 127, 128, 129, 1025})
         for (unsigned repeat = 0; repeat < 128; ++repeat)

@@ -2475,7 +2475,7 @@ static double SequentialBasisStateProbability(const QC::ExtendedStabilizer &simu
 
 // Sampling must preserve the live and saved states and draw exactly what the
 // same shots of sequential measurements from a restored copy draw, both for
-// single basis states (affine support) and for superpositions (fallback).
+// single basis states (affine support) and for superpositions (prepared observables).
 static bool TestExtStabilizerSampling()
 {
     std::cout << "\nExtended Stabilizer sampling tests" << std::endl;
@@ -2483,10 +2483,12 @@ static bool TestExtStabilizerSampling()
     std::mt19937_64 rng(0x5A3D1E5ULL);
     std::mt19937 sampleGenerator(0x5A3D1E6U);
     size_t comparisons = 0, superpositions = 0, wide = 0;
-    for (size_t nrQubits : {1, 2, 5, 31, 64, 65, 130})
+    for (size_t nrQubits : {1, 2, 5, 31, 64, 65, 130, 257})
         for (int circuit = 0; circuit < 16; ++circuit)
         {
             QC::ExtendedStabilizer simulator(nrQubits);
+            if (circuit % 4 == 3)
+                simulator.SetApproximationPolicy(QC::ExtendedStabilizerApproximationPolicy::Approximate(1E-10, 8));
             size_t rotations = 0;
             for (size_t gate = 0; gate < 8 * nrQubits + 8; ++gate)
             {
