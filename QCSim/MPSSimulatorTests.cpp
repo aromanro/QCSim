@@ -1971,6 +1971,7 @@ static bool ObservableAndSummaryRegressionTestMPS()
             return simulator.ExpectationValue(PauliGates(pauli));
         });
         CheckBondSummary<Simulator>();
+        CheckSamplingBatch<Simulator>();
         ObservableCacheBudgetTestMPS();
         Simulator simulator(6, 1);
         Prepare(simulator, 4);

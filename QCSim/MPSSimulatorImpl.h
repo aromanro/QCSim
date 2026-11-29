@@ -3,7 +3,9 @@
 #include "MPSSimulatorBase.h"
 #include "StructuredGateOperations.h"
 #include "TableTrain.h"
+#include "TensorBondSVD.h"
 #include "TensorPauli.h"
+#include "TensorSampling.h"
 #include "ThreeSiteTensor.h"
 
 #include <array>
@@ -26,7 +28,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
 
     MPSSimulatorImpl(size_t N, unsigned int addseed = 0) : MPSSimulatorBase(N, addseed)
     {
-#ifdef USE_FAST_SVD
+#if defined(USE_FAST_SVD) && !defined(QCSIM_USE_LAPACKE)
         // 16 is Eigen's default. With the Vidal form (dividing by the lambdas) it caused precision issues in tests
         // against statevector, so it used to be 64, but with Hastings' method it's as precise as Jacobi and much faster
         // for bond dimensions between 8 and 32
@@ -607,7 +609,6 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     {
         if (gammas.empty())
             return {};
-        PrepareSampling();
         const size_t nrQubits = gammas.size();
         return MeasureNoCollapse(static_cast<IndexType>(nrQubits - 1));
     }
@@ -629,8 +630,6 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             return {};
         if (*qubits.cbegin() < 0 || *qubits.crbegin() >= static_cast<IndexType>(gammas.size()))
             throw std::invalid_argument("Qubit index out of bounds");
-        PrepareSampling();
-
         return MeasureNoCollapse(*qubits.crbegin());
     }
 
@@ -1637,7 +1636,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         if (computeWithJacobi)
             jacobiSVD.compute(input);
         else
-            SVD.compute(input);
+            ComputeTensorBondSVD(SVD, input, enableMultithreading);
         if ((computeWithJacobi ? jacobiSVD.info() : SVD.info()) != Eigen::Success)
             throw std::runtime_error("MPS three-site SVD failed");
         const auto &values = computeWithJacobi ? jacobiSVD.singularValues() : SVD.singularValues();
@@ -2246,7 +2245,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         if (computeWithJacobi)
             jacobiSVD.compute(weighted);
         else
-            SVD.compute(weighted);
+            ComputeTensorBondSVD(SVD, weighted, enableMultithreading);
         if ((computeWithJacobi ? jacobiSVD.info() : SVD.info()) != Eigen::Success)
             throw std::runtime_error("MPS two-qubit SVD failed (non-finite or numerically invalid input)");
         const MatrixClass &VmatrixFull = computeWithJacobi ? jacobiSVD.matrixV() : SVD.matrixV();
@@ -2483,10 +2482,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             jacobiSVD.compute(svdMatrix);
 #ifdef USE_FAST_SVD
         else
-            SVD.compute(svdMatrix);
-
-        const MatrixClass &VmatrixFull = computeWithJacobi ? jacobiSVD.matrixV() : SVD.matrixV();
-        const LambdaType &SvaluesFull = computeWithJacobi ? jacobiSVD.singularValues() : SVD.singularValues();
+            ComputeTensorBondSVD(SVD, svdMatrix, enableMultithreading);
 
         // Eigen's own numerical rank (no threshold is set on the SVD objects): only the singular values
         // below diagSize * epsilon * sigma_max are dropped, they are not distinguishable from zero in double precision.
@@ -2495,6 +2491,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         // objects; never read them.
         if ((computeWithJacobi ? jacobiSVD.info() : SVD.info()) != Eigen::Success)
             throw std::runtime_error("MPS two-qubit SVD failed (non-finite or numerically invalid input)");
+        const MatrixClass &VmatrixFull = computeWithJacobi ? jacobiSVD.matrixV() : SVD.matrixV();
+        const LambdaType &SvaluesFull = computeWithJacobi ? jacobiSVD.singularValues() : SVD.singularValues();
         const IndexType numericalRank = computeWithJacobi ? jacobiSVD.rank() : SVD.rank();
 #else
         if (jacobiSVD.info() != Eigen::Success)
@@ -2749,75 +2747,58 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         return thetaMatrix;
     }
 
+    template <class Emit> void ForEachSampleUpTo(size_t sites, size_t shots, Emit emit)
+    {
+        PrepareSampling();
+        using Row = Eigen::RowVectorXcd;
+        using Slice = Eigen::Map<const MatrixClass, 0, Eigen::OuterStride<>>;
+        const auto slice = [&](size_t site, bool one) {
+            const auto &g = gammas[site];
+            const auto L = g.dimension(0);
+            return Slice(g.data() + (one ? L : 0), L, g.dimension(2), Eigen::OuterStride<>(2 * L));
+        };
+        const auto weight = [&](size_t site, const Row &row) {
+            return gaugeMode && site < lambdas.size()
+                       ? (row * RightEnvironment(static_cast<IndexType>(site)).transpose()).dot(row).real()
+                       : row.squaredNorm();
+        };
+        const auto branches = [&](size_t site, const Row &left, Row &zero, Row &) {
+            zero.noalias() = left * slice(site, false);
+            return ValidMeasurementProbability(weight(site, zero));
+        };
+        // A canonical right block is orthonormal. With an explicit Gram environment,
+        // normalize the one branch by its own weight to account for rounding.
+        const auto normalize = [&](size_t site, bool bit, double prob0, const Row &left, Row &next) {
+            double probability = prob0;
+            if (bit)
+            {
+                next.noalias() = left * slice(site, true);
+                probability = gaugeMode && site < lambdas.size() ? weight(site, next) : 1. - prob0;
+                if (!(probability > 0.))
+                    probability = 1. - prob0;
+            }
+            next /= std::sqrt(probability);
+        };
+        ForEachTensorSample<Row>(
+            sites, shots, [&](size_t site) { return size_t(gammas[site].dimension(2)); }, branches, normalize,
+            [&](double prob0) { return !PickZeroMeasurement(1. - uniformZeroOne(rng), prob0); }, emit);
+    }
+
     std::unordered_map<IndexType, bool> MeasureNoCollapse(IndexType limit)
     {
-        if (gammas.empty())
-            return {};
-
-        const IndexType limit1 = limit + 1;
-        std::unordered_map<IndexType, bool> res;
-
-        // the product of the B matrices (the lambdas are included in them) for the values measured so far,
-        // divided by the square root of their probability: the sites to the right are in the right canonical
-        // form, so the conditional probability of 0 is the squared norm of the zero branch of this row vector.
-        // Keeping the row normalized avoids the joint probability of the prefix, which underflows for
-        // long chains (2^-n for n unbiased qubits) and made every later outcome 1.
-        Eigen::RowVectorXcd vec = Eigen::RowVectorXcd::Ones(1);
-
-        // the matrix for a physical index p starts at offset p * dim1 in the tensor data, the columns are 2 * dim1
-        // apart
-        using SliceMap = Eigen::Map<const MatrixClass, 0, Eigen::OuterStride<>>;
-
-        for (IndexType qubit = 0; qubit < limit1; ++qubit)
-        {
-            const IndexType dim1 = gammas[qubit].dimension(0);
-            const IndexType dim2 = gammas[qubit].dimension(2);
-
-            // 1. First, compute probability for measuring 0
-            // zero matrix
-            const SliceMap zeroMat(gammas[qubit].data(), dim1, dim2, Eigen::OuterStride<>(2 * dim1));
-            Eigen::RowVectorXcd zeroVec = vec * zeroMat;
-
-            // With explicit environments the block to the right of the site is not orthonormal: the squared norm
-            // of a branch is taken in the Gram matrix of that block, v H^T v^dagger.
-            const MatrixClass *const right =
-                gaugeMode && qubit < static_cast<IndexType>(lambdas.size()) ? &RightEnvironment(qubit) : nullptr;
-            const auto squaredNorm = [right](const Eigen::RowVectorXcd &branch) {
-                return right ? (branch * right->transpose()).dot(branch).real() : branch.squaredNorm();
-            };
-
-            // the probability for the current qubit to be 0, conditioned on the values picked so far
-            const double prob0 = ValidMeasurementProbability(squaredNorm(zeroVec));
-
-            // 2. use that probability to measure the qubit
-            const double rndVal = 1. - uniformZeroOne(rng);
-            const bool zeroMeasured = PickZeroMeasurement(rndVal, prob0);
-            res[qubit] = !zeroMeasured;
-
-            // now update the vector, renormalized by the probability of the picked value
-            if (zeroMeasured) // no need to compute it again if 0 was measured, it was already computed above
-            {
-                vec.swap(zeroVec);
-                vec /= std::sqrt(prob0);
-            }
-            else
-            {
-                const SliceMap oneMat(gammas[qubit].data() + dim1, dim1, dim2, Eigen::OuterStride<>(2 * dim1));
-                vec = vec * oneMat;
-                // In the Gram matrix the branch is normalized by its own norm, which is 1 - prob0 only up to the
-                // rounding of the environments.
-                const double prob1 = right ? squaredNorm(vec) : 1. - prob0;
-                vec /= std::sqrt(prob1 > 0. ? prob1 : 1. - prob0);
-            }
-        }
-
-        return res;
+        std::unordered_map<IndexType, bool> result;
+        ForEachSampleUpTo(static_cast<size_t>(limit) + 1, 1, [&](const auto &bits) {
+            result.reserve(bits.size());
+            for (size_t q = 0; q < bits.size(); ++q)
+                result.emplace(static_cast<IndexType>(q), bits[q] != 0);
+        });
+        return result;
     }
 
     // with Hastings' method the U matrix from the SVD is not needed, only V
 #ifdef USE_FAST_SVD
     constexpr static IndexType blockSizeLimit = 16;
-    Eigen::BDCSVD<MatrixClass, Eigen::DecompositionOptions::ComputeThinV> SVD;
+    TensorBondSVD SVD;
 #endif
     Eigen::JacobiSVD<MatrixClass, Eigen::DecompositionOptions::ComputeThinV> jacobiSVD;
 };

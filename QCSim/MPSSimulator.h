@@ -478,6 +478,21 @@ class MPSSimulator : public MPSSimulatorInterface,
         return res;
     }
 
+    // Joint noncollapsing shots. Bit i represents logical qubits[i], including repeated indices.
+    std::unordered_map<size_t, size_t> SampleCounts(const std::vector<size_t> &qubits, size_t shots)
+    {
+        return TensorSampleCounts<size_t>(qubitsMap, qubits, shots, [&](size_t sites, const auto &emit) {
+            impl.ForEachSampleUpTo(sites, shots, emit);
+        });
+    }
+
+    std::unordered_map<std::vector<bool>, size_t> SampleCountsMany(const std::vector<size_t> &qubits, size_t shots)
+    {
+        return TensorSampleCounts<std::vector<bool>>(qubitsMap, qubits, shots, [&](size_t sites, const auto &emit) {
+            impl.ForEachSampleUpTo(sites, shots, emit);
+        });
+    }
+
     std::unordered_map<IndexType, bool> MeasureNoCollapse() override
     {
         const auto measuredQubits = impl.MeasureNoCollapse();

@@ -4074,6 +4074,7 @@ static bool ObservableAndSummaryRegressionTestMPO()
         CheckObservableBatch<Simulator>(
             [](Simulator &simulator, const std::string &pauli) { return simulator.ExpectationValue(pauli); });
         CheckBondSummary<Simulator>();
+        CheckSamplingBatch<Simulator>();
         BatchScalingAndCacheRegressionMPO();
         BondSummaryRollbackRegressionMPO();
         FastAndConservativeArithmeticRegressionMPO();

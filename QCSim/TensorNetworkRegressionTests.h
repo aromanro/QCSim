@@ -7,8 +7,10 @@
 #include <cmath>
 #include <complex>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace QC
@@ -95,6 +97,52 @@ inline std::vector<Gate> PauliGates(const std::string &pauli)
         if (std::toupper(static_cast<unsigned char>(pauli[q])) != 'I')
             gates.emplace_back(Pauli(pauli[q]), q);
     return gates;
+}
+
+template <class Sim> void CheckSamplingBatch()
+{
+    Sim sim(70, 1);
+    for (size_t q : {0, 3, 6, 14, 65, 68})
+        sim.ApplyGate(Gates::HadamardGate<>(), q);
+    sim.ApplyGate(Gates::CNOTGate<>(), 69, 3);
+    sim.ApplyGate(Gates::SwapGate<>(), 0, 68);
+    Matrix filter = Matrix::Identity(2, 2);
+    filter(1, 1) = Complex(.7, .2);
+    sim.ApplyGate(Gate(filter, 3));
+    const std::vector<size_t> selected{69, 6, 0, 68, 6, 3, 14};
+    const std::set<Eigen::Index> subset(selected.begin(), selected.end());
+    constexpr size_t shots = 241;
+    sim.SetSeed(8102);
+    std::unordered_map<size_t, size_t> packed;
+    std::unordered_map<std::vector<bool>, size_t> wide;
+    for (size_t shot = 0; shot < shots; ++shot)
+    {
+        const auto outcome = sim.MeasureNoCollapse(subset);
+        size_t key = 0;
+        std::vector<bool> bits(73);
+        for (size_t i = 0; i < bits.size(); ++i)
+        {
+            bits[i] = outcome.at(selected[i % selected.size()]);
+            if (i < selected.size() && bits[i])
+                key |= size_t(1) << i;
+        }
+        ++packed[key];
+        ++wide[bits];
+    }
+    const auto next = sim.MeasureNoCollapse();
+    sim.SetSeed(8102);
+    Require(sim.SampleCounts(selected, shots) == packed && sim.MeasureNoCollapse() == next,
+            "Packed tensor batch changed the outcome distribution or RNG stream");
+    std::vector<size_t> repeated(73);
+    for (size_t i = 0; i < repeated.size(); ++i)
+        repeated[i] = selected[i % selected.size()];
+    sim.SetSeed(8102);
+    Require(sim.SampleCountsMany(repeated, shots) == wide && sim.MeasureNoCollapse() == next,
+            "Wide tensor batch changed the outcome distribution or RNG stream");
+    Require(sim.SampleCounts({}, shots).empty() && sim.SampleCountsMany(selected, 0).empty(),
+            "Empty tensor sampling request returned counts");
+    Throws<std::out_of_range>([&] { sim.SampleCounts({70}, 0); }, "Invalid sampling index accepted");
+    Throws<std::invalid_argument>([&] { sim.SampleCounts(repeated, 1); }, "Oversize packed sample accepted");
 }
 
 inline Complex DensePauliExpectation(const Matrix &density, const std::string &pauli)
