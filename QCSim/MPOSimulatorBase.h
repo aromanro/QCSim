@@ -1352,6 +1352,9 @@ class MPOSimulatorBase : public MPOSimulatorInterface
     std::unordered_map<IndexType, bool> MeasureNoCollapseUpTo(IndexType limit)
     {
         std::unordered_map<IndexType, bool> result;
+        if (gammas.empty())
+            return result;
+        limit = std::clamp<IndexType>(limit, 0, static_cast<IndexType>(gammas.size()) - 1);
         ForEachSampleUpTo(static_cast<size_t>(limit) + 1, 1, [&](const auto &bits) {
             result.reserve(bits.size());
             for (size_t q = 0; q < bits.size(); ++q)

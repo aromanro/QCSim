@@ -316,6 +316,7 @@
     <ClInclude Include="QCSim\CliffordTableau.h" />
     <ClInclude Include="QCSim\CliffordProbability.h" />
     <ClInclude Include="QCSim\CoinFlipping.h" />
+    <ClInclude Include="QCSim\DenseGateBatch.h" />
     <ClInclude Include="QCSim\DensityMatrix.h" />
     <ClInclude Include="QCSim\DeutschJozsa.h" />
     <ClInclude Include="QCSim\DistributedCNOT.h" />
@@ -414,8 +415,10 @@
     <ClInclude Include="QCSim\SuperdenseCoding.h" />
     <ClInclude Include="QCSim\Teleportation.h" />
     <ClInclude Include="QCSim\TeleportedCNOT.h" />
+    <ClInclude Include="QCSim\TensorBondSVD.h" />
     <ClInclude Include="QCSim\TensorNetworkRegressionTests.h" />
     <ClInclude Include="QCSim\TensorPauli.h" />
+    <ClInclude Include="QCSim\TensorSampling.h" />
     <ClInclude Include="QCSim\TableTrain.h" />
     <ClInclude Include="QCSim\ThreeSiteTensor.h" />
     <ClInclude Include="QCSim\ThreeQubitTensorRegressionTests.h" />

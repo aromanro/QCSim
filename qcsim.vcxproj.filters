@@ -245,6 +245,9 @@
     <ClInclude Include="QCSim\CliffordTableau.h">
       <Filter>Header Files\Simulators</Filter>
     </ClInclude>
+    <ClInclude Include="QCSim\DenseGateBatch.h">
+      <Filter>Header Files\Simulators</Filter>
+    </ClInclude>
     <ClInclude Include="QCSim\DensityMatrix.h">
       <Filter>Header Files\Simulators</Filter>
     </ClInclude>
@@ -352,6 +355,12 @@
     </ClInclude>
     <ClInclude Include="QCSim\TensorNetworkRegressionTests.h">
       <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\TensorBondSVD.h">
+      <Filter>Header Files\Simulators</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\TensorSampling.h">
+      <Filter>Header Files\Simulators</Filter>
     </ClInclude>
     <ClInclude Include="QCSim\TensorPauli.h">
       <Filter>Header Files\Simulators</Filter>

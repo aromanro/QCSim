@@ -120,6 +120,23 @@ The 'test' cpp files are intended for both tests and examples, not necessarily f
 
 I would recommend trying to use the cmake file for compiling on linux or mac (or something similar), turning on openmp increases the speed a lot (as in several times faster, depending on the processor) and on top of that turning on AVX2 (not available for apple 'metal') reduces the execution time again (something like 35 seconds instead of over 50 on my computer for all examples/tests).
 
+For CPU MPS and MPO evolution, `-DQCSIM_USE_LAPACKE=ON` selects double-precision LAPACK
+divide-and-conquer SVD for larger bond splits. Supply a LAPACKE installation providing
+`lapacke.h` and `LAPACKE_zgesdd`. CMake accepts `QCSIM_LAPACKE_INCLUDE_DIR` and
+`QCSIM_LAPACKE_LIBRARY` for installations outside its search path. A project including the
+headers directly can define `QCSIM_USE_LAPACKE` consistently across its translation units
+and link the same library. The default uses Eigen alone. When `SetMultithreading(false)`
+is used, QCSim falls back to Eigen unless OpenBLAS reports one worker or the supplied
+library is guaranteed single-threaded (`QCSIM_LAPACKE_SINGLE_THREADED`). For OpenBLAS,
+set `OPENBLAS_NUM_THREADS=1` before starting concurrent simulations. CMake detects
+OpenBLAS automatically; header-only consumers can define `QCSIM_LAPACKE_OPENBLAS`.
+
+`MPSSimulator` and `MPOSimulator` support joint terminal sampling through
+`SampleCounts(qubits, shots)` and `SampleCountsMany(qubits, shots)`. The first returns
+packed `size_t` keys and the second supports arbitrary-width `std::vector<bool>` keys.
+Bit `i` corresponds to `qubits[i]`, including repeated indices. Both preserve the state
+and advance the random stream as repeated subset samples do.
+
 The most important code to look into are in `QuantumGate.h` (namespace `QC::Gates`), where the quantum gates are implemented. The code is quite straightforward, a little bit more complex being the implementation of `getOperatorMatrix` (obsoleted now, it's not used anymore for 1, 2 or 3 qubits gates, creation and multiplication with the big operator matrices for those gates is optimized out now), which extends the operator matrix from the matrix that involves only the qubits on which the operator is applied, to all qubits from the register. 
 Another header to look into is `QubitRegister.h`. The code is again straightforward, a little bit more complex being the one that does the measurement on a part of the register only. Also since the usage of the big operator matrices obtained by tensor product for 1, 2, 3 qubits gates is obsoleted, the code from `QubitRegister::ApplyGate` also got more complex so it might not be so easy to grasp.
 One used everywhere is the `QuantumAlgorithm.h` although that one is very simple, mostly a proxy for the qubit register.
@@ -186,6 +203,27 @@ For a family of 8x8 Kraus operators, `reg.SampleKrausOperator(kraus, q0, q1, q2)
 samples a branch and normalizes the statevector. `dm.ApplyChannel(kraus, q0, q1, q2)`
 applies the full trace-preserving channel to a density matrix. In both calls, `q0`
 is the least significant local bit and all three targets must be distinct.
+
+For a sequence of gates, pass a vector of `QC::Gates::AppliedGate<>` to
+`reg.ApplyGates(gates)` or `dm.ApplyGates(gates)`. The cache-blocked path starts
+at four operations, two active OpenMP workers and 22 statevector qubits or
+11 density-matrix qubits with double-complex storage. It executes several gates
+while a portion of the state is in cache. A density matrix can also batch gates
+with local channels supplied as superoperators.
+
+```cpp
+using DM = QC::DensityMatrix<>;
+std::vector<DM::Operation> operations;
+operations.emplace_back(QC::Gates::AppliedGate<>(QC::Gates::HadamardGate<>(), 0));
+operations.emplace_back(DM::AppliedSuperoperator{superoperator, 0, 3});
+dm.ApplyOperations(operations);
+```
+
+Here `superoperator` is a 16 by 16 complex matrix for qubits 0 and 3. For a
+single qubit, supply a 4 by 4 matrix and one index. The coefficient convention
+and validation are the same as for `ApplySuperoperator`. Each batch finishes
+before returning, so measurements and other state-dependent steps can occur
+between batches.
 
 Pauli propagation and extended stabilizer expose generic `ApplyGate` entry points for
 one- to three-qubit gates as well as named interaction methods. Their cost depends on
@@ -255,6 +293,12 @@ trace-distance bound to one, as postselection can amplify discarded components.
 Verified unitary constructors preserve the existing approximation bound, and so does a
 raw matrix that is unitary within `1e-12`; that test decides only this bookkeeping,
 never a coefficient.
+
+For several Pauli observables on the same recorded circuit, `PauliPropagator::ExpectationValues`
+accepts a vector of strings and returns one expectation per input, in order. After
+`EnableParallel(workers)`, smaller independent queries can share that pool. A large
+expansion uses the ordinary single-observable executor and the same configured cutoffs.
+
 Pauli propagation retains the unnormalized operator action, including scalar magnitude.
 Outcome probabilities assume a trace-preserving circuit: after a matrix gate that is
 not unitary (within `1e-12`), `Measure`, `Probability(outcome)`, `Sample` and

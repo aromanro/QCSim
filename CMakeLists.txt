@@ -114,22 +114,36 @@ if(QCSIM_USE_LAPACKE)
         message(FATAL_ERROR "QCSIM_USE_LAPACKE requires lapacke.h and a library providing LAPACKE_zgesdd")
     endif()
     set(QCSIM_LAPACK_LIBRARIES "" CACHE STRING "Additional libraries required by a static LAPACKE installation")
+    include(CheckCXXSourceCompiles)
+    include(CMakePushCheckState)
+    cmake_push_check_state(RESET)
+    set(CMAKE_REQUIRED_INCLUDES "${QCSIM_LAPACKE_INCLUDE_DIR}")
+    set(CMAKE_REQUIRED_LIBRARIES "${QCSIM_LAPACKE_LIBRARY}" ${QCSIM_LAPACK_LIBRARIES})
+    # Repeat the link probes if an installation was replaced in the same build tree.
+    unset(QCSIM_HAS_LAPACKE_ZGESDD CACHE)
+    check_cxx_source_compiles("
+        #include <complex>
+        #define lapack_complex_float std::complex<float>
+        #define lapack_complex_double std::complex<double>
+        #include <lapacke.h>
+        int main() { return LAPACKE_zgesdd(LAPACK_COL_MAJOR, 'N', 0, 0, nullptr, 1,
+                                           nullptr, nullptr, 1, nullptr, 1); }" QCSIM_HAS_LAPACKE_ZGESDD)
+    if(NOT QCSIM_HAS_LAPACKE_ZGESDD)
+        message(FATAL_ERROR "Cannot compile and link LAPACKE_zgesdd with the supplied LAPACKE headers and libraries. Check QCSIM_LAPACKE_INCLUDE_DIR, QCSIM_LAPACKE_LIBRARY and QCSIM_LAPACK_LIBRARIES.")
+    endif()
     target_compile_definitions(QCSim PRIVATE QCSIM_USE_LAPACKE)
     option(QCSIM_LAPACKE_SINGLE_THREADED "The supplied LAPACKE library is configured to use only one thread" OFF)
     if(QCSIM_LAPACKE_SINGLE_THREADED)
         target_compile_definitions(QCSim PRIVATE QCSIM_LAPACKE_SINGLE_THREADED)
     else()
-        include(CheckCXXSourceCompiles)
-        include(CMakePushCheckState)
-        cmake_push_check_state(RESET)
-        set(CMAKE_REQUIRED_LIBRARIES "${QCSIM_LAPACKE_LIBRARY}" ${QCSIM_LAPACK_LIBRARIES})
+        unset(QCSIM_LAPACKE_OPENBLAS CACHE)
         check_cxx_source_compiles("extern \"C\" int openblas_get_num_threads();
             int main() { return openblas_get_num_threads(); }" QCSIM_LAPACKE_OPENBLAS)
-        cmake_pop_check_state()
         if(QCSIM_LAPACKE_OPENBLAS)
             target_compile_definitions(QCSim PRIVATE QCSIM_LAPACKE_OPENBLAS)
         endif()
     endif()
+    cmake_pop_check_state()
     target_include_directories(QCSim PRIVATE "${QCSIM_LAPACKE_INCLUDE_DIR}")
     target_link_libraries(QCSim PRIVATE "${QCSIM_LAPACKE_LIBRARY}" ${QCSIM_LAPACK_LIBRARIES})
 endif()
