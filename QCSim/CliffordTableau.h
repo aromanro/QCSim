@@ -414,7 +414,8 @@ class PackedTableau
     {
         const size_t maxWords = std::vector<Word>().max_size();
         const size_t phaseWords = rows / sizeof(Word) + (rows % sizeof(Word) != 0);
-        if (words > maxWords / 2 || phaseWords > maxWords || (words && rows > (maxWords - phaseWords) / (2 * words)))
+        if (words > maxWords / 2 || phaseWords > maxWords || (words && rows > (maxWords - phaseWords) / (2 * words)) ||
+            (PadsRowGroups() && rows / RowsPerGroup > (maxWords - phaseWords - 2 * rows * words) / PaddingWords))
             throw std::length_error("Clifford tableau exceeds container capacity");
         slots.resize(rows);
         if (!rows)
@@ -423,23 +424,43 @@ class PackedTableau
         if (zero)
             std::fill_n(bits.get(), SlabWords(), Word(0));
         else
+        {
             bits[SlabWords() - 1] = 0; // initialize unused bytes in the final phase word
+            if (PadsRowGroups())
+                for (size_t group = 1; group <= rows / RowsPerGroup; ++group)
+                    std::fill_n(bits.get() + WordOffset(group * RowsPerGroup) - PaddingWords, PaddingWords, Word(0));
+        }
         for (size_t r = 0; r < rows; ++r)
         {
-            slots[r].x = words ? bits.get() + 2 * r * words : nullptr;
+            slots[r].x = words ? bits.get() + WordOffset(r) : nullptr;
             slots[r].z = words ? slots[r].x + words : nullptr;
             slots[r].phase = Phases() + r;
         }
     }
 
+    // Scanning a pivot column in wide rows with an even cache-line stride repeatedly
+    // hits the same cache sets. Offset each group by one line while preserving row alignment.
+    static constexpr size_t RowsPerGroup = 4;
+    static constexpr size_t PaddingWords = 64 / sizeof(Word);
+
+    bool PadsRowGroups() const noexcept
+    {
+        return words >= 16 && words % PaddingWords == 0;
+    }
+
+    size_t WordOffset(size_t row) const noexcept
+    {
+        return 2 * row * words + (PadsRowGroups() ? row / RowsPerGroup * PaddingWords : 0);
+    }
+
     size_t SlabWords() const noexcept
     {
-        return 2 * rows * words + rows / sizeof(Word) + (rows % sizeof(Word) != 0);
+        return WordOffset(rows) + rows / sizeof(Word) + (rows % sizeof(Word) != 0);
     }
 
     uint8_t *Phases() const noexcept
     {
-        return reinterpret_cast<uint8_t *>(bits.get() + 2 * rows * words);
+        return reinterpret_cast<uint8_t *>(bits.get() + WordOffset(rows));
     }
 
     bool CanPairWith(const PackedTableau &other) const noexcept
@@ -533,6 +554,36 @@ class PackedTableau
             other.ChangedLayout();
     }
 
+    // XOR the two Pauli strings and return the parity mask for commuting left Z past right X.
+    static Word XorProduct(Word *x, Word *z, const Word *rxWords, const Word *rzWords, size_t words) noexcept
+    {
+        Word parity = 0;
+        size_t w = 0;
+#if !defined(QCSIM_DISABLE_SIMD) && !defined(QCSIM_DISABLE_AVX2) && (defined(__AVX2__) || defined(_M_AVX2))
+        __m256i accumulated = _mm256_setzero_si256();
+        for (; w + 4 <= words; w += 4)
+        {
+            const auto lx = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x + w));
+            const auto lz = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(z + w));
+            const auto rx = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(rxWords + w));
+            const auto rz = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(rzWords + w));
+            accumulated = _mm256_xor_si256(accumulated, _mm256_and_si256(lz, rx));
+            _mm256_storeu_si256(reinterpret_cast<__m256i *>(x + w), _mm256_xor_si256(lx, rx));
+            _mm256_storeu_si256(reinterpret_cast<__m256i *>(z + w), _mm256_xor_si256(lz, rz));
+        }
+        alignas(32) Word lanes[4];
+        _mm256_store_si256(reinterpret_cast<__m256i *>(lanes), accumulated);
+        parity = lanes[0] ^ lanes[1] ^ lanes[2] ^ lanes[3];
+#endif
+        for (; w < words; ++w)
+        {
+            parity ^= z[w] & rxWords[w];
+            x[w] ^= rxWords[w];
+            z[w] ^= rzWords[w];
+        }
+        return parity;
+    }
+
     // Ordered multiplication needs one parity reduction: passing the left Z factors
     // through the right X factors contributes (-1)^(z_left . x_right).
     void MultiplyRow(size_t a, const PackedTableau &other, size_t b, unsigned extraPhase = 0) noexcept
@@ -553,30 +604,7 @@ class PackedTableau
             *left.phase = static_cast<uint8_t>(4 + ((phase + 2 * Popcount(overlap)) & 3U));
             return;
         }
-        Word parity = 0;
-        size_t w = 0;
-#if !defined(QCSIM_DISABLE_SIMD) && !defined(QCSIM_DISABLE_AVX2) && (defined(__AVX2__) || defined(_M_AVX2))
-        __m256i accumulated = _mm256_setzero_si256();
-        for (; w + 4 <= words; w += 4)
-        {
-            const auto lx = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(left.x + w));
-            const auto lz = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(left.z + w));
-            const auto rx = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(right.x + w));
-            const auto rz = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(right.z + w));
-            accumulated = _mm256_xor_si256(accumulated, _mm256_and_si256(lz, rx));
-            _mm256_storeu_si256(reinterpret_cast<__m256i *>(left.x + w), _mm256_xor_si256(lx, rx));
-            _mm256_storeu_si256(reinterpret_cast<__m256i *>(left.z + w), _mm256_xor_si256(lz, rz));
-        }
-        alignas(32) Word lanes[4];
-        _mm256_store_si256(reinterpret_cast<__m256i *>(lanes), accumulated);
-        parity = lanes[0] ^ lanes[1] ^ lanes[2] ^ lanes[3];
-#endif
-        for (; w < words; ++w)
-        {
-            parity ^= left.z[w] & right.x[w];
-            left.x[w] ^= right.x[w];
-            left.z[w] ^= right.z[w];
-        }
+        const Word parity = XorProduct(left.x, left.z, right.x, right.z, words);
         *left.phase = static_cast<uint8_t>(4 + ((phase + 2 * Popcount(parity)) & 3U));
     }
 
@@ -805,19 +833,18 @@ class InverseMap
             if (!(row.x[pivotWord] & mask))
             {
                 // This slot has no Y at the pivot before or after the change.
-                row.x[pivotWord] = (row.x[pivotWord] & ~mask) | (anticommutes ? mask : 0);
-                row.z[pivotWord] &= ~mask;
+                if (anticommutes)
+                    row.x[pivotWord] |= mask;
+                if (row.z[pivotWord] & mask)
+                    row.z[pivotWord] &= ~mask;
                 return;
             }
             const unsigned phase =
                 row.OrderedPhase(table.words) + measuredPhase + 2 * unsigned(anticommutes != outcome);
-            Word parity = 0;
-            for (size_t w = 0; w < table.words; ++w)
-            {
-                parity ^= row.x[w] & measured.Z.words[w];
-                row.x[w] ^= measured.X.words[w];
-                row.z[w] ^= measured.Z.words[w];
-            }
+            // The rebasing phase uses X_left . Z_measured. Exchanging the X and Z
+            // arguments gives that parity and applies the same wordwise XOR.
+            const Word parity =
+                PackedTableau::XorProduct(row.z, row.x, measured.Z.words, measured.X.words, table.words);
             row.x[pivotWord] = (row.x[pivotWord] & ~mask) | (anticommutes ? mask : 0);
             row.z[pivotWord] |= mask;
             *row.phase = static_cast<uint8_t>(4 + ((phase + 2 * Popcount(parity)) & 3U));
