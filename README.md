@@ -118,18 +118,30 @@ You should compile it with c++ 17 (at least).
 Of course, if one wants to use some other stuff in there, more headers might need to be included.
 The 'test' cpp files are intended for both tests and examples, not necessarily for usage in some other app, including the headers should usually be enough.
 
-I would recommend trying to use the cmake file for compiling on linux or mac (or something similar), turning on openmp increases the speed a lot (as in several times faster, depending on the processor) and on top of that turning on AVX2 (not available for apple 'metal') reduces the execution time again (something like 35 seconds instead of over 50 on my computer for all examples/tests).
+CMake enables OpenMP and targets AVX2 on x64. Single-configuration generators such as
+Make and Ninja default to Release. For Visual Studio or another multi-configuration
+generator, use `cmake --build build --config Release`. For the checked-in Visual Studio
+solution, select `Release | x64`.
 
-For CPU MPS and MPO evolution, `-DQCSIM_USE_LAPACKE=ON` selects double-precision LAPACK
-divide-and-conquer SVD for larger bond splits. Supply a LAPACKE installation providing
-`lapacke.h` and `LAPACKE_zgesdd`. CMake accepts `QCSIM_LAPACKE_INCLUDE_DIR` and
-`QCSIM_LAPACKE_LIBRARY` for installations outside its search path. A project including the
-headers directly can define `QCSIM_USE_LAPACKE` consistently across its translation units
-and link the same library. The default uses Eigen alone. When `SetMultithreading(false)`
-is used, QCSim falls back to Eigen unless OpenBLAS reports one worker or the supplied
-library is guaranteed single-threaded (`QCSIM_LAPACKE_SINGLE_THREADED`). For OpenBLAS,
-set `OPENBLAS_NUM_THREADS=1` before starting concurrent simulations. CMake detects
-OpenBLAS automatically; header-only consumers can define `QCSIM_LAPACKE_OPENBLAS`.
+For CPU MPS and MPO evolution, CMake uses double-precision LAPACKE divide-and-conquer
+SVD for larger bond splits when it finds the header and links `LAPACKE_zgesdd`.
+The default `QCSIM_USE_LAPACKE=AUTO` falls back to Eigen. Set it to `ON` to require
+LAPACKE or `OFF` to use Eigen throughout. For an installation outside the normal search
+path, set `QCSIM_LAPACKE_ROOT` to its prefix or supply `QCSIM_LAPACKE_INCLUDE_DIR`
+and `QCSIM_LAPACKE_LIBRARY` individually. Static or split installations can specify
+their additional link dependencies with `QCSIM_LAPACK_LIBRARIES`. On Windows CMake
+copies the FFTW and OpenBLAS/LAPACKE DLLs supplied alongside the detected libraries
+to the executable directory. Other vendor runtime dependencies must be on `PATH`
+or next to the executable.
+
+For OpenBLAS, set `OPENBLAS_NUM_THREADS=1` before starting a process to use one BLAS
+worker per simulator. It also allows `SetMultithreading(false)` to use LAPACKE.
+With a larger OpenBLAS pool (more than four workers), QCSim uses Eigen on splits
+that exceed 32 rows or columns to avoid parallel scheduling overhead.
+For other guaranteed single-thread libraries, configure `QCSIM_LAPACKE_SINGLE_THREADED=ON`.
+Projects including the headers directly can define `QCSIM_USE_LAPACKE` consistently
+across translation units, link the library, and define `QCSIM_LAPACKE_OPENBLAS` when
+linking OpenBLAS or `QCSIM_LAPACKE_SINGLE_THREADED` for a guaranteed single-thread build.
 
 `MPSSimulator` and `MPOSimulator` support joint terminal sampling through
 `SampleCounts(qubits, shots)` and `SampleCountsMany(qubits, shots)`. The first returns

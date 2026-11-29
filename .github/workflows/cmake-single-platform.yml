@@ -21,6 +21,11 @@ jobs:
 
     steps:
     - uses: actions/checkout@v6
+
+    - name: Install LAPACKE and OpenBLAS
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y --no-install-recommends liblapacke-dev libopenblas-pthread-dev
     
     - name: Download eigen
       run: curl https://gitlab.com/libeigen/eigen/-/archive/5.0.0/eigen-5.0.0.tar.gz --output eigen.tgz
@@ -50,13 +55,15 @@ jobs:
       run: |
          export EIGEN5_INCLUDE_DIR=$PWD/eigen-5.0.0/
          export FFTW3_DIR=$PWD/fftw-3.3.10/include/
-         cmake -B ${{github.workspace}}/build -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}}
+         cmake -B ${{github.workspace}}/build -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DQCSIM_USE_LAPACKE=ON -DQCSIM_LAPACK_LIBRARIES=openblas
 
     - name: Build
       # Build your program with the given configuration
-      run: cmake --build ${{github.workspace}}/build --config ${{env.BUILD_TYPE}}
+      run: cmake --build ${{github.workspace}}/build --config ${{env.BUILD_TYPE}} --parallel 2
       
     - name: Run tests
+      env:
+        OPENBLAS_NUM_THREADS: "1"
       run: ./build/bin/QCSim 9     
 
 

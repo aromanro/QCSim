@@ -46,7 +46,11 @@ class TensorBondSVD
 #ifdef QCSIM_LAPACKE_SINGLE_THREADED
         useLapack = true;
 #elif defined(QCSIM_LAPACKE_OPENBLAS)
-        useLapack = allowThreads || openblas_get_num_threads() == 1;
+        const int workers = openblas_get_num_threads();
+        // OpenBLAS starts parallel work even on modest splits. A large pool can
+        // cost more than the decomposition on both Windows and Linux.
+        const bool smallSplit = std::max(matrix.rows(), matrix.cols()) <= 32;
+        useLapack = workers == 1 || (allowThreads && (workers <= 4 || smallSplit));
 #endif
         if (!useLapack)
         {

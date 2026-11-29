@@ -1,31 +1,31 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="17.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
-    <ClCompile Include="C:\Work\Blog\QCSim\QCSim\QCSim.cpp">
+    <ClCompile Include="QCSim\QCSim.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="C:\Work\Blog\QCSim\QCSim\Tests.cpp">
+    <ClCompile Include="QCSim\Tests.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="C:\Work\Blog\QCSim\QCSim\AdderTests.cpp">
+    <ClCompile Include="QCSim\AdderTests.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="C:\Work\Blog\QCSim\QCSim\ErrorCorrectionTests.cpp">
+    <ClCompile Include="QCSim\ErrorCorrectionTests.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="C:\Work\Blog\QCSim\QCSim\FFT.cpp">
+    <ClCompile Include="QCSim\FFT.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="C:\Work\Blog\QCSim\QCSim\GatesTests.cpp">
+    <ClCompile Include="QCSim\GatesTests.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="C:\Work\Blog\QCSim\QCSim\MeasurementsTests.cpp">
+    <ClCompile Include="QCSim\MeasurementsTests.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="C:\Work\Blog\QCSim\QCSim\ParadoxesTests.cpp">
+    <ClCompile Include="QCSim\ParadoxesTests.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="C:\Work\Blog\QCSim\QCSim\SimulationTests.cpp">
+    <ClCompile Include="QCSim\SimulationTests.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="QCSim\GamesTests.cpp">
