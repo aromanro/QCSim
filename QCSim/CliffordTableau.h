@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cassert>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -294,7 +295,7 @@ class PackedTableau
         if (!permuted && !other.permuted && !hasWritableView)
         {
             if (rows)
-                std::copy_n(other.bits.get(), SlabWords(), bits.get());
+                CopyStorage(other);
             return;
         }
         for (size_t r = 0; r < rows; ++r)
@@ -424,12 +425,7 @@ class PackedTableau
         if (zero)
             std::fill_n(bits.get(), SlabWords(), Word(0));
         else
-        {
             bits[SlabWords() - 1] = 0; // initialize unused bytes in the final phase word
-            if (PadsRowGroups())
-                for (size_t group = 1; group <= rows / RowsPerGroup; ++group)
-                    std::fill_n(bits.get() + WordOffset(group * RowsPerGroup) - PaddingWords, PaddingWords, Word(0));
-        }
         for (size_t r = 0; r < rows; ++r)
         {
             slots[r].x = words ? bits.get() + WordOffset(r) : nullptr;
@@ -468,9 +464,15 @@ class PackedTableau
         return (!partner || partner == other.bits) && (!other.partner || other.partner == bits);
     }
 
+    void CopyStorage(const PackedTableau &from) noexcept
+    {
+        // Copy the representation: row-group padding in a logically copied tableau can be uninitialized.
+        std::memcpy(bits.get(), from.bits.get(), SlabWords() * sizeof(Word));
+    }
+
     void CopySlab(const PackedTableau &from, const PackedTableau &fromPeer, const PackedTableau &peer) noexcept
     {
-        std::copy_n(from.bits.get(), SlabWords(), bits.get());
+        CopyStorage(from);
         if (layout == from.layout)
             return;
         for (size_t r = 0; r < rows; ++r)
