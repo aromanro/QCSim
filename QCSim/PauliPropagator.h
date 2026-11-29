@@ -735,6 +735,56 @@ class PauliPropagator
 
     double ExpectationValue(const std::string &pauli) const
     {
+        return StringExpectation(pauli, Settings());
+    }
+
+    // Each result has its own propagation frontier. Independent small queries
+    // share the existing pool. A large expansion gets that pool to itself.
+    std::vector<double> ExpectationValues(const std::vector<std::string> &paulis) const
+    {
+        std::vector<double> values(paulis.size());
+        const auto settings = Settings();
+        const size_t parts = PauliDetail::Parts(paulis.size(), 8, 4, settings.pool);
+        if (parts == 1 || operations->empty() || operations->size() < 4096 / std::max<size_t>(1, paulis.size()) ||
+            std::any_of(operations->begin(), operations->end(), [](const auto &op) { return op.Custom() != nullptr; }))
+        {
+            for (size_t i = 0; i < paulis.size(); ++i)
+                values[i] = StringExpectation(paulis[i], settings);
+            return values;
+        }
+
+        auto independent = settings;
+        independent.pool = nullptr;
+        // Keep the combined live term storage proportional to the worker count
+        // even for dynamically sized labels. Above either parallel threshold,
+        // use the scalar API's ordinary dispatch and summation order.
+        const size_t words = (static_cast<size_t>(nrQubits) + 63) / 64;
+        const size_t limit = std::min({size_t{8192}, (size_t{1} << 20) / (64 + 16 * words),
+                                       settings.parallelThreshold - 1, settings.sumThreshold - 1});
+        std::atomic<bool> heavy{false};
+        std::vector<unsigned char> done(paulis.size());
+        PauliDetail::Chunks(paulis.size(), parts, settings.pool, [&](size_t, size_t begin, size_t end) {
+            for (size_t i = begin; i < end && !heavy.load(std::memory_order_relaxed); ++i)
+            {
+                PauliDetail::BatchLimit budget{limit};
+                values[i] = StringExpectation(paulis[i], independent, &budget);
+                if (budget.deferred)
+                    heavy.store(true, std::memory_order_relaxed);
+                else
+                    done[i] = 1;
+            }
+        });
+        if (heavy.load(std::memory_order_relaxed))
+            for (size_t i = 0; i < paulis.size(); ++i)
+                if (!done[i])
+                    values[i] = StringExpectation(paulis[i], settings);
+        return values;
+    }
+
+  private:
+    double StringExpectation(const std::string &pauli, const PauliDetail::Settings &settings,
+                             PauliDetail::BatchLimit *limit = nullptr) const
+    {
         if (pauli.size() > static_cast<size_t>(nrQubits))
             throw std::invalid_argument("Pauli observable exceeds register width");
         return WithTerm([&](auto term) {
@@ -751,10 +801,11 @@ class PauliPropagator
             WorkspaceLease<T> lease;
             auto &ws = lease.Get();
             ws.terms.push_back(std::move(term));
-            return PauliDetail::Execute(ws, *operations, Settings(), false);
+            return PauliDetail::Execute(ws, *operations, settings, false, limit);
         });
     }
 
+  public:
     double ExpectationValue(const PauliStringXZWithCoefficient &pauli) const
     {
         return WithTerm([&](auto tag) {

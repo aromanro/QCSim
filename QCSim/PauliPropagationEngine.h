@@ -940,7 +940,7 @@ template <class T> size_t InitialDedupSlots(const std::vector<T> &terms, bool re
     return slots;
 }
 
-template <class T> void Deduplicate(Workspace<T> &ws, const Settings &s)
+template <class T> void HashDeduplicate(Workspace<T> &ws, const Settings &s)
 {
     auto &terms = ws.terms;
     auto &slots = ws.hashSlots;
@@ -1007,6 +1007,106 @@ template <class T> void Deduplicate(Workspace<T> &ws, const Settings &s)
     }
     terms.resize(write);
     Trim(terms, s);
+}
+
+// Only bits that differ between input labels are needed to uniquely identify a
+// term at this checkpoint. Pack a few contiguous fields into a bounded index.
+// This also works on wide registers with a common (possibly nonzero) background.
+struct PauliIndexField
+{
+    size_t word;
+    uint64_t mask;
+    unsigned shift, offset;
+    bool z;
+};
+
+template <class T> bool TryDirectDeduplication(Workspace<T> &ws, const Settings &s)
+{
+    auto &terms = ws.terms;
+    if (terms.size() < 512)
+        return false;
+    const auto &first = terms.front();
+    const size_t words = first.X.size();
+    constexpr size_t maxWords = 16;
+    if (words > maxWords)
+        return false;
+    std::array<uint64_t, maxWords> x{}, z{};
+    const auto observe = [&](const T &term) {
+        for (size_t w = 0; w < words; ++w)
+        {
+            x[w] |= term.X[w] ^ first.X[w];
+            z[w] |= term.Z[w] ^ first.Z[w];
+        }
+    };
+    const auto fits = [&] {
+        size_t bits = 0, runs = 0;
+        for (size_t w = 0; w < words; ++w)
+        {
+            bits += Popcount(x[w]) + Popcount(z[w]);
+            runs += Popcount(x[w] & ~(x[w] << 1)) + Popcount(z[w] & ~(z[w] << 1));
+        }
+        return runs <= 4 && bits <= 20 && (size_t{1} << bits) / 4 <= terms.size();
+    };
+    // Test spread-out rows first so the hash path incurs no full-frontier
+    // scan for large, scattered supports. Only the complete mask is used as a key.
+    for (size_t i = 0; i < 32; ++i)
+        observe(terms[i * (terms.size() / 32)]);
+    if (!fits())
+        return false;
+    for (const auto &term : terms)
+        observe(term);
+    if (!fits())
+        return false;
+
+    std::array<PauliIndexField, 4> fields;
+    unsigned count = 0, offset = 0;
+    for (bool isZ : {false, true})
+        for (size_t w = 0; w < words; ++w)
+            for (uint64_t mask = isZ ? z[w] : x[w]; mask;)
+            {
+                const unsigned shift = Clifford::detail::TrailingZero(mask);
+                const uint64_t shifted = mask >> shift;
+                const uint64_t run = shifted ^ (shifted & (shifted + 1));
+                fields[count++] = {w, run, shift, offset, isZ};
+                offset += static_cast<unsigned>(Popcount(run));
+                mask ^= run << shift;
+            }
+
+    auto &slots = ws.hashSlots;
+    slots.assign(std::max<size_t>(64, size_t{1} << offset), 0);
+    size_t write = 0;
+    for (size_t read = 0; read < terms.size(); ++read)
+    {
+        auto &t = terms[read];
+        if (s.weight < s.qubits && Weight(t) > s.weight)
+            continue;
+        size_t key = 0;
+        for (unsigned j = 0; j < count; ++j)
+        {
+            const auto &field = fields[j];
+            const uint64_t word = field.z ? t.Z[field.word] : t.X[field.word];
+            key |= static_cast<size_t>((word >> field.shift) & field.mask) << field.offset;
+        }
+        auto &row = slots[key];
+        if (row)
+            terms[row - 1].Coefficient += t.Coefficient;
+        else
+        {
+            row = write + 1;
+            if (write != read)
+                terms[write] = std::move(t);
+            ++write;
+        }
+    }
+    terms.resize(write);
+    Trim(terms, s);
+    return true;
+}
+
+template <class T> void Deduplicate(Workspace<T> &ws, const Settings &s)
+{
+    if (!TryDirectDeduplication(ws, s))
+        HashDeduplicate(ws, s);
 }
 
 inline size_t Parts(size_t size, size_t threshold, size_t grain, ThreadPool<> *pool)
@@ -1406,9 +1506,18 @@ template <class T> double SumExpectations(const std::vector<T> &terms, const Set
     return result;
 }
 
+// Independent observables can share a worker pool while their expansions are
+// small. Return a heavy query to the ordinary, internally parallel executor
+// before allocating its next frontier alongside other large workspaces.
+struct BatchLimit
+{
+    size_t terms;
+    bool deferred = false;
+};
+
 template <class T>
 double Execute(Workspace<T> &ws, const std::vector<Operation> &operations, const Settings &s,
-               bool preserveExpansion = true)
+               bool preserveExpansion = true, BatchLimit *batchLimit = nullptr)
 {
     auto &terms = ws.terms;
     if (terms.empty())
@@ -1487,6 +1596,18 @@ double Execute(Workspace<T> &ws, const std::vector<Operation> &operations, const
     for (size_t next = operations.size(); next && !terms.empty();)
     {
         const size_t high = next - 1;
+        if (batchLimit)
+        {
+            const auto &gate = operations[high];
+            const size_t fanout = gate.NonBranching()           ? 1
+                                  : IsPauliLocalGate(gate.type) ? gate.Transfer().maxOutputs
+                                                                : 2;
+            if (terms.size() > batchLimit->terms / std::max<size_t>(1, fanout))
+            {
+                batchLimit->deferred = true;
+                return 0.;
+            }
+        }
         // Compile same-qubit scalar blocks between the original checkpoints.
         // Two or more branching rotations justify one table construction and
         // one frontier traversal; tiny, expansion, approximation and custom

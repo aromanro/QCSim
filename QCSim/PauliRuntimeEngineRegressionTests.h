@@ -102,6 +102,35 @@ template <class T> void DedupChecks(size_t width)
     Require(duplicates.hashSlots.size() <= 128, "duplicate-heavy dedup capacity hint overallocated");
 }
 
+inline void DirectIndexChecks()
+{
+    using Term = PauliDetail::Term<8>;
+    PauliDetail::Settings settings;
+    settings.qubits = 512;
+    settings.coefficient = .3;
+    PauliDetail::Workspace<Term> ws;
+    auto input = Input<Term>(512, 2048, 128);
+    for (auto &term : input)
+    {
+        term.X[5] = term.X[0] << 40;
+        term.X[0] = UINT64_C(0xffff000000000001);
+        term.Z[1] = term.X[7];
+        term.X[7] = 0;
+    }
+    // This term differs only at a position absent from the planning sample.
+    input.back().Z[4] ^= UINT64_C(1) << 63;
+    ws.terms = input;
+    Require(PauliDetail::TryDirectDeduplication(ws, settings), "Compact wide labels missed direct deduplication");
+    Same(ws.terms, ReferenceDedup(input, settings));
+
+    for (size_t i = 0; i < input.size(); ++i)
+        input[i].Z[2] = PauliDetail::Mix(i % 512);
+    ws.terms = input;
+    Require(!PauliDetail::TryDirectDeduplication(ws, settings), "Scattered labels exceeded the direct index budget");
+    PauliDetail::Deduplicate(ws, settings);
+    Same(ws.terms, ReferenceDedup(input, settings));
+}
+
 template <class T> void AlternatingDedupChecks(size_t width)
 {
     PauliDetail::Workspace<T> ws;
@@ -114,7 +143,7 @@ template <class T> void AlternatingDedupChecks(size_t width)
             ws.terms = Input<T>(width, shape.first, shape.second);
             const auto expected = ReferenceDedup(ws.terms, settings);
             const size_t rehashes = ws.dedupRehashCount;
-            PauliDetail::Deduplicate(ws, settings);
+            PauliDetail::HashDeduplicate(ws, settings);
             Same(ws.terms, expected);
             if (cycle && shape.first == 16384 && shape.second == 16384)
                 Require(ws.dedupRehashCount == rehashes,
@@ -146,15 +175,15 @@ template <class T> void SmallRetainedDedupChecks(size_t width)
     settings.qubits = width;
     PauliDetail::Workspace<T> ws;
     ws.terms = large;
-    PauliDetail::Deduplicate(ws, settings);
+    PauliDetail::HashDeduplicate(ws, settings);
     ws.terms = Input<T>(width, 7, 7);
-    PauliDetail::Deduplicate(ws, settings);
+    PauliDetail::HashDeduplicate(ws, settings);
     Require(ws.hashSlots.size() == 64 && ws.hashSlots.capacity() >= 32768,
             "small-retained regression did not reach the intended logical-size branch");
     ws.terms = large;
     const auto expected = ReferenceDedup(ws.terms, settings);
     const size_t rehashes = ws.dedupRehashCount;
-    PauliDetail::Deduplicate(ws, settings);
+    PauliDetail::HashDeduplicate(ws, settings);
     Same(ws.terms, expected);
     Require(ws.dedupRehashCount == rehashes, "small logical table bypassed conservative retained-capacity planning");
 }
@@ -506,6 +535,7 @@ inline void Run()
     DedupChecks<PauliDetail::Term<1>>(64);
     DedupChecks<PauliDetail::Term<8>>(257);
     DedupChecks<PauliDetail::Term<0>>(513);
+    DirectIndexChecks();
     AlternatingDedupChecks<PauliDetail::Term<1>>(64);
     AlternatingDedupChecks<PauliDetail::Term<8>>(257);
     AlternatingDedupChecks<PauliDetail::Term<0>>(513);
