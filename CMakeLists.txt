@@ -123,8 +123,15 @@ if(QCSIM_USE_LAPACKE)
     unset(QCSIM_HAS_LAPACKE_ZGESDD CACHE)
     check_cxx_source_compiles("
         #include <complex>
+        #ifdef _MSC_VER
+        #pragma warning(disable : 4190)
+        #endif
+        #ifndef lapack_complex_float
         #define lapack_complex_float std::complex<float>
+        #endif
+        #ifndef lapack_complex_double
         #define lapack_complex_double std::complex<double>
+        #endif
         #include <lapacke.h>
         int main() { return LAPACKE_zgesdd(LAPACK_COL_MAJOR, 'N', 0, 0, nullptr, 1,
                                            nullptr, nullptr, 1, nullptr, 1); }" QCSIM_HAS_LAPACKE_ZGESDD)
