@@ -415,19 +415,21 @@ bool CliffordPackedRegression()
         return false;
     map.ApplyS(7);
     map.ApplyH(7);
-    if (!CliffordCheck(writable.X.words == writableWords && writable.Z[7] && !writable.X[7],
-                       "Writable image keeps its address during exchange"))
+    if (!CliffordCheck(writable.Z[7] && !writable.X[7], "Writable image follows the exchanged row"))
         return false;
     writableWords[1] ^= uint64_t(1) << 1;
+    if (!CliffordCheck(std::as_const(x)[7].X[65], "A write through the saved address updates the live row"))
+        return false;
     writable.PhaseSign = true;
     map.ApplyS(7);
     QC::Clifford::detail::PackedTableau copy(x);
     if (!CliffordCheck(copy == x && writable.X[7] && writable.X[65] && !writable.Z[7] && bool(writable.PhaseSign),
                        "Ordered product reads an edited row"))
         return false;
-    const auto copyBefore = copy;
     map.SetIdentity();
-    if (!CliffordCheck(copy == copyBefore && !(copy == x), "Copied rows own their storage"))
+    const auto copied = std::as_const(copy)[7];
+    if (!CliffordCheck(copied.X[65] && bool(copied.PhaseSign) && !std::as_const(x)[7].X[65],
+                       "Resetting the source preserves the copied row and sign"))
         return false;
     std::mt19937 rng(9173);
     for (size_t n : {0, 1, 2, 63, 64, 65, 127, 128, 129, 1025})
