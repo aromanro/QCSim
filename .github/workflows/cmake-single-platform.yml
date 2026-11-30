@@ -17,12 +17,24 @@ jobs:
     # The CMake configure and build commands are platform agnostic and should work equally well on Windows or Mac.
     # You can convert this to a matrix build if you need cross-platform coverage.
     # See: https://docs.github.com/en/free-pro-team@latest/actions/learn-github-actions/managing-complex-workflows#using-a-build-matrix
+    name: ${{ matrix.job }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - job: build
+            lapacke: "ON"
+            cmake_args: -DQCSIM_USE_LAPACKE=ON -DQCSIM_LAPACK_LIBRARIES=openblas
+          - job: build-eigen
+            lapacke: "OFF"
+            cmake_args: -DQCSIM_USE_LAPACKE=OFF
     runs-on: ubuntu-latest
 
     steps:
     - uses: actions/checkout@v6
 
     - name: Install LAPACKE and OpenBLAS
+      if: matrix.lapacke == 'ON'
       run: |
         sudo apt-get update -qq
         sudo apt-get install -y --no-install-recommends liblapacke-dev libopenblas-pthread-dev
@@ -55,7 +67,7 @@ jobs:
       run: |
          export EIGEN5_INCLUDE_DIR=$PWD/eigen-5.0.0/
          export FFTW3_DIR=$PWD/fftw-3.3.10/include/
-         cmake -B ${{github.workspace}}/build -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DQCSIM_USE_LAPACKE=ON -DQCSIM_LAPACK_LIBRARIES=openblas
+         cmake -B ${{github.workspace}}/build -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} ${{ matrix.cmake_args }}
 
     - name: Build
       # Build your program with the given configuration

@@ -2536,12 +2536,15 @@ static bool TestExtStabilizerSampling()
                 ++superpositions;
 
             std::vector<size_t> qubits;
-            const size_t width = 1 + rng() % std::min<size_t>(nrQubits + 3, 70);
+            // Long repeated requests exercise bounded preparation and the
+            // normalization of a previously observed deterministic outcome.
+            const size_t width =
+                circuit == 15 && nrQubits <= 65 ? 3 * nrQubits + 1 : 1 + rng() % std::min<size_t>(nrQubits + 3, 70);
             for (size_t bit = 0; bit < width; ++bit)
                 qubits.push_back(rng() % nrQubits);
             if (width > 32)
                 ++wide;
-            const size_t shots = 1 + rng() % 40;
+            const size_t shots = circuit == 13 ? 1 : 1 + rng() % 40;
 
             auto reference = simulator.Clone();
             const uint64_t seed = rng();

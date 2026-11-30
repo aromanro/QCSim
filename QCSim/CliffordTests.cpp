@@ -399,7 +399,7 @@ bool CliffordPackedRegression()
     signedRows[0].CopyFrom(signedRows[1]);
     if (!CliffordCheck(signedRows[0] == signedRows[1], "Explicit row copy includes sign"))
         return false;
-    // A const image follows its logical observable across exchanged row handles. A
+    // A const image follows its logical observable across H and SWAP. A
     // retained writable image also keeps a stable address and the Hermitian-sign convention.
     QC::Clifford::detail::PackedTableau x(257), z(257);
     QC::Clifford::detail::InverseMap map(x, z);
@@ -1279,6 +1279,24 @@ bool CliffordBoundaryRegression()
     if (!CliffordCheck(sim.getBasisStateProbability(4) == 0.0 && sim.getBasisStateProbability(0) == 1.0 &&
                            sim.ExpectationValue("Z") == 1.0,
                        "Basis index bounds and short Pauli strings"))
+        return false;
+    CliffordRegressionSimulator bell(259);
+    bell.ApplyH(65);
+    bell.ApplyCX(258, 65);
+    std::string observable(259, 'i');
+    observable[65] = 'x';
+    if (!CliffordCheck(bell.ExpectationValue(observable) == 0., "A logical X beyond the first word has zero expectation"))
+        return false;
+    observable[258] = 'x';
+    if (!CliffordCheck(bell.ExpectationValue(observable) == 1., "Two off-diagonal images can give a stabilizer"))
+        return false;
+    observable[65] = observable[258] = 'y';
+    if (!CliffordCheck(bell.ExpectationValue(observable) == -1., "The product of two physical Y factors has its sign"))
+        return false;
+    observable[0] = 'x';
+    observable.back() = '?';
+    if (!CliffordCheck(CliffordRejects<std::runtime_error>([&] { bell.ExpectationValue(observable); }),
+                       "A nonzero logical X word still validates the rest of the string"))
         return false;
     CliffordRegressionSimulator empty(0);
     if (!CliffordCheck(empty.AllProbabilities() == std::vector<double>{1.0} &&

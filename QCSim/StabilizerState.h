@@ -32,11 +32,10 @@ class StabilizerState
 
     // Copies retain the previous independent-RNG policy; moves transfer the RNG.
     StabilizerState(const StabilizerState &other)
-        : measurementScratch(1, other.getNrQubits()), gen(std::random_device{}()), rnd(0.5),
+        : inverseX(other.inverseX), inverseZ(other.inverseZ), savedX(other.savedX), savedZ(other.savedZ),
+          measurementScratch(1, other.getNrQubits()), gen(std::random_device{}()), rnd(0.5),
           enableMultithreading(other.enableMultithreading)
     {
-        detail::PackedTableau::CloneInversePair(inverseX, inverseZ, other.inverseX, other.inverseZ);
-        detail::PackedTableau::CloneInversePair(savedX, savedZ, other.savedX, other.savedZ);
     }
 
     StabilizerState(StabilizerState &&other) noexcept : gen(std::move(other.gen)), rnd(std::move(other.rnd))
@@ -460,10 +459,9 @@ class StabilizerState
     // Copy only the live tableau. Preserve the parent's RNG stream without
     // invoking random_device or copying its saved state and probability caches.
     StabilizerState(const StabilizerState &other, SamplingCopy)
-        : measurementScratch(1, other.getNrQubits()), gen(other.gen), rnd(other.rnd),
-          enableMultithreading(other.enableMultithreading)
+        : inverseX(other.inverseX), inverseZ(other.inverseZ), measurementScratch(1, other.getNrQubits()),
+          gen(other.gen), rnd(other.rnd), enableMultithreading(other.enableMultithreading)
     {
-        detail::PackedTableau::CloneInversePair(inverseX, inverseZ, other.inverseX, other.inverseZ);
     }
 };
 

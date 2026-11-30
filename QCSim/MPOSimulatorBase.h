@@ -1343,7 +1343,8 @@ class MPOSimulatorBase : public MPOSimulatorInterface
         ForEachTensorSample<MatrixClass>(
             sites, shots, [&](size_t site) { return size_t(gammas[site].dimension(3)); }, branches,
             [](size_t, bool, double, const MatrixClass &, MatrixClass &next) { RescaleSamplingEnvironment(next); },
-            [&](double prob0) { return !(uniformZeroOne(rng) < prob0); }, emit);
+            rng, [&](auto &engine) { return uniformZeroOne(engine); },
+            [](double sample, double prob0) { return !(sample < prob0); }, emit);
     }
 
     // samples qubits [0, limit] one after the other, each conditioned on the previous outcomes,

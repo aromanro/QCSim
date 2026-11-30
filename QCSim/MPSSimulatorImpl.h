@@ -2781,7 +2781,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         };
         ForEachTensorSample<Row>(
             sites, shots, [&](size_t site) { return size_t(gammas[site].dimension(2)); }, branches, normalize,
-            [&](double prob0) { return !PickZeroMeasurement(1. - uniformZeroOne(rng), prob0); }, emit);
+            rng, [&](auto &engine) { return 1. - uniformZeroOne(engine); },
+            [&](double sample, double prob0) { return !PickZeroMeasurement(sample, prob0); }, emit);
     }
 
     std::unordered_map<IndexType, bool> MeasureNoCollapse(IndexType limit)

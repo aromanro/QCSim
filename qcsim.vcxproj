@@ -480,7 +480,7 @@
       <Library Include="@(_QCSimLapackLibraries)" />
     </ItemGroup>
     <Error Condition="'$(QCSIM_USE_LAPACKE)'=='ON' and '$(_QCSimLapackEnabled)'!='true'" Text="Cannot link LAPACKE_zgesdd. Set QCSIM_LAPACKE_ROOT, or QCSIM_LAPACKE_INCLUDE_DIR, QCSIM_LAPACKE_LIBRARY and any required QCSIM_LAPACK_LIBRARIES." />
-    <Message Importance="high" Condition="'$(_QCSimLapackEnabled)'=='true'" Text="QCSim tensor SVD uses LAPACKE: $(QCSIM_LAPACKE_LIBRARY)" />
+    <Message Importance="high" Condition="'$(_QCSimLapackEnabled)'=='true'" Text="QCSim tensor SVD: LAPACKE available ($(QCSIM_LAPACKE_LIBRARY)) with runtime selection by matrix size and threading." />
     <Message Importance="high" Condition="'$(_QCSimLapackEnabled)'!='true'" Text="QCSim tensor SVD uses Eigen." />
   </Target>
   <Target Name="QCSimCopyMathRuntime" AfterTargets="Build" DependsOnTargets="QCSimReportTensorBackend" Condition="'$(Configuration)|$(Platform)'=='Release|x64'">

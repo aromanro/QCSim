@@ -106,6 +106,12 @@ template <class Sim> void CheckSamplingBatch()
         sim.ApplyGate(Gates::HadamardGate<>(), q);
     sim.ApplyGate(Gates::CNOTGate<>(), 69, 3);
     sim.ApplyGate(Gates::SwapGate<>(), 0, 68);
+    // Grow a bond beyond the cached prefix so this seeded comparison also exercises
+    // the site-by-site contraction of multiple shots and the final partial block.
+    for (size_t layer = 0; layer < 12 && sim.getMaxBondDimension() < 32; ++layer)
+        for (size_t q = 25 + layer % 2; q < 36; q += 2)
+            sim.ApplyGate(Gate(Unitary(4, static_cast<unsigned int>(64 * layer + q)), q + 1, q));
+    Require(sim.getMaxBondDimension() >= 32, "Sampling fixture did not grow an entangled bond");
     Matrix filter = Matrix::Identity(2, 2);
     filter(1, 1) = Complex(.7, .2);
     sim.ApplyGate(Gate(filter, 3));

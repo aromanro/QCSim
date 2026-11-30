@@ -134,11 +134,37 @@ copies the FFTW and OpenBLAS/LAPACKE DLLs supplied alongside the detected librar
 to the executable directory. Other vendor runtime dependencies must be on `PATH`
 or next to the executable.
 
-For OpenBLAS, set `OPENBLAS_NUM_THREADS=1` before starting a process to use one BLAS
-worker per simulator. It also allows `SetMultithreading(false)` to use LAPACKE.
-With a larger OpenBLAS pool (more than four workers), QCSim uses Eigen on splits
-that exceed 32 rows or columns to avoid parallel scheduling overhead.
-For other guaranteed single-thread libraries, configure `QCSIM_LAPACKE_SINGLE_THREADED=ON`.
+A build reporting **LAPACKE available** still uses Eigen's Jacobi SVD when both matrix
+dimensions are below 16. On larger splits, one OpenBLAS worker permits LAPACKE even with
+`SetMultithreading(false)`. With simulator multithreading enabled, QCSim also uses
+LAPACKE for pools of two to four workers, or when both matrix dimensions are at most 32.
+Other OpenBLAS splits use Eigen. An unconfigured many-core OpenBLAS installation can
+therefore give performance close to a pure Eigen build.
+
+For pthread builds of OpenBLAS, set `OPENBLAS_NUM_THREADS=1` before starting the process
+to use the measured single-worker path. OpenMP builds of OpenBLAS use `OMP_NUM_THREADS`,
+which also affects other OpenMP work in the process. A serial OpenBLAS installation gives
+the single-worker path without changing the process environment. When building serial
+OpenBLAS for concurrent simulator instances, enable its `USE_LOCKING=1` option.
+[OpenBLAS threading guidance](https://github.com/OpenMathLib/OpenBLAS/wiki/Faq#how-can-i-use-openblas-in-multi-threaded-applications)
+
+On Windows, a serial OpenBLAS installation with LAPACKE can serve both builds.
+Pass its prefix as `-DQCSIM_LAPACKE_ROOT=<prefix>` in a fresh CMake build directory
+or as `/p:QCSIM_LAPACKE_ROOT=<prefix>` to MSBuild when building the solution.
+Use `QCSIM_USE_LAPACKE=ON` to require LAPACKE. The Windows builds expect the
+import library under `lib` and a matching DLL under `bin`.
+
+When both Ubuntu x86-64 OpenBLAS variants are installed, select the serial one with these
+CMake arguments and check that `ldd build/bin/QCSim` resolves OpenBLAS to the serial library.
+
+```sh
+cmake -S . -B build -DQCSIM_USE_LAPACKE=ON \
+  -DQCSIM_LAPACKE_LIBRARY=/usr/lib/x86_64-linux-gnu/liblapacke.a \
+  -DQCSIM_LAPACK_LIBRARIES=/usr/lib/x86_64-linux-gnu/openblas-serial/libopenblas.so
+```
+
+For other LAPACKE providers, `SetMultithreading(false)` uses Eigen unless the build
+declares a guaranteed single-thread provider with `QCSIM_LAPACKE_SINGLE_THREADED=ON`.
 Projects including the headers directly can define `QCSIM_USE_LAPACKE` consistently
 across translation units, link the library, and define `QCSIM_LAPACKE_OPENBLAS` when
 linking OpenBLAS or `QCSIM_LAPACKE_SINGLE_THREADED` for a guaranteed single-thread build.
@@ -147,7 +173,12 @@ linking OpenBLAS or `QCSIM_LAPACKE_SINGLE_THREADED` for a guaranteed single-thre
 `SampleCounts(qubits, shots)` and `SampleCountsMany(qubits, shots)`. The first returns
 packed `size_t` keys and the second supports arbitrary-width `std::vector<bool>` keys.
 Bit `i` corresponds to `qubits[i]`, including repeated indices. Both preserve the state
-and advance the random stream as repeated subset samples do.
+and advance the random stream as repeated subset samples do. Sampling visits physical
+sites through the furthest requested site, so a sparse subset can still traverse most
+of the chain. Shots reuse common outcome prefixes. On sufficiently entangled suffixes,
+batches of at least 16 shots can also reuse the same site tensor for up to 32 shots at
+a time, with a 1 MiB budget for the block's draws, outcome bits and bond vectors.
+The gain depends on bond dimensions, shot count and the length of the measured prefix.
 
 The most important code to look into are in `QuantumGate.h` (namespace `QC::Gates`), where the quantum gates are implemented. The code is quite straightforward, a little bit more complex being the implementation of `getOperatorMatrix` (obsoleted now, it's not used anymore for 1, 2 or 3 qubits gates, creation and multiplication with the big operator matrices for those gates is optimized out now), which extends the operator matrix from the matrix that involves only the qubits on which the operator is applied, to all qubits from the register. 
 Another header to look into is `QubitRegister.h`. The code is again straightforward, a little bit more complex being the one that does the measurement on a part of the register only. Also since the usage of the big operator matrices obtained by tensor product for 1, 2, 3 qubits gates is obsoleted, the code from `QubitRegister::ApplyGate` also got more complex so it might not be so easy to grasp.
@@ -220,8 +251,10 @@ For a sequence of gates, pass a vector of `QC::Gates::AppliedGate<>` to
 `reg.ApplyGates(gates)` or `dm.ApplyGates(gates)`. The cache-blocked path starts
 at four operations, two active OpenMP workers and 22 statevector qubits or
 11 density-matrix qubits with double-complex storage. It executes several gates
-while a portion of the state is in cache. A density matrix can also batch gates
-with local channels supplied as superoperators.
+while a portion of the state is in cache. The statevector's existing `Compute()`
+and `Uncompute()` calls also use this path when replaying eligible recordings.
+Individual `ApplyGate` calls execute immediately. A density matrix can also batch
+gates with local channels supplied as superoperators.
 
 ```cpp
 using DM = QC::DensityMatrix<>;

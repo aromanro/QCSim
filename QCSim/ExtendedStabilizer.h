@@ -86,7 +86,7 @@ class ExtendedStabilizer
 {
     enum class CloneTag
     {
-        LiveState,
+        MeasurementWorkspace,
         WithSnapshot
     };
 
@@ -637,7 +637,8 @@ class ExtendedStabilizer
         AccountForMeasurementConditioning();
         auto &frame = frames.front();
         const auto observable = frame.cliffordBasis.ImageZ(qubit);
-        return MeasureImage(frame, qubit, observable, MeasurementPivot(observable), forcedOutcome, true);
+        return MeasureImage(frame, qubit, observable, MeasurementPivot(observable), forcedOutcome,
+                            &frame.cliffordBasis);
     }
 
     bool MeasureConditioned(size_t qubit, bool forcedOutcome)
@@ -788,14 +789,16 @@ class ExtendedStabilizer
     };
 
     ExtendedStabilizer(const ExtendedStabilizer &other, CloneTag copy)
-        : frames(other.frames),
+        : frames(copy == CloneTag::WithSnapshot ? other.frames : std::vector<ExtendedFrame>{}),
           savedFrames(copy == CloneTag::WithSnapshot ? other.savedFrames : std::vector<ExtendedFrame>{}),
           approximationPolicy(other.approximationPolicy), savedApproximationPolicy(other.savedApproximationPolicy),
           approximationStatistics(other.approximationStatistics),
           savedApproximationStatistics(other.savedApproximationStatistics), gen(other.gen), dist(other.dist),
           enableMultithreading(other.enableMultithreading)
     {
-        // The copy starts without a unitary history.
+        // A measurement workspace owns the policy and RNG; its components and
+        // prepared observables are passed directly to the measurement helpers.
+        // A public clone copies both frame sets and starts without a unitary history.
         unguardedQubits = GetNrQubits();
     }
 
@@ -821,6 +824,21 @@ class ExtendedStabilizer
         return frames.size() == 1 && frames.front().GetFrameSize() == 1;
     }
 
+    static std::vector<size_t> PrepareMeasurementImages(Clifford::detail::PackedTableau &images)
+    {
+        std::vector<size_t> pivots;
+        pivots.reserve(images.size());
+        for (size_t bit = 0; bit < images.size(); ++bit)
+        {
+            const auto image = std::as_const(images)[bit];
+            const size_t pivot = MeasurementPivot(image);
+            pivots.push_back(pivot);
+            if (pivot != NoPivot)
+                images.RebaseCommutingRowsAfter(bit, pivot);
+        }
+        return pivots;
+    }
+
     template <class Consumer> void ForEachSample(const std::vector<size_t> &qubits, size_t shots, Consumer consume)
     {
         std::vector<ExtendedFrame::Word> bits((qubits.size() + 63) / 64);
@@ -840,59 +858,64 @@ class ExtendedStabilizer
             return;
         }
 
-        std::unique_ptr<ExtendedStabilizer> sampler(new ExtendedStabilizer(*this, CloneTag::LiveState));
+        std::unique_ptr<ExtendedStabilizer> sampler(new ExtendedStabilizer(*this, CloneTag::MeasurementWorkspace));
+        const auto &source = frames.front();
+        detail::FrameComponents components(source);
         const size_t n = GetNrQubits();
-        // The frame records each outcome in the labels. Its change of basis therefore depends only on the
-        // sequence of physical qubits. Prepare each signed observable in that basis once for the whole batch.
-        // A long request with many repeated indices can use the ordinary sampler to keep scratch quadratic in n.
-        const bool prepare = shots > 1 && qubits.size() <= n;
-        Clifford::detail::PackedTableau images;
-        std::vector<size_t> pivots;
-        if (prepare)
+        std::vector<size_t> firstPosition, uniqueQubits;
+        if (qubits.size() > n)
         {
-            images = Clifford::detail::PackedTableau(qubits.size(), n);
-            pivots.reserve(qubits.size());
-            auto &basis = sampler->frames.front().cliffordBasis;
+            // At most n different observables can occur, even if the request
+            // repeats indices many times. The output bits store earlier outcomes.
+            firstPosition.assign(n, NoPivot);
             for (size_t bit = 0; bit < qubits.size(); ++bit)
             {
-                const auto image = basis.ImageZ(qubits[bit]);
-                images[bit].CopyFrom(image);
-                const size_t pivot = MeasurementPivot(image);
-                pivots.push_back(pivot);
-                if (pivot != NoPivot)
-                    basis.RebaseZ(qubits[bit], pivot, enableMultithreading);
+                const auto q = qubits[bit];
+                if (firstPosition[q] == NoPivot)
+                {
+                    firstPosition[q] = bit;
+                    uniqueQubits.push_back(q);
+                }
             }
         }
-        else if (shots > 1)
-            sampler->SaveState();
+        const auto &requested = firstPosition.empty() ? qubits : uniqueQubits;
+        Clifford::detail::PackedTableau images(source.cliffordBasis.ZImages(), requested);
+        const auto pivots = PrepareMeasurementImages(images);
 
         for (size_t shot = 0; shot < shots; ++shot)
         {
-            auto &frame = sampler->frames.front();
             if (shot != 0)
             {
-                if (prepare)
-                {
-                    frame.amplitudes = frames.front().amplitudes;
-                    frame.signs = frames.front().signs;
-                    frame.InvalidateComponentIndex();
-                    sampler->approximationStatistics = approximationStatistics;
-                }
-                else
-                    sampler->RestoreState();
+                components = source;
+                sampler->approximationStatistics = approximationStatistics;
             }
             std::fill(bits.begin(), bits.end(), ExtendedFrame::Word(0));
+            size_t nextImage = 0;
             for (size_t bit = 0; bit < qubits.size(); ++bit)
             {
+                sampler->AccountForMeasurementConditioning();
+                const size_t first = firstPosition.empty() ? bit : firstPosition[qubits[bit]];
                 bool outcome;
-                if (prepare)
+                if (first == bit)
                 {
-                    sampler->AccountForMeasurementConditioning();
-                    const auto image = std::as_const(images)[bit];
-                    outcome = sampler->MeasureImage(frame, qubits[bit], image, pivots[bit], nullptr, false);
+                    const auto image = std::as_const(images)[nextImage];
+                    outcome =
+                        sampler->MeasureImage(components, qubits[bit], image, pivots[nextImage], nullptr, nullptr);
+                    ++nextImage;
                 }
                 else
-                    outcome = sampler->Measure(qubits[bit]);
+                {
+                    outcome = (bits[first / 64] >> (first % 64)) & 1U;
+                    if (components.GetFrameSize() > 1)
+                    {
+                        // Every remaining component has the previously measured
+                        // eigenvalue. Preserve even the sequential normalization
+                        // roundoff of the deterministic diagonal measurement.
+                        PauliAction fixed;
+                        fixed.basePhase = outcome ? -1.0 : 1.0;
+                        sampler->MeasureDiagonalFrame(components, fixed, &outcome);
+                    }
+                }
                 if (outcome)
                     bits[bit / 64] |= ExtendedFrame::Word(1) << (bit % 64);
             }
@@ -1065,7 +1088,8 @@ class ExtendedStabilizer
                                                            << (bit % PackedComponentLabels::BitsPerWord);
     }
 
-    static void CompilePauliAction(const ExtendedFrame &frame, const CliffordBasisMap::Row &pauli, PauliAction &action)
+    static void CompilePauliAction(const detail::FrameComponents &frame, const CliffordBasisMap::Row &pauli,
+                                   PauliAction &action)
     {
         const size_t nrWords = frame.signs.GetNrWords();
         action.ReferenceMasks(pauli.X.words, pauli.Z.words, nrWords);
@@ -1124,7 +1148,8 @@ class ExtendedStabilizer
         return outcome;
     }
 
-    bool MeasureDiagonalFrame(ExtendedFrame &frame, const PauliAction &action, const bool *forcedOutcome = nullptr)
+    bool MeasureDiagonalFrame(detail::FrameComponents &frame, const PauliAction &action,
+                              const bool *forcedOutcome = nullptr)
     {
         double probabilityZero = 0.0;
         double probabilityOne = 0.0;
@@ -1177,19 +1202,19 @@ class ExtendedStabilizer
         return Clifford::detail::FindPivot(image, pivot) ? pivot : NoPivot;
     }
 
-    bool MeasureImage(ExtendedFrame &frame, size_t qubit, const CliffordBasisMap::Row &observable, size_t pivot,
-                      const bool *forcedOutcome, bool rebase)
+    bool MeasureImage(detail::FrameComponents &frame, size_t qubit, const CliffordBasisMap::Row &observable,
+                      size_t pivot, const bool *forcedOutcome, CliffordBasisMap *basis)
     {
         if (frame.GetFrameSize() == 1)
-            return MeasureSingleStabilizer(frame, qubit, observable, pivot, forcedOutcome, rebase);
+            return MeasureSingleStabilizer(frame, qubit, observable, pivot, forcedOutcome, basis);
         CompilePauliAction(frame, observable, pauliActionWorkspace);
         if (pivot == NoPivot)
             return MeasureDiagonalFrame(frame, pauliActionWorkspace, forcedOutcome);
-        return MeasureOffDiagonalFrame(frame, qubit, pivot, pauliActionWorkspace, forcedOutcome, rebase);
+        return MeasureOffDiagonalFrame(frame, qubit, pivot, pauliActionWorkspace, forcedOutcome, basis);
     }
 
-    bool MeasureOffDiagonalFrame(ExtendedFrame &frame, size_t physicalQubit, size_t pivot, const PauliAction &action,
-                                 const bool *forcedOutcome, bool rebase)
+    bool MeasureOffDiagonalFrame(detail::FrameComponents &frame, size_t physicalQubit, size_t pivot,
+                                 const PauliAction &action, const bool *forcedOutcome, CliffordBasisMap *basis)
     {
         frame.EnsureComponentIndex(frame.GetFrameSize());
         const size_t notFound = PackedComponentIndex::NotFound;
@@ -1285,8 +1310,8 @@ class ExtendedStabilizer
         if (collapsedAmplitudes.empty())
             throw std::runtime_error("Measurement removed every frame component");
 
-        if (rebase)
-            frame.cliffordBasis.RebaseZ(physicalQubit, pivot, enableMultithreading);
+        if (basis)
+            basis->RebaseZ(physicalQubit, pivot, enableMultithreading);
         frame.amplitudes.swap(collapsedAmplitudes);
         frame.signs.swap(collapsedSigns);
         frame.InvalidateComponentIndex();
@@ -1294,7 +1319,7 @@ class ExtendedStabilizer
         return outcome;
     }
 
-    void PruneComponents(ExtendedFrame &frame)
+    void PruneComponents(detail::FrameComponents &frame)
     {
         const bool approximate = approximationPolicy.mode == ExtendedStabilizerApproximationMode::Approximate;
         const size_t originalSize = frame.GetFrameSize();
@@ -3337,8 +3362,8 @@ class ExtendedStabilizer
         return PauliExpectation(frame, pauliActionWorkspace);
     }
 
-    bool MeasureSingleStabilizer(ExtendedFrame &frame, size_t qubit, const CliffordBasisMap::Row &observable,
-                                 size_t pivot, const bool *forcedOutcome, bool rebase)
+    bool MeasureSingleStabilizer(detail::FrameComponents &frame, size_t qubit, const CliffordBasisMap::Row &observable,
+                                 size_t pivot, const bool *forcedOutcome, CliffordBasisMap *basis)
     {
         const auto *label = frame.signs.LabelWords(0);
         if (pivot == NoPivot)
@@ -3392,8 +3417,8 @@ class ExtendedStabilizer
             frame.amplitudes.front() *= negate ? -phase : phase;
         }
         CliffordBasisMap::RelabelZ(observable, pivot, outcome, frame.signs.LabelWords(0));
-        if (rebase)
-            frame.cliffordBasis.RebaseZ(qubit, pivot, enableMultithreading);
+        if (basis)
+            basis->RebaseZ(qubit, pivot, enableMultithreading);
         frame.InvalidateComponentIndex();
         return outcome;
     }

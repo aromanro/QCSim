@@ -497,41 +497,8 @@ class QubitRegister : public QubitRegisterCalculator<VectorClass, MatrixClass>,
 
     void ApplyGates(const std::vector<Gates::AppliedGate<MatrixClass>> &gates)
     {
-        using Batch = detail::DenseGateBatch<MatrixClass>;
-        if constexpr (VectorClass::InnerStrideAtCompileTime == 1 &&
-                      std::is_same_v<typename VectorClass::Scalar, std::complex<double>> &&
-                      std::is_same_v<typename MatrixClass::Scalar, std::complex<double>>)
-        {
-            if (!recordGates && Batch::Enabled(NrBasisStates, gates.size(), UseMultithreading()))
-            {
-                Batch batch(registerStorage.data(), NrBasisStates);
-                for (const auto &gate : gates)
-                {
-                    if (gate.getCompactPayload())
-                    {
-                        batch.Flush();
-                        ApplyGate(gate);
-                        continue;
-                    }
-                    const auto q1 = gate.getQubit1(), q2 = gate.getQubit2(), q3 = gate.getQubit3();
-                    size_t arity;
-                    try
-                    {
-                        arity = ValidateDenseGate(gate, q1, q2, q3);
-                    }
-                    catch (const std::invalid_argument &)
-                    {
-                        batch.Flush();
-                        throw;
-                    }
-                    batch.AddGate(gate.getRawOperatorMatrix(), gate.getStructure(),
-                                  {size_t{1} << q1, arity > 1 ? size_t{1} << q2 : 0, arity > 2 ? size_t{1} << q3 : 0},
-                                  static_cast<unsigned>(arity));
-                }
-                batch.Flush();
-                return;
-            }
-        }
+        if (TryApplyGateBatch(gates, false))
+            return;
         for (const auto &gate : gates)
             ApplyGate(gate);
     }
@@ -613,8 +580,9 @@ class QubitRegister : public QubitRegisterCalculator<VectorClass, MatrixClass>,
 
         try
         {
-            for (const auto &gate : computeGates)
-                ReplayRecordedGate(gate, false);
+            if (!TryApplyGateBatch(computeGates, false))
+                for (const auto &gate : computeGates)
+                    ReplayRecordedGate(gate, false);
         }
         catch (...)
         {
@@ -634,8 +602,9 @@ class QubitRegister : public QubitRegisterCalculator<VectorClass, MatrixClass>,
 
         try
         {
-            for (auto gate = computeGates.rbegin(); gate != computeGates.rend(); ++gate)
-                ReplayRecordedGate(*gate, true);
+            if (!TryApplyGateBatch(computeGates, true))
+                for (auto gate = computeGates.rbegin(); gate != computeGates.rend(); ++gate)
+                    ReplayRecordedGate(*gate, true);
         }
         catch (...)
         {
@@ -1289,6 +1258,56 @@ class QubitRegister : public QubitRegisterCalculator<VectorClass, MatrixClass>,
                 computeGates.pop_back();
             throw;
         }
+    }
+
+    bool TryApplyGateBatch(const std::vector<Gates::AppliedGate<MatrixClass>> &gates, bool adjoint)
+    {
+        using Batch = detail::DenseGateBatch<MatrixClass>;
+        if constexpr (VectorClass::InnerStrideAtCompileTime == 1 &&
+                      std::is_same_v<typename VectorClass::Scalar, std::complex<double>> &&
+                      std::is_same_v<typename MatrixClass::Scalar, std::complex<double>>)
+        {
+            if (!recordGates && Batch::Enabled(NrBasisStates, gates.size(), UseMultithreading()))
+            {
+                // Full-register matrices can replace the storage underlying the tile view.
+                if (std::any_of(gates.begin(), gates.end(), [](const auto &gate) {
+                        return !gate.getCompactPayload() && gate.getRawOperatorMatrix().rows() > 8;
+                    }))
+                    return false;
+                Batch batch(registerStorage.data(), NrBasisStates);
+                const auto append = [&](const auto &gate) {
+                    if (gate.getCompactPayload())
+                    {
+                        batch.Flush();
+                        ApplyGate(gate);
+                        return;
+                    }
+                    const auto q1 = gate.getQubit1(), q2 = gate.getQubit2(), q3 = gate.getQubit3();
+                    size_t arity;
+                    try
+                    {
+                        arity = ValidateDenseGate(gate, q1, q2, q3);
+                    }
+                    catch (const std::invalid_argument &)
+                    {
+                        batch.Flush();
+                        throw;
+                    }
+                    batch.AddGate(gate.getRawOperatorMatrix(), gate.getStructure(),
+                                  {size_t{1} << q1, arity > 1 ? size_t{1} << q2 : 0, arity > 2 ? size_t{1} << q3 : 0},
+                                  static_cast<unsigned>(arity));
+                };
+                if (adjoint)
+                    for (auto gate = gates.rbegin(); gate != gates.rend(); ++gate)
+                        append(gate->Adjoint());
+                else
+                    for (const auto &gate : gates)
+                        append(gate);
+                batch.Flush();
+                return true;
+            }
+        }
+        return false;
     }
 
     void ReplayRecordedGate(const Gates::AppliedGate<MatrixClass> &gate, bool adjoint)

@@ -13,11 +13,29 @@ namespace QC
 {
 namespace TensorNetworks
 {
+// A group of shots shares the same large site tensors while they are still in cache.
+template <class Vector, class BondSize>
+size_t TensorSampleBlockSize(size_t sites, size_t depth, size_t shots, BondSize bondSize)
+{
+    constexpr size_t maxBytes = 1024 * 1024;
+    if (shots < 16 || depth == sites || sites > maxBytes)
+        return 1;
+    size_t largestBond = 0;
+    for (size_t site = depth ? depth - 1 : 0; site < sites; ++site)
+        largestBond = std::max(largestBond, bondSize(site));
+    if (largestBond < 32 || largestBond > maxBytes / sizeof(std::complex<double>))
+        return 1;
+    const size_t bytesPerShot = sizeof(Vector) + sizeof(std::vector<unsigned char>) + sites +
+                                (sites - depth) * sizeof(double) + largestBond * sizeof(std::complex<double>);
+    return std::max<size_t>(1, std::min({shots, size_t{32}, maxBytes / bytesPerShot}));
+}
+
 // Each node holds a normalized left environment for a physical outcome prefix. Reuse is
 // confined to this batch. Draw one random value per site in exactly the original shot order.
-template <class Vector, class BondSize, class Branches, class Normalize, class Draw, class Emit>
+template <class Vector, class BondSize, class Branches, class Normalize, class Engine, class Draw, class Pick,
+          class Emit>
 void ForEachTensorSample(size_t sites, size_t shots, BondSize bondSize, Branches branches, Normalize normalize,
-                         Draw draw, Emit emit)
+                         Engine &rng, Draw draw, Pick pick, Emit emit)
 {
     struct Node
     {
@@ -46,17 +64,14 @@ void ForEachTensorSample(size_t sites, size_t shots, BondSize bondSize, Branches
         tree.resize(2 * level);
         tree[1].left.setOnes(1, 1);
     }
-    std::vector<unsigned char> bits(sites);
-    Vector left, zero, one;
-    for (size_t shot = 0; shot < shots; ++shot)
-    {
+    const auto prefix = [&](auto &engine, auto &bits, Vector &left) {
         size_t node = 1;
         for (size_t site = 0; site < depth; ++site)
         {
             Node &parent = tree[node];
             if (parent.probability < 0.)
                 parent.probability = branches(site, parent.left, tree[2 * node].left, tree[2 * node + 1].left);
-            const bool bit = draw(parent.probability);
+            const bool bit = pick(draw(engine), parent.probability);
             bits[site] = bit;
             node = 2 * node + bit;
             Node &child = tree[node];
@@ -72,17 +87,59 @@ void ForEachTensorSample(size_t sites, size_t shots, BondSize bondSize, Branches
                 left = tree[node].left;
             else
                 left.setOnes(1, 1);
-            for (size_t site = depth; site < sites; ++site)
-            {
-                const double probability = branches(site, left, zero, one);
-                const bool bit = draw(probability);
-                bits[site] = bit;
-                Vector &next = bit ? one : zero;
-                normalize(site, bit, probability, left, next);
-                left.swap(next);
-            }
         }
-        emit(bits);
+    };
+    Vector zero, one;
+    const auto advance = [&](size_t site, Vector &left, const auto &choose) {
+        const double probability = branches(site, left, zero, one);
+        const bool bit = choose(probability);
+        Vector &next = bit ? one : zero;
+        normalize(site, bit, probability, left, next);
+        left.swap(next);
+        return bit;
+    };
+
+    const size_t block = TensorSampleBlockSize<Vector>(sites, depth, shots, bondSize);
+    if (block == 1)
+    {
+        std::vector<unsigned char> bits(sites);
+        Vector left;
+        const auto choose = [&](double p) { return pick(draw(rng), p); };
+        for (size_t shot = 0; shot < shots; ++shot)
+        {
+            prefix(rng, bits, left);
+            for (size_t site = depth; site < sites; ++site)
+                bits[site] = advance(site, left, choose);
+            emit(bits);
+        }
+        return;
+    }
+
+    std::vector<Vector> left(block);
+    std::vector<std::vector<unsigned char>> bits(block, std::vector<unsigned char>(sites));
+    std::vector<double> draws((sites - depth) * block);
+    for (size_t remainingShots = shots; remainingShots;)
+    {
+        const size_t count = std::min(remainingShots, block);
+        // Generate each shot's draws in order, then visit the unshared suffix site by site.
+        // Commit the generator only after the corresponding shots have been emitted.
+        auto nextRng = rng;
+        for (size_t i = 0; i < count; ++i)
+        {
+            prefix(nextRng, bits[i], left[i]);
+            for (size_t site = depth; site < sites; ++site)
+                draws[(site - depth) * block + i] = draw(nextRng);
+        }
+        for (size_t site = depth; site < sites; ++site)
+        {
+            const double *siteDraws = draws.data() + (site - depth) * block;
+            for (size_t i = 0; i < count; ++i)
+                bits[i][site] = advance(site, left[i], [&](double p) { return pick(siteDraws[i], p); });
+        }
+        for (size_t i = 0; i < count; ++i)
+            emit(bits[i]);
+        rng = nextRng;
+        remainingShots -= count;
     }
 }
 

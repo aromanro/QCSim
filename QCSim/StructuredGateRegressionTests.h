@@ -1097,6 +1097,12 @@ inline bool DenseStatevectorBatch()
     if ((reference.getRegisterStorage() - batched.getRegisterStorage()).norm() > 2E-12)
         return false;
 
+    batched.Compute();
+    for (const auto &gate : circuit)
+        reference.ApplyGate(gate);
+    if ((reference.getRegisterStorage() - batched.getRegisterStorage()).norm() > 2E-12)
+        return false;
+
     const double residual = std::ldexp(1., -80);
     Eigen::MatrixXcd almostIdentity = Eigen::Matrix2cd::Identity();
     almostIdentity(0, 1) = residual;
