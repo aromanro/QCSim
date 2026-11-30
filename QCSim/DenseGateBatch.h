@@ -124,12 +124,17 @@ template <class MatrixClass> class DenseGateBatch
         return operations.back();
     }
 
+    static constexpr size_t LowestSetBit(size_t bits)
+    {
+        return bits & ~(bits - 1);
+    }
+
     static size_t Expand(size_t index, size_t mask)
     {
         size_t offset = 0;
         for (; index; index >>= 1, mask &= mask - 1)
             if (index & 1)
-                offset |= mask & -mask;
+                offset |= LowestSetBit(mask);
         return offset;
     }
 
@@ -139,7 +144,7 @@ template <class MatrixClass> class DenseGateBatch
         size_t outside = (count - 1) ^ mask;
         for (unsigned bits = Clifford::detail::Popcount(mask); bits < TileBits; ++bits)
         {
-            mask |= outside & -outside;
+            mask |= LowestSetBit(outside);
             outside &= outside - 1;
         }
         const size_t run = (mask + 1) & ~mask;
