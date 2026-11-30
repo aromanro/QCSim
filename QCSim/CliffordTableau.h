@@ -487,18 +487,31 @@ class PackedTableau
         return {{words ? s.x : nullptr, qubits}, {words ? s.z : nullptr, qubits}, {s.phase, s.x, words}};
     }
 
+    // Callers exchange disjoint rows. Fixed-size blocks can move both planes
+    // without the overlap checks in a general range swap.
+    template <size_t Count> static void ExchangeWords(Word *left, Word *right) noexcept
+    {
+        Word saved[Count];
+        std::memcpy(saved, left, sizeof(saved));
+        std::memcpy(left, right, sizeof(saved));
+        std::memcpy(right, saved, sizeof(saved));
+    }
+
     void Exchange(size_t a, PackedTableau &other, size_t b) noexcept
     {
         if (words == 1)
-        {
-            Word *left = &bits[2 * a], *right = &other.bits[2 * b];
-            std::swap(left[0], right[0]);
-            std::swap(left[1], right[1]);
-        }
+            ExchangeWords<2>(&bits[2 * a], &other.bits[2 * b]);
         else
         {
             Word *left = &bits[WordOffset(a)], *right = &other.bits[other.WordOffset(b)];
-            std::swap_ranges(left, left + 2 * words, right);
+            if (words % 2 != 0)
+            {
+                ExchangeWords<2>(left, right);
+                left += 2;
+                right += 2;
+            }
+            for (size_t pairs = words / 2; pairs != 0; --pairs, left += 4, right += 4)
+                ExchangeWords<4>(left, right);
         }
         if (!hasWritableView && !other.hasWritableView)
         {
@@ -544,23 +557,34 @@ class PackedTableau
         return parity;
     }
 
+    // Short rows have two adjacent, unpadded planes. Compute the phase before
+    // XORing both planes as one fixed-size block.
+    template <size_t Words> void MultiplyShortRow(size_t a, const PackedTableau &other, size_t b, unsigned phase) noexcept
+    {
+        Word *left = &bits[2 * Words * a];
+        const Word *right = &other.bits[2 * Words * b];
+        Word parity = 0;
+        for (size_t w = 0; w < Words; ++w)
+            parity ^= left[Words + w] & right[w];
+        for (size_t w = 0; w < 2 * Words; ++w)
+            left[w] ^= right[w];
+        phases[a] = static_cast<uint8_t>(OrderedPhaseFlag + ((phase + 2 * Popcount(parity)) & 3U));
+    }
+
     // Ordered multiplication needs one parity reduction: passing the left Z factors
     // through the right X factors contributes (-1)^(z_left . x_right).
     void MultiplyRow(size_t a, const PackedTableau &other, size_t b, unsigned extraPhase = 0) noexcept
     {
-        if (words == 1 && !(phases[a] & WritablePhaseFlag))
+        // Exposed writable rows retain Hermitian signs and take the general path.
+        if (words <= 3 && (phases[a] & other.phases[b] & OrderedPhaseFlag))
         {
-            Word *left = &bits[2 * a];
-            const Word *right = &other.bits[2 * b];
-            const auto ordered = [](uint8_t byte, const Word *row) {
-                return (byte & OrderedPhaseFlag) ? byte & 3U : (2U * byte + Popcount(row[0] & row[1])) & 3U;
-            };
-            const unsigned phase = ordered(phases[a], left) + ordered(other.phases[b], right) + extraPhase;
-            const Word overlap = left[1] & right[0];
-            left[0] ^= right[0];
-            left[1] ^= right[1];
-            phases[a] = static_cast<uint8_t>(OrderedPhaseFlag + ((phase + 2 * Popcount(overlap)) & 3U));
-            return;
+            const unsigned phase = phases[a] + other.phases[b] + extraPhase;
+            switch (words)
+            {
+            case 1: return MultiplyShortRow<1>(a, other, b, phase);
+            case 2: return MultiplyShortRow<2>(a, other, b, phase);
+            case 3: return MultiplyShortRow<3>(a, other, b, phase);
+            }
         }
         auto left = Storage(a);
         const auto right = other.Storage(b);
@@ -789,13 +813,21 @@ class InverseMap
     // measured is scratch storage of the same width.
     void CollapseZ(size_t qubit, size_t pivot, bool outcome, TableauRow<false> measured, int workers) noexcept
     {
-        // Up to four words, fixed loop bounds keep the measured image in registers.
+        // Fixed-width kernels reuse the measured image across unpadded rows.
         switch (z.words)
         {
         case 1: return CollapseShort<1>(qubit, pivot, outcome);
         case 2: return CollapseShort<2>(qubit, pivot, outcome);
         case 3: return CollapseShort<3>(qubit, pivot, outcome);
         case 4: return CollapseShort<4>(qubit, pivot, outcome);
+        case 5: return CollapseShort<5>(qubit, pivot, outcome);
+        case 6: return CollapseShort<6>(qubit, pivot, outcome);
+        case 7: return CollapseShort<7>(qubit, pivot, outcome);
+        case 8:
+            // At 512 qubits CollapseWorkers can already select a parallel scan.
+            if (workers <= 1)
+                return CollapseShort<8>(qubit, pivot, outcome);
+            break;
         }
         measured.CopyFrom(std::as_const(z)[qubit]);
         const size_t pivotWord = pivot / 64;
@@ -858,6 +890,42 @@ class InverseMap
         const Word mask = Word(1) << (pivot % 64);
         const auto project = [&](PackedTableau &table, bool imageX) {
             // These widths use two adjacent, unpadded planes per row.
+            if constexpr (W > 4)
+            {
+                const auto update = [&](size_t q, Word *bits) {
+                    const bool anticommutes = imageX && q == qubit;
+                    if (!(bits[pivotWord] & mask))
+                    {
+                        bits[pivotWord] |= anticommutes ? mask : 0;
+                        bits[W + pivotWord] &= ~mask;
+                        return;
+                    }
+                    RowStorage row{bits, bits + W, &table.phases[q]};
+                    const unsigned phase = row.OrderedPhase(W) + measuredPhase + 2 * unsigned(anticommutes != outcome);
+                    // Reversing the planes accumulates old X & measured Z for the rebasing phase.
+                    const Word overlap = PackedTableau::XorProduct(row.z, row.x, mz.data(), mx.data(), W);
+                    row.x[pivotWord] = (row.x[pivotWord] & ~mask) | (anticommutes ? mask : 0);
+                    row.z[pivotWord] |= mask;
+                    row.SetOrdered(phase + 2 * Popcount(overlap), W);
+                };
+                // A sparse pivot can leave a group of rows untouched. The X image
+                // of the measured qubit must still be updated when its pivot is clear.
+                constexpr size_t group = 4;
+                size_t q = 0;
+                Word *bits = table.bits.get();
+                for (; table.rows - q >= group; q += group, bits += 2 * W * group)
+                {
+                    Word active = 0;
+                    for (size_t k = 0; k < group; ++k)
+                        active |= bits[2 * W * k + pivotWord] | bits[2 * W * k + W + pivotWord];
+                    if ((active & mask) || (imageX && q <= qubit && qubit < q + group))
+                        for (size_t k = 0; k < group; ++k)
+                            update(q + k, bits + 2 * W * k);
+                }
+                for (; q < table.rows; ++q, bits += 2 * W)
+                    update(q, bits);
+                return;
+            }
             Word *bits = table.bits.get();
             for (size_t q = 0; q < table.rows; ++q, bits += 2 * W)
             {

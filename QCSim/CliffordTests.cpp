@@ -1280,24 +1280,32 @@ bool CliffordBoundaryRegression()
                            sim.ExpectationValue("Z") == 1.0,
                        "Basis index bounds and short Pauli strings"))
         return false;
-    CliffordRegressionSimulator bell(259);
-    bell.ApplyH(65);
-    bell.ApplyCX(258, 65);
-    std::string observable(259, 'i');
-    observable[65] = 'x';
-    if (!CliffordCheck(bell.ExpectationValue(observable) == 0., "A logical X beyond the first word has zero expectation"))
-        return false;
-    observable[258] = 'x';
-    if (!CliffordCheck(bell.ExpectationValue(observable) == 1., "Two off-diagonal images can give a stabilizer"))
-        return false;
-    observable[65] = observable[258] = 'y';
-    if (!CliffordCheck(bell.ExpectationValue(observable) == -1., "The product of two physical Y factors has its sign"))
-        return false;
-    observable[0] = 'x';
-    observable.back() = '?';
-    if (!CliffordCheck(CliffordRejects<std::runtime_error>([&] { bell.ExpectationValue(observable); }),
-                       "A nonzero logical X word still validates the rest of the string"))
-        return false;
+    for (size_t width : {100, 160, 259, 321, 385, 449})
+    {
+        CliffordRegressionSimulator bell(width);
+        const size_t last = width - 1;
+        bell.ApplyH(last);
+        bell.ApplyCX(65, last);
+        std::string observable(width, 'i');
+        observable[65] = 'x';
+        if (!CliffordCheck(bell.ExpectationValue(observable) == 0., "A logical X beyond the first word has zero expectation"))
+            return false;
+        observable[last] = 'x';
+        if (!CliffordCheck(bell.ExpectationValue(observable) == 1., "Two off-diagonal images can give a stabilizer"))
+            return false;
+        observable[65] = observable[last] = 'y';
+        if (!CliffordCheck(bell.ExpectationValue(observable) == -1., "The product of two physical Y factors has its sign"))
+            return false;
+        observable[0] = 'x';
+        observable.back() = '?';
+        if (!CliffordCheck(CliffordRejects<std::runtime_error>([&] { bell.ExpectationValue(observable); }),
+                           "A nonzero logical X word still validates the rest of the string"))
+            return false;
+        const bool outcome = bell.MeasureQubit(65);
+        if (!CliffordCheck(bell.GetQubitProbability(last) == double(outcome) && bell.MeasureQubit(last) == outcome,
+                           "A projection with a pivot in the last packed word preserves the Bell correlation"))
+            return false;
+    }
     CliffordRegressionSimulator empty(0);
     if (!CliffordCheck(empty.AllProbabilities() == std::vector<double>{1.0} &&
                            empty.getBasisStateProbability(1) == 0.0 && empty.ExpectationValue("") == 1.0,

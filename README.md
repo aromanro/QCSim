@@ -141,6 +141,17 @@ LAPACKE for pools of two to four workers, or when both matrix dimensions are at 
 Other OpenBLAS splits use Eigen. An unconfigured many-core OpenBLAS installation can
 therefore give performance close to a pure Eigen build.
 
+The MPS/MPO threading flag applies to one simulator. With Eigen's default thread
+settings, disabling the flag selects a single-worker execution path.
+Enabling it allows parallel work when the operation
+and provider support it. A serial OpenBLAS build always uses one worker for the SVD.
+An application that owns a threaded OpenBLAS pool can call `openblas_set_num_threads(n)`
+once at startup, before launching concurrent work. Every client of that OpenBLAS
+library shares the setting, including other simulator instances.
+With a pthread pool of two to four workers, larger bond splits use LAPACKE with
+`SetMultithreading(true)` and use Eigen under QCSim's single-thread guard with
+`SetMultithreading(false)`.
+
 For pthread builds of OpenBLAS, set `OPENBLAS_NUM_THREADS=1` before starting the process
 to use the measured single-worker path. OpenMP builds of OpenBLAS use `OMP_NUM_THREADS`,
 which also affects other OpenMP work in the process. A serial OpenBLAS installation gives
