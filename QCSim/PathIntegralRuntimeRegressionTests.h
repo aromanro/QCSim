@@ -259,12 +259,71 @@ inline void QueryReuse()
     std::cout << "PASS " << checks << " repeated-target cache, endpoint keys, wide states and budget comparisons\n";
 }
 
+inline void OccupiedRegister()
+{
+    // The extra fixed high word forces the hash representation on the reference.
+    // Check iteration as well as lookup, since output order controls seeded draws.
+    constexpr unsigned width = 9;
+    using Key = PathIntegral::FastVectorBool;
+    Simulator compact, wide;
+    auto &a = compact.GetAmplitudes();
+    auto &b = wide.GetAmplitudes();
+    a[Key(width)] = b[Key(129)] = 1.;
+    const auto step = [&](const Gate &gate) {
+        compact.PropagateStep(gate, a);
+        wide.PropagateStep(gate, b);
+        Require(a.size() == b.size(), "Dense path index changed the number of amplitudes");
+        auto it = b.begin();
+        for (const auto &left : a)
+        {
+            const auto right = *it++;
+            Require(left.first.getWords()[0] == right.first.getWords()[0] && left.second == right.second &&
+                        a.at(left.first) == left.second,
+                    "Dense path index changed ordered amplitudes or lookup");
+        }
+    };
+    for (unsigned q = 0; q < width; ++q)
+        step(Gate(MatrixFor(0, 0.), q));
+    for (unsigned q = 0; q < width; ++q)
+    {
+        step(Gate(MatrixFor(3, 0.), q, (q + 3) % width));
+        step(Gate(Fourier(2), q, (q + 1) % width));
+        step(Gate(MatrixFor(1, .57), q));
+    }
+    step(Gate(Fourier(3), 7, 2, 0));
+    compact.SetSeed(157);
+    wide.SetSeed(157);
+    for (size_t shot = 0; shot < 128; ++shot)
+        Require(compact.MeasureNoCollapse().getWords()[0] == wide.MeasureNoCollapse().getWords()[0],
+                "Dense path index changed the random stream");
+    compact.SaveAmplitudes();
+    auto saved = compact.Clone();
+    a.erase(a.begin());
+    Require(a.size() + 1 == b.size(), "Dense path erase failed");
+    for (const auto &item : a)
+        Require(a.at(item.first) == item.second, "Dense path erase left an invalid index");
+    compact.RestoreAmplitudes();
+    // Raw public keys can carry set bits above the declared width.
+    uint64_t padded = uint64_t{1} << 42;
+    const Key key(&padded, width);
+    Require(a.find(key) == a.end(), "Unknown padded key was reported present");
+    a[key] = 3.;
+    Require(a.at(key) == 3. && a.size() == saved.GetAmplitudes().size() + 1,
+            "Padded path key did not survive index conversion");
+    compact.RestoreAmplitudes();
+    Matrix projector = Matrix::Zero(2, 2);
+    projector(0, 0) = 1.;
+    for (unsigned q = 0; q < width; ++q)
+        step(Gate(projector, q));
+}
+
 inline void Run()
 {
     Transitions();
     UnusualThresholds();
     Cuts();
     QueryReuse();
+    OccupiedRegister();
 }
 } // namespace PathIntegralRuntimeRegression
 } // namespace QC

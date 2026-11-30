@@ -292,8 +292,7 @@ class CliffordBasisMap
         // SaveState/RestoreState copy equal shapes without allocating.
         if (inverseX.HasSameShape(other.inverseX))
         {
-            inverseX.CopyFrom(other.inverseX);
-            inverseZ.CopyFrom(other.inverseZ);
+            Tableau::CopyInversePair(inverseX, inverseZ, other.inverseX, other.inverseZ);
         }
         else
         {
@@ -478,14 +477,18 @@ class CliffordBasisMap
     // pivot) with the pivot set to the outcome.
     void MeasureZ(size_t physicalQubit, size_t pivot, bool outcome, Word *label, bool multithreading) noexcept
     {
-        const auto measured = inverseZ[physicalQubit];
+        RelabelZ(ImageZ(physicalQubit), pivot, outcome, label);
+        RebaseZ(physicalQubit, pivot, multithreading);
+    }
+
+    static void RelabelZ(const Row &measured, size_t pivot, bool outcome, Word *label) noexcept
+    {
         const size_t pivotWord = pivot / BitsPerWord;
         const Word mask = Word(1) << (pivot % BitsPerWord);
         if (label[pivotWord] & mask)
             for (size_t word = 0; word < measured.Words(); ++word)
                 label[word] ^= measured.X.words[word];
         label[pivotWord] = outcome ? (label[pivotWord] | mask) : (label[pivotWord] & ~mask);
-        RebaseZ(physicalQubit, pivot, multithreading);
     }
 
     // Rebase only the map, with the same pivot. Component labels carry
@@ -493,7 +496,7 @@ class CliffordBasisMap
     // directly when post-measurement labels were built in the new basis.
     void RebaseZ(size_t physicalQubit, size_t pivot, bool multithreading) noexcept
     {
-        assert(inverseZ[physicalQubit].X[pivot]);
+        assert(std::as_const(inverseZ)[physicalQubit].X[pivot]);
         Map().CollapseZ(physicalQubit, pivot, false, work[MeasuredRow],
                         Clifford::detail::CollapseWorkers(GetNrQubits(), multithreading));
     }
@@ -528,51 +531,44 @@ class CliffordBasisMap
     mutable Tableau work;
 };
 
-// Performance-oriented frame used by ExtendedStabilizer.  Component signs
-// are logical computational-basis labels b in the moving Clifford basis U,
-// so a component represents amplitude * U|b>.  The signed Clifford map owns
-// the complete phase convention; no unpacked stabilizers, row maps, or phase
-// correction vectors are duplicated here.
-class ExtendedFrame
+class ExtendedStabilizer;
+
+namespace detail
+{
+// Coefficients and labels in a Clifford basis. Terminal sampling changes only
+// these components once the signed measurement observables have been prepared.
+class FrameComponents
 {
   public:
     using Word = PackedComponentLabels::Word;
 
-    explicit ExtendedFrame(size_t nrQubits)
-        : amplitudes(1, std::complex<double>(1.0, 0.0)), signs(nrQubits, 1), cliffordBasis(nrQubits),
-          nextSigns(nrQubits, 0)
+    explicit FrameComponents(size_t nrQubits)
+        : amplitudes(1, std::complex<double>(1.0, 0.0)), signs(nrQubits, 1), nextSigns(nrQubits, 0)
     {
     }
 
-    ExtendedFrame(const ExtendedFrame &other)
-        : amplitudes(other.amplitudes), signs(other.signs), cliffordBasis(other.cliffordBasis),
-          nextSigns(other.GetNrQubits(), 0)
+    FrameComponents(const FrameComponents &other)
+        : amplitudes(other.amplitudes), signs(other.signs), nextSigns(other.signs.GetNrBits(), 0)
     {
     }
 
-    ExtendedFrame &operator=(const ExtendedFrame &other)
+    FrameComponents &operator=(const FrameComponents &other)
     {
         if (this == &other)
             return *this;
         amplitudes = other.amplitudes;
         signs = other.signs;
-        cliffordBasis = other.cliffordBasis;
         componentIndexValid = false;
         nextAmplitudes.clear();
-        nextSigns.Reset(other.GetNrQubits());
+        nextSigns.Reset(other.signs.GetNrBits());
         measurementPairs.clear();
         componentOrderWorkspace.clear();
         componentMagnitudeWorkspace.clear();
         return *this;
     }
 
-    ExtendedFrame(ExtendedFrame &&) noexcept = default;
-    ExtendedFrame &operator=(ExtendedFrame &&) noexcept = default;
-
-    size_t GetNrQubits() const noexcept
-    {
-        return cliffordBasis.GetNrQubits();
-    }
+    FrameComponents(FrameComponents &&) noexcept = default;
+    FrameComponents &operator=(FrameComponents &&) noexcept = default;
 
     size_t GetFrameSize() const noexcept
     {
@@ -600,10 +596,9 @@ class ExtendedFrame
 
     std::vector<std::complex<double>> amplitudes;
     PackedComponentLabels signs;
-    CliffordBasisMap cliffordBasis;
 
   private:
-    friend class ExtendedStabilizer;
+    friend class QC::ExtendedStabilizer;
 
     mutable PackedComponentIndex componentIndex;
     mutable bool componentIndexValid = false;
@@ -612,6 +607,28 @@ class ExtendedFrame
     std::vector<std::pair<size_t, size_t>> measurementPairs;
     std::vector<size_t> componentOrderWorkspace;
     std::vector<double> componentMagnitudeWorkspace;
+};
+
+} // namespace detail
+
+// Performance-oriented frame used by ExtendedStabilizer.  Component signs
+// are logical computational-basis labels b in the moving Clifford basis U,
+// so a component represents amplitude * U|b>.  The signed Clifford map owns
+// the complete phase convention; no unpacked stabilizers, row maps, or phase
+// correction vectors are duplicated here.
+class ExtendedFrame : public detail::FrameComponents
+{
+  public:
+    explicit ExtendedFrame(size_t nrQubits) : FrameComponents(nrQubits), cliffordBasis(nrQubits)
+    {
+    }
+
+    size_t GetNrQubits() const noexcept
+    {
+        return cliffordBasis.GetNrQubits();
+    }
+
+    CliffordBasisMap cliffordBasis;
 };
 
 } // namespace QC

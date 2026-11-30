@@ -2475,7 +2475,7 @@ static double SequentialBasisStateProbability(const QC::ExtendedStabilizer &simu
 
 // Sampling must preserve the live and saved states and draw exactly what the
 // same shots of sequential measurements from a restored copy draw, both for
-// single basis states (affine support) and for superpositions (fallback).
+// single basis states (affine support) and for superpositions (prepared observables).
 static bool TestExtStabilizerSampling()
 {
     std::cout << "\nExtended Stabilizer sampling tests" << std::endl;
@@ -2483,10 +2483,12 @@ static bool TestExtStabilizerSampling()
     std::mt19937_64 rng(0x5A3D1E5ULL);
     std::mt19937 sampleGenerator(0x5A3D1E6U);
     size_t comparisons = 0, superpositions = 0, wide = 0;
-    for (size_t nrQubits : {1, 2, 5, 31, 64, 65, 130})
+    for (size_t nrQubits : {1, 2, 5, 31, 64, 65, 130, 257})
         for (int circuit = 0; circuit < 16; ++circuit)
         {
             QC::ExtendedStabilizer simulator(nrQubits);
+            if (circuit % 4 == 3)
+                simulator.SetApproximationPolicy(QC::ExtendedStabilizerApproximationPolicy::Approximate(1E-10, 8));
             size_t rotations = 0;
             for (size_t gate = 0; gate < 8 * nrQubits + 8; ++gate)
             {
@@ -2534,12 +2536,15 @@ static bool TestExtStabilizerSampling()
                 ++superpositions;
 
             std::vector<size_t> qubits;
-            const size_t width = 1 + rng() % std::min<size_t>(nrQubits + 3, 70);
+            // Long repeated requests exercise bounded preparation and the
+            // normalization of a previously observed deterministic outcome.
+            const size_t width =
+                circuit == 15 && nrQubits <= 65 ? 3 * nrQubits + 1 : 1 + rng() % std::min<size_t>(nrQubits + 3, 70);
             for (size_t bit = 0; bit < width; ++bit)
                 qubits.push_back(rng() % nrQubits);
             if (width > 32)
                 ++wide;
-            const size_t shots = 1 + rng() % 40;
+            const size_t shots = circuit == 13 ? 1 : 1 + rng() % 40;
 
             auto reference = simulator.Clone();
             const uint64_t seed = rng();

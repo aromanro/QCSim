@@ -205,12 +205,13 @@ class AmplitudeMap
 
     AmplitudeMap(const AmplitudeMap &other)
         : values(other.values), keys(other.keys), nBits(other.nBits), wordCount(other.wordCount),
-          occupied(other.occupied)
+          occupied(other.occupied), directIndex(other.directIndex)
     {
         // A snapshot should not inherit a peak-sized index after pruning.
         const size_t needed = TableSize(size());
         if (Excess(other.buckets.size(), needed))
         {
+            directIndex = false;
             buckets.resize(needed);
             Reindex();
         }
@@ -363,6 +364,7 @@ class AmplitudeMap
         if (Excess(buckets.capacity(), TableSize(previousSize)))
             std::vector<size_t>().swap(buckets);
         nBits = wordCount = occupied = 0;
+        directIndex = false;
     }
 
     void Release()
@@ -378,6 +380,7 @@ class AmplitudeMap
         std::swap(nBits, other.nBits);
         std::swap(wordCount, other.wordCount);
         std::swap(occupied, other.occupied);
+        std::swap(directIndex, other.directIndex);
     }
 
     void reserve(size_t count)
@@ -388,19 +391,20 @@ class AmplitudeMap
         if (wordCount)
             keys.reserve(count * wordCount);
         const size_t tableSize = TableSize(count);
-        if (tableSize > buckets.size())
+        if (!directIndex && tableSize > buckets.size())
             Rehash(tableSize);
     }
 
     template <class Key> Complex &operator[](const Key &key)
     {
         EnsureWidth(key.size());
+        CheckDirectKey(key);
         if (buckets.empty())
             Rehash(8);
         size_t slot = Slot(key);
         if (buckets[slot] && buckets[slot] != Deleted)
             return values[buckets[slot] - 1];
-        if (occupied + 1 > buckets.size() / 2)
+        if (!directIndex && occupied + 1 > buckets.size() / 2)
         {
             Rehash(size() + 1 > buckets.size() / 2 ? buckets.size() * 2 : buckets.size());
             slot = Slot(key);
@@ -456,7 +460,9 @@ class AmplitudeMap
     {
         assert(position.owner == this && position.index < size());
         const size_t index = position.index, last = size() - 1;
-        buckets[Slot(State(index))] = Deleted;
+        buckets[Slot(State(index))] = directIndex ? 0 : Deleted;
+        if (directIndex)
+            --occupied;
         if (index != last)
         {
             const size_t lastSlot = Slot(State(last));
@@ -511,7 +517,16 @@ class AmplitudeMap
             throw std::length_error("Path integral amplitude capacity exceeded");
         const size_t neededTable = TableSize(count);
         const bool releaseTable = Excess(buckets.capacity(), neededTable);
-        const size_t tableSize = releaseTable ? neededTable : std::max(neededTable, buckets.size());
+        // An exact label-to-row index avoids hashing and probing, retaining the same
+        // ordered entries (including zero amplitudes) and hence the same seeded draws.
+        // Promote only when the index fits the planned hash allocation. Reuse an
+        // existing dense table down to half this occupancy before switching back.
+        const size_t domain = width < std::numeric_limits<size_t>::digits ? size_t{1} << width : 0;
+        const bool useDirect =
+            count >= 128 && domain &&
+            (domain <= neededTable || (directIndex && domain == buckets.size() && domain / 2 <= neededTable));
+        const size_t tableSize =
+            useDirect ? domain : (releaseTable ? neededTable : std::max(neededTable, buckets.size()));
         // Size scratch storage against the next output, not its previous
         // population (or the zero population immediately after clear()).
         values.clear();
@@ -520,6 +535,7 @@ class AmplitudeMap
         nBits = width;
         wordCount = words;
         occupied = 0;
+        directIndex = useDirect;
         if (Excess(values.capacity(), count))
             std::vector<Complex>().swap(values);
         if (Excess(keys.capacity() / words, count))
@@ -535,7 +551,8 @@ class AmplitudeMap
     {
         // Only used for distinct output groups, in a freshly prepared map.
         assert(key.size() == nBits && occupied == size());
-        if (size() + 1 > buckets.size() / 2)
+        CheckDirectKey(key);
+        if (!directIndex && size() + 1 > buckets.size() / 2)
             Rehash(buckets.size() * 2);
         if (values.size() == values.capacity() || keys.capacity() < (size() + 1) * wordCount)
         {
@@ -549,9 +566,15 @@ class AmplitudeMap
         keys.resize((index + 1) * wordCount);
         std::copy_n(key.getWords(), wordCount, keys.data() + index * wordCount);
         values.push_back(amplitude);
-        size_t slot = Hash(key) & (buckets.size() - 1);
-        while (buckets[slot])
-            slot = (slot + 1) & (buckets.size() - 1);
+        size_t slot;
+        if (directIndex)
+            slot = static_cast<size_t>(key.getWords()[0]);
+        else
+        {
+            slot = Hash(key) & (buckets.size() - 1);
+            while (buckets[slot])
+                slot = (slot + 1) & (buckets.size() - 1);
+        }
         buckets[slot] = index + 1;
         ++occupied;
     }
@@ -580,6 +603,8 @@ class AmplitudeMap
 
     template <class Key> size_t Slot(const Key &key) const
     {
+        if (directIndex)
+            return static_cast<size_t>(key.getWords()[0]);
         size_t slot = Hash(key) & (buckets.size() - 1), firstDeleted = Deleted;
         for (;;)
         {
@@ -609,7 +634,7 @@ class AmplitudeMap
 
     template <class Key> size_t FindIndex(const Key &key) const
     {
-        if (empty() || key.size() != nBits)
+        if (empty() || key.size() != nBits || (directIndex && key.getWords()[0] >= buckets.size()))
             return size();
         const size_t entry = buckets[Slot(key)];
         return entry && entry != Deleted ? entry - 1 : size();
@@ -648,12 +673,28 @@ class AmplitudeMap
     void Rehash(size_t tableSize)
     {
         buckets.resize(tableSize);
+        directIndex = false;
         Reindex();
+    }
+
+    template <class Key> void CheckDirectKey(const Key &key)
+    {
+        // The public raw-word constructor permits nonzero padding beyond nBits.
+        // Preserve these distinct keys in a hash index when a caller supplies one.
+        if (directIndex && key.getWords()[0] >= buckets.size())
+            Rehash(TableSize(size() + 1));
     }
 
     void Reindex()
     {
         std::fill(buckets.begin(), buckets.end(), 0);
+        if (directIndex)
+        {
+            for (size_t i = 0; i < size(); ++i)
+                buckets[static_cast<size_t>(keys[i])] = i + 1;
+            occupied = size();
+            return;
+        }
         for (size_t i = 0; i < size(); ++i)
         {
             size_t slot = Hash(State(i)) & (buckets.size() - 1);
@@ -707,7 +748,14 @@ class AmplitudeMap
             // logical index before rebuilding avoids clearing the old peak;
             // CompactIfSparse separately releases excess physical capacity.
             if (shrinkIndex)
-                buckets.resize(std::min(buckets.size(), TableSize(output)));
+            {
+                const size_t needed = TableSize(output);
+                if (needed < buckets.size())
+                {
+                    buckets.resize(needed);
+                    directIndex = false;
+                }
+            }
             Reindex();
             CompactIfSparse();
         }
@@ -717,6 +765,7 @@ class AmplitudeMap
     std::vector<uint64_t> keys;
     std::vector<size_t> buckets;
     size_t nBits = 0, wordCount = 0, occupied = 0;
+    bool directIndex = false;
 };
 
 } // namespace PathIntegral

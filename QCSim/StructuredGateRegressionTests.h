@@ -1056,6 +1056,125 @@ inline bool BlockedDiagonals()
     return true;
 }
 
+inline bool DenseStatevectorBatch()
+{
+    constexpr size_t n = 22;
+    using Gate = Gates::AppliedGate<>;
+    QubitRegister<> reference(n, 1), batched(n, 1);
+    reference.setToEqualSuperposition();
+    batched.setToEqualSuperposition();
+    const Gates::RxGate<> rx(0.73);
+    const Gates::CNOTGate<> cx;
+    std::vector<Gate> circuit{
+        Gate(rx, 20),     Gate(cx, 3, 16), Gate(rx, 12),   Gate(cx, 19, 1), Gate::Diagonal({1., {0., 1.}}, {17}),
+        Gate(cx, 18, 13), Gate(rx, 21),    Gate(cx, 11, 9)};
+    for (const auto &gate : circuit)
+        reference.ApplyGate(gate);
+    batched.ApplyGates(circuit);
+    if ((reference.getRegisterStorage() - batched.getRegisterStorage()).norm() > 2E-12)
+        return false;
+
+    // A malformed trailing gate must leave the valid prefix on the live state.
+    auto invalid = circuit;
+    invalid.emplace_back(cx, 4, 4);
+    for (const auto &gate : circuit)
+        reference.ApplyGate(gate);
+    try
+    {
+        batched.ApplyGates(invalid);
+        return false;
+    }
+    catch (const std::invalid_argument &)
+    {
+    }
+    if ((reference.getRegisterStorage() - batched.getRegisterStorage()).norm() > 2E-12)
+        return false;
+
+    batched.ComputeStart();
+    batched.ApplyGates(circuit);
+    batched.ComputeEnd();
+    batched.Uncompute();
+    if ((reference.getRegisterStorage() - batched.getRegisterStorage()).norm() > 2E-12)
+        return false;
+
+    batched.Compute();
+    for (const auto &gate : circuit)
+        reference.ApplyGate(gate);
+    if ((reference.getRegisterStorage() - batched.getRegisterStorage()).norm() > 2E-12)
+        return false;
+
+    const double residual = std::ldexp(1., -80);
+    Eigen::MatrixXcd almostIdentity = Eigen::Matrix2cd::Identity();
+    almostIdentity(0, 1) = residual;
+    const Gates::PauliXGate<> x;
+    batched.setToBasisState(1);
+    batched.ApplyGates({Gate(almostIdentity, 0), Gate(x, 18), Gate(x, 18), Gate(x, 20), Gate(x, 20)});
+    return batched.getBasisStateAmplitude(0) == std::complex<double>(residual);
+}
+
+template <class Matrix> bool DenseDensityBatch()
+{
+    constexpr size_t n = 11;
+    using DM = DensityMatrix<Eigen::VectorXcd, Matrix>;
+    using Gate = Gates::AppliedGate<Matrix>;
+    using Channel = typename DM::AppliedSuperoperator;
+    std::vector<typename DM::Operation> ops;
+    const Gates::RyGate<Matrix> ry(0.42);
+    const Gates::CNOTGate<Matrix> cx;
+    const Gates::RxGate<Matrix> rx(-0.19);
+    // Deliberately asymmetric local indices expose swapped bra/ket or target order.
+    Matrix map = Matrix::Identity(16, 16);
+    map(7, 12) = std::complex<double>(0.4, 0.7);
+    map(13, 3) = std::complex<double>(0.4, -0.7);
+    ops.emplace_back(Gate(ry, 9));
+    ops.emplace_back(Gate(cx, 0, 8));
+    ops.emplace_back(Channel{map, 10, 2});
+    ops.emplace_back(Gate(rx, 6));
+    ops.emplace_back(Gate::Diagonal({1., {0., 1.}}, {4}));
+    ops.emplace_back(Gate(cx, 3, 5));
+    ops.emplace_back(Channel{map, 1, 7});
+    ops.emplace_back(Gate(rx, 10));
+
+    DM reference(n, 1), batched(n, 1);
+    const auto seed = State(size_t{1} << n, 0.12);
+    reference.setFromStatevector(seed);
+    batched.setFromStatevector(seed);
+    for (const auto &op : ops)
+        if (const auto *gate = std::get_if<Gate>(&op))
+            reference.ApplyGate(*gate);
+        else
+        {
+            const auto &channel = std::get<Channel>(op);
+            reference.ApplySuperoperator(channel.matrix, channel.qubit, channel.secondQubit);
+        }
+    ops.emplace_back(Channel{Matrix::Identity(3, 3), 0});
+    try
+    {
+        batched.ApplyOperations(ops);
+        return false;
+    }
+    catch (const std::invalid_argument &)
+    {
+    }
+    if ((reference.getDensityMatrix() - batched.getDensityMatrix()).norm() > 2E-12)
+        return false;
+
+    // Each one-qubit superoperator coefficient would overflow or underflow. The two ordinary gate
+    // passes keep their intermediate representable, and both compensating scales are exact powers of two.
+    const Matrix x = Gates::PauliXGate<Matrix>().getRawOperatorMatrix();
+    const double residual = std::ldexp(1., -80);
+    Matrix almostIdentity = Matrix::Identity(4, 4);
+    almostIdentity(0, 3) = residual;
+    const double mass = std::ldexp(1., 500);
+    batched.setToBasisState(1);
+    batched.setDensityMatrix(batched.getDensityMatrix() * mass);
+    ops = {Gate(Matrix(x * std::ldexp(1., -520)), 9), Gate(Matrix(x * std::ldexp(1., 520)), 9),
+           Channel{almostIdentity, 0}, Gate(x, 7), Gate(x, 7)};
+    batched.ApplyOperations(ops);
+    return batched.getDensityMatrix()(1, 1) == std::complex<double>(mass) &&
+           batched.getDensityMatrix()(0, 0) == std::complex<double>(residual * mass);
+}
+
 } // namespace StructuredGateTests
 } // namespace QC
 
@@ -1063,7 +1182,7 @@ inline bool StatevectorStructuredGateTests()
 {
     using namespace QC;
     StructuredGateTests::RestoreParallelSettings restore;
-    if (!StructuredGateTests::AppliedRecording())
+    if (!StructuredGateTests::DenseStatevectorBatch() || !StructuredGateTests::AppliedRecording())
         return false;
     if (!StructuredGateTests::BorrowedTables())
         return false;
@@ -1129,7 +1248,8 @@ inline bool DensityMatrixStructuredGateTests()
     QC::StructuredGateTests::RestoreParallelSettings restore;
     using RowMatrix = Eigen::Matrix<std::complex<double>, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
     std::cout << "Structured density gates, mixed states and storage orders..." << std::endl;
-    return QC::StructuredGateTests::AppliedDensity<Eigen::MatrixXcd>() &&
+    return QC::StructuredGateTests::DenseDensityBatch<Eigen::MatrixXcd>() && QC::StructuredGateTests::DenseDensityBatch<RowMatrix>() &&
+           QC::StructuredGateTests::AppliedDensity<Eigen::MatrixXcd>() &&
            QC::StructuredGateTests::AppliedDensity<RowMatrix>() &&
            QC::StructuredGateTests::Density<Eigen::MatrixXcd>(false) &&
            QC::StructuredGateTests::Density<Eigen::MatrixXcd>(true) &&

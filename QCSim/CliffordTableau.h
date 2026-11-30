@@ -1,15 +1,21 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "BitOps.h"
+#if !defined(QCSIM_DISABLE_SIMD) && !defined(QCSIM_DISABLE_AVX2) && (defined(__AVX2__) || defined(_M_AVX2))
+#include <immintrin.h>
+#endif
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -64,19 +70,67 @@ template <bool Const> struct BitSpan
     }
 };
 
+// A row's two Pauli planes are adjacent. Bits 0..1 of its phase hold either
+// a Hermitian sign or an ordered exponent (bit 2). Bit 3 marks a directly
+// writable public view, whose caller may subsequently edit raw words.
+inline constexpr uint8_t OrderedPhaseFlag = 4;
+inline constexpr uint8_t WritablePhaseFlag = 8;
+inline constexpr uint8_t PhaseEncodingMask = 7;
+
+struct RowStorage
+{
+    Word *x, *z;
+    uint8_t *phase;
+
+    unsigned Ys(size_t words) const noexcept
+    {
+        unsigned count = 0;
+        for (size_t w = 0; w < words; ++w)
+            count += Popcount(x[w] & z[w]);
+        return count;
+    }
+
+    bool Sign(size_t words) const noexcept
+    {
+        return (*phase & OrderedPhaseFlag) ? ((unsigned(*phase) - Ys(words)) & 2U) != 0 : (*phase & 1) != 0;
+    }
+
+    unsigned OrderedPhase(size_t words) const noexcept
+    {
+        return (*phase & OrderedPhaseFlag) ? *phase & 3U : (2U * *phase + Ys(words)) & 3U;
+    }
+
+    bool Writable() const noexcept
+    {
+        return (*phase & WritablePhaseFlag) != 0;
+    }
+
+    void SetOrdered(unsigned ordered, size_t words) noexcept
+    {
+        *phase = Writable() ? uint8_t(WritablePhaseFlag + (((ordered - Ys(words)) & 2U) >> 1)) : uint8_t(OrderedPhaseFlag + (ordered & 3U));
+    }
+};
+
 template <bool Const> struct SignReference
 {
     std::conditional_t<Const, const uint8_t *, uint8_t *> value;
+    const Word *x;
+    size_t words;
 
     operator bool() const noexcept
     {
-        return *value != 0;
+        if (!(*value & OrderedPhaseFlag))
+            return (*value & 1) != 0;
+        unsigned ys = 0;
+        for (size_t w = 0; w < words; ++w)
+            ys += Popcount(x[w] & x[words + w]);
+        return ((unsigned(*value) - ys) & 2U) != 0;
     }
 
     SignReference &operator=(bool sign) noexcept
     {
         static_assert(!Const, "Read-only row");
-        *value = sign;
+        *value = uint8_t((*value & WritablePhaseFlag) | unsigned(sign));
         return *this;
     }
 
@@ -87,7 +141,10 @@ template <bool Const> struct SignReference
 
     SignReference &operator^=(bool flip) noexcept
     {
-        return *this = (bool(*this) != flip);
+        static_assert(!Const, "Read-only row");
+        if (flip)
+            *value ^= (*value & OrderedPhaseFlag) ? 2 : 1;
+        return *this;
     }
 };
 
@@ -150,10 +207,7 @@ template <bool Const> struct TableauRow
 
     bool HasX() const noexcept
     {
-        for (size_t w = 0; w < Words(); ++w)
-            if (X.words[w])
-                return true;
-        return false;
+        return Words() && std::any_of(X.words, X.words + Words(), [](Word word) { return word != 0; });
     }
 
     // P(x,z) = (-1)^sign i^popcount(x&z) X^x Z^z. The extra phase
@@ -187,7 +241,7 @@ inline void SwapRows(TableauRow<false> left, TableauRow<false> right) noexcept
     right.PhaseSign = sign;
 }
 
-// All X/Z rows live in one allocation; no per-generator heap buffers.
+// Logical rows have fixed locations in the bit slab. Phases occupy a separate byte array.
 class PackedTableau
 {
   public:
@@ -197,15 +251,27 @@ class PackedTableau
     {
     }
 
-    PackedTableau(size_t rows, size_t qubits) : rows(rows), qubits(qubits), words(qubits / 64 + (qubits % 64 != 0))
+    PackedTableau(size_t rows, size_t qubits) : PackedTableau(rows, qubits, true)
     {
-        if (words > bits.max_size() / 2 || (words && rows > bits.max_size() / (2 * words)))
-            throw std::length_error("Clifford tableau exceeds container capacity");
-        bits.resize(2 * rows * words);
-        signs.resize(rows);
     }
 
-    PackedTableau(const PackedTableau &) = default;
+    PackedTableau(const PackedTableau &other) : PackedTableau(other.rows, other.qubits, false)
+    {
+        CopyFrom(other);
+    }
+
+    // Keep the stored phases of the selected rows, including repeated indices.
+    PackedTableau(const PackedTableau &source, const std::vector<size_t> &selected)
+        : PackedTableau(selected.size(), source.qubits)
+    {
+        for (size_t row = 0; row < rows; ++row)
+        {
+            assert(selected[row] < source.rows);
+            const auto from = source.Storage(selected[row]);
+            std::copy_n(from.x, 2 * words, Storage(row).x);
+            phases[row] = *from.phase & PhaseEncodingMask;
+        }
+    }
 
     PackedTableau(PackedTableau &&other) noexcept
     {
@@ -251,10 +317,36 @@ class PackedTableau
     void CopyFrom(const PackedTableau &other) noexcept
     {
         assert(HasSameShape(other));
-        if (this == &other)
+        if (this == &other || !rows)
             return;
-        std::copy(other.bits.begin(), other.bits.end(), bits.begin());
-        std::copy(other.signs.begin(), other.signs.end(), signs.begin());
+        std::memcpy(bits.get(), other.bits.get(), WordOffset(rows) * sizeof(Word));
+        if (!hasWritableView && !other.hasWritableView)
+        {
+            std::memcpy(phases.get(), other.phases.get(), rows);
+            return;
+        }
+        for (size_t r = 0; r < rows; ++r)
+        {
+            if (hasWritableView && (phases[r] & WritablePhaseFlag))
+                phases[r] = uint8_t(WritablePhaseFlag + other.Storage(r).Sign(words));
+            else
+                phases[r] = other.phases[r] & PhaseEncodingMask;
+        }
+    }
+
+    static void CopyInversePair(PackedTableau &x, PackedTableau &z, const PackedTableau &fromX,
+                                const PackedTableau &fromZ) noexcept
+    {
+        x.CopyFrom(fromX);
+        z.CopyFrom(fromZ);
+    }
+
+    static void CloneInversePair(PackedTableau &x, PackedTableau &z, const PackedTableau &fromX,
+                                 const PackedTableau &fromZ)
+    {
+        PackedTableau newX(fromX), newZ(fromZ);
+        x.swap(newX);
+        z.swap(newZ);
     }
 
     void clear() noexcept
@@ -265,8 +357,14 @@ class PackedTableau
 
     void Clear() noexcept
     {
-        std::fill(bits.begin(), bits.end(), Word(0));
-        std::fill(signs.begin(), signs.end(), uint8_t(0));
+        if (!rows)
+            return;
+        std::fill_n(bits.get(), WordOffset(rows), Word(0));
+        if (!hasWritableView)
+            std::fill_n(phases.get(), rows, uint8_t(0));
+        else
+            for (size_t r = 0; r < rows; ++r)
+                phases[r] &= WritablePhaseFlag;
     }
 
     void swap(PackedTableau &other) noexcept
@@ -274,42 +372,243 @@ class PackedTableau
         std::swap(rows, other.rows);
         std::swap(qubits, other.qubits);
         std::swap(words, other.words);
+        std::swap(stride, other.stride);
+        std::swap(hasWritableView, other.hasWritableView);
         bits.swap(other.bits);
-        signs.swap(other.signs);
+        phases.swap(other.phases);
     }
 
     TableauRow<false> operator[](size_t row) noexcept
     {
         assert(row < rows);
-        Word *x = words ? bits.data() + 2 * row * words : nullptr;
-        return {{x, qubits}, {words ? x + words : nullptr, qubits}, {signs.data() + row}};
+        auto result = EditRow(row);
+        phases[row] |= WritablePhaseFlag;
+        hasWritableView = true;
+        return result;
     }
 
     TableauRow<true> operator[](size_t row) const noexcept
     {
         assert(row < rows);
-        const Word *x = words ? bits.data() + 2 * row * words : nullptr;
-        return {{x, qubits}, {words ? x + words : nullptr, qubits}, {signs.data() + row}};
+        const auto s = Storage(row);
+        return {{words ? s.x : nullptr, qubits}, {words ? s.z : nullptr, qubits}, {s.phase, s.x, words}};
+    }
+
+    // If an image is diagonal it has no Y factors. Its Hermitian sign
+    // can then be read directly from either phase representation.
+    bool DiagonalSign(size_t row) const noexcept
+    {
+        const auto phase = phases[row];
+        return (phase & ((phase & OrderedPhaseFlag) ? 2U : 1U)) != 0;
+    }
+
+    // Accumulate in the ordered i^phase X^x Z^z representation.
+    void MultiplyInto(size_t row, Word *x, Word *z, unsigned &phase) const noexcept
+    {
+        const auto source = Storage(row);
+        phase += source.OrderedPhase(words) + 2 * Popcount(XorProduct(x, z, source.x, source.z, words));
+    }
+
+    // All subsequent observables commute with this measured row. After rebasing,
+    // a row that had X at the pivot has Z there, and all others have identity.
+    void RebaseCommutingRowsAfter(size_t measured, size_t pivot) noexcept
+    {
+        const size_t w = pivot / 64;
+        const Word mask = Word(1) << (pivot % 64);
+        for (size_t next = measured + 1; next < rows; ++next)
+        {
+            auto row = Storage(next);
+            if (row.x[w] & mask)
+            {
+                MultiplyRow(next, *this, measured);
+                // The product has no X at the pivot, so setting Z preserves its phase.
+                row.z[w] |= mask;
+            }
+            else if (row.z[w] & mask)
+                row.z[w] &= ~mask;
+        }
     }
 
     void SwapRows(size_t a, size_t b) noexcept
     {
-        if (a == b)
-            return;
-        for (size_t w = 0; w < 2 * words; ++w)
-            std::swap(bits[2 * a * words + w], bits[2 * b * words + w]);
-        std::swap(signs[a], signs[b]);
+        if (a != b)
+            Exchange(a, *this, b);
     }
 
     bool operator==(const PackedTableau &other) const noexcept
     {
-        return rows == other.rows && qubits == other.qubits && bits == other.bits && signs == other.signs;
+        if (!HasSameShape(other))
+            return false;
+        for (size_t r = 0; r < rows; ++r)
+            if (!((*this)[r] == other[r]))
+                return false;
+        return true;
     }
 
   private:
+    friend class InverseMap;
+
+    PackedTableau(size_t rows, size_t qubits, bool zero)
+        : rows(rows), qubits(qubits), words(qubits / 64 + (qubits % 64 != 0))
+    {
+        const auto maxWords = std::vector<Word>().max_size();
+        if (rows > std::vector<uint8_t>().max_size() || (stride && rows > maxWords / stride))
+            throw std::length_error("Clifford tableau exceeds container capacity");
+        if (!rows)
+            return;
+        // A zero-width scratch row still has a sign; give empty word ranges a valid base.
+        bits.reset(new Word[std::max(size_t(1), WordOffset(rows))]);
+        phases.reset(new uint8_t[rows]);
+        if (zero)
+        {
+            std::fill_n(bits.get(), WordOffset(rows), Word(0));
+            std::fill_n(phases.get(), rows, uint8_t(0));
+        }
+    }
+
+    static constexpr size_t CacheLineWords = 64 / sizeof(Word);
+
+    size_t WordOffset(size_t row) const noexcept
+    {
+        return row * stride;
+    }
+
+    RowStorage Storage(size_t row) const noexcept
+    {
+        Word *x = &bits[WordOffset(row)];
+        return {x, x + words, &phases[row]};
+    }
+
+    TableauRow<false> EditRow(size_t row) noexcept
+    {
+        auto s = Storage(row);
+        if (*s.phase & OrderedPhaseFlag)
+            *s.phase = s.Sign(words);
+        return {{words ? s.x : nullptr, qubits}, {words ? s.z : nullptr, qubits}, {s.phase, s.x, words}};
+    }
+
+    // Callers exchange disjoint rows. Fixed-size blocks can move both planes
+    // without the overlap checks in a general range swap.
+    template <size_t Count> static void ExchangeWords(Word *left, Word *right) noexcept
+    {
+        Word saved[Count];
+        std::memcpy(saved, left, sizeof(saved));
+        std::memcpy(left, right, sizeof(saved));
+        std::memcpy(right, saved, sizeof(saved));
+    }
+
+    void Exchange(size_t a, PackedTableau &other, size_t b) noexcept
+    {
+        if (words == 1)
+            ExchangeWords<2>(&bits[2 * a], &other.bits[2 * b]);
+        else
+        {
+            Word *left = &bits[WordOffset(a)], *right = &other.bits[other.WordOffset(b)];
+            if (words % 2 != 0)
+            {
+                ExchangeWords<2>(left, right);
+                left += 2;
+                right += 2;
+            }
+            for (size_t pairs = words / 2; pairs != 0; --pairs, left += 4, right += 4)
+                ExchangeWords<4>(left, right);
+        }
+        if (!hasWritableView && !other.hasWritableView)
+        {
+            std::swap(phases[a], other.phases[b]);
+            return;
+        }
+        const auto aPhase = phases[a], bPhase = other.phases[b];
+        phases[a] = bPhase & PhaseEncodingMask;
+        other.phases[b] = aPhase & PhaseEncodingMask;
+        if (aPhase & WritablePhaseFlag)
+            phases[a] = uint8_t(WritablePhaseFlag + Storage(a).Sign(words));
+        if (bPhase & WritablePhaseFlag)
+            other.phases[b] = uint8_t(WritablePhaseFlag + other.Storage(b).Sign(words));
+    }
+
+    // XOR the two Pauli strings and return the parity mask for commuting left Z past right X.
+    static Word XorProduct(Word *x, Word *z, const Word *rxWords, const Word *rzWords, size_t words) noexcept
+    {
+        Word parity = 0;
+        size_t w = 0;
+#if !defined(QCSIM_DISABLE_SIMD) && !defined(QCSIM_DISABLE_AVX2) && (defined(__AVX2__) || defined(_M_AVX2))
+        __m256i accumulated = _mm256_setzero_si256();
+        for (; w + 4 <= words; w += 4)
+        {
+            const auto lx = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x + w));
+            const auto lz = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(z + w));
+            const auto rx = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(rxWords + w));
+            const auto rz = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(rzWords + w));
+            accumulated = _mm256_xor_si256(accumulated, _mm256_and_si256(lz, rx));
+            _mm256_storeu_si256(reinterpret_cast<__m256i *>(x + w), _mm256_xor_si256(lx, rx));
+            _mm256_storeu_si256(reinterpret_cast<__m256i *>(z + w), _mm256_xor_si256(lz, rz));
+        }
+        alignas(32) Word lanes[4];
+        _mm256_store_si256(reinterpret_cast<__m256i *>(lanes), accumulated);
+        parity = lanes[0] ^ lanes[1] ^ lanes[2] ^ lanes[3];
+#endif
+        for (; w < words; ++w)
+        {
+            parity ^= z[w] & rxWords[w];
+            x[w] ^= rxWords[w];
+            z[w] ^= rzWords[w];
+        }
+        return parity;
+    }
+
+    // Short rows have two adjacent, unpadded planes. Compute the phase before
+    // XORing both planes as one fixed-size block.
+    template <size_t Words> void MultiplyShortRow(size_t a, const PackedTableau &other, size_t b, unsigned phase) noexcept
+    {
+        Word *left = &bits[2 * Words * a];
+        const Word *right = &other.bits[2 * Words * b];
+        Word parity = 0;
+        for (size_t w = 0; w < Words; ++w)
+            parity ^= left[Words + w] & right[w];
+        for (size_t w = 0; w < 2 * Words; ++w)
+            left[w] ^= right[w];
+        phases[a] = static_cast<uint8_t>(OrderedPhaseFlag + ((phase + 2 * Popcount(parity)) & 3U));
+    }
+
+    // Ordered multiplication needs one parity reduction: passing the left Z factors
+    // through the right X factors contributes (-1)^(z_left . x_right).
+    void MultiplyRow(size_t a, const PackedTableau &other, size_t b, unsigned extraPhase = 0) noexcept
+    {
+        // Exposed writable rows retain Hermitian signs and take the general path.
+        if (words <= 3 && (phases[a] & other.phases[b] & OrderedPhaseFlag))
+        {
+            const unsigned phase = phases[a] + other.phases[b] + extraPhase;
+            switch (words)
+            {
+            case 1: return MultiplyShortRow<1>(a, other, b, phase);
+            case 2: return MultiplyShortRow<2>(a, other, b, phase);
+            case 3: return MultiplyShortRow<3>(a, other, b, phase);
+            }
+        }
+        auto left = Storage(a);
+        const auto right = other.Storage(b);
+        if (left.Writable())
+        {
+            EditRow(a).Multiply(other[b], extraPhase);
+            return;
+        }
+        const unsigned phase = left.OrderedPhase(words) + right.OrderedPhase(words) + extraPhase;
+        const Word parity = XorProduct(left.x, left.z, right.x, right.z, words);
+        *left.phase = static_cast<uint8_t>(OrderedPhaseFlag + ((phase + 2 * Popcount(parity)) & 3U));
+    }
+
+    void Negate(size_t row) noexcept
+    {
+        phases[row] ^= (phases[row] & OrderedPhaseFlag) ? 2 : 1;
+    }
+
     size_t rows = 0, qubits = 0, words = 0;
-    std::vector<Word> bits;
-    std::vector<uint8_t> signs;
+    // Shift the pivot column across cache sets when wide row strides are whole cache lines.
+    size_t stride = 2 * words + (words >= 16 && words % CacheLineWords == 0);
+    bool hasWritableView = false;
+    std::unique_ptr<Word[]> bits;
+    std::unique_ptr<uint8_t[]> phases;
 };
 
 // Measuring physical Z_q is random exactly when its image has an X part; the
@@ -353,13 +652,16 @@ inline bool IsSymplectic(const PackedTableau &inverseX, const PackedTableau &inv
     return true;
 }
 
-// Packed rows need far less work than a bit-by-bit kernel. Keep at least 128
-// rows per worker below the caller's OpenMP limit, and stay serial below 512.
+// Below 512 qubits a packed projection stays serial. Larger teams need a
+// wider tableau to amortize the barrier on every random measurement.
 inline int CollapseWorkers(size_t qubits, bool enableMultithreading) noexcept
 {
 #ifdef _OPENMP
     if (enableMultithreading && qubits >= 512)
-        return static_cast<int>(std::min(qubits / 128, size_t(omp_get_max_threads())));
+    {
+        const size_t wideTeam = std::max<size_t>(16, qubits / 1024);
+        return static_cast<int>(std::min({qubits / 128, wideTeam, size_t(omp_get_max_threads())}));
+    }
 #else
     (void)qubits;
     (void)enableMultithreading;
@@ -385,62 +687,66 @@ class InverseMap
         z.Clear();
         for (size_t q = 0; q < z.size(); ++q)
         {
-            x[q].X[q] = true;
-            z[q].Z[q] = true;
+            x.EditRow(q).X[q] = true;
+            z.EditRow(q).Z[q] = true;
+            if (!(x.phases[q] & WritablePhaseFlag))
+                x.phases[q] = OrderedPhaseFlag;
+            if (!(z.phases[q] & WritablePhaseFlag))
+                z.phases[q] = OrderedPhaseFlag;
         }
     }
 
     void ApplyH(size_t q) noexcept
     {
-        SwapRows(x[q], z[q]);
+        x.Exchange(q, z, q);
     }
 
     void ApplyS(size_t q) noexcept
     {
-        x[q].Multiply(z[q], 3);
+        x.MultiplyRow(q, z, q, 3);
     }
 
     void ApplySdg(size_t q) noexcept
     {
-        x[q].Multiply(z[q], 1);
+        x.MultiplyRow(q, z, q, 1);
     }
 
     void ApplyX(size_t q) noexcept
     {
-        z[q].PhaseSign ^= true;
+        z.Negate(q);
     }
 
     void ApplyY(size_t q) noexcept
     {
-        x[q].PhaseSign ^= true;
-        z[q].PhaseSign ^= true;
+        x.Negate(q);
+        z.Negate(q);
     }
 
     void ApplyZ(size_t q) noexcept
     {
-        x[q].PhaseSign ^= true;
+        x.Negate(q);
     }
 
     void ApplySx(size_t q) noexcept
     {
-        z[q].Multiply(x[q], 3);
+        z.MultiplyRow(q, x, q, 3);
     }
 
     void ApplySxDag(size_t q) noexcept
     {
-        z[q].Multiply(x[q], 1);
+        z.MultiplyRow(q, x, q, 1);
     }
 
     void ApplyK(size_t q) noexcept
     {
-        z[q].Multiply(x[q], 3);
-        x[q].PhaseSign ^= true;
+        z.MultiplyRow(q, x, q, 3);
+        x.Negate(q);
     }
 
     void ApplyCX(size_t target, size_t control) noexcept
     {
-        x[control].Multiply(x[target]);
-        z[target].Multiply(z[control]);
+        x.MultiplyRow(control, x, target);
+        z.MultiplyRow(target, z, control);
     }
 
     void ApplyCY(size_t target, size_t control) noexcept
@@ -452,14 +758,14 @@ class InverseMap
 
     void ApplyCZ(size_t target, size_t control) noexcept
     {
-        x[target].Multiply(z[control]);
-        x[control].Multiply(z[target]);
+        x.MultiplyRow(target, z, control);
+        x.MultiplyRow(control, z, target);
     }
 
     void ApplySwap(size_t a, size_t b) noexcept
     {
-        SwapRows(x[a], x[b]);
-        SwapRows(z[a], z[b]);
+        x.SwapRows(a, b);
+        z.SwapRows(a, b);
     }
 
     void ApplyISwap(size_t a, size_t b) noexcept
@@ -487,15 +793,15 @@ class InverseMap
     {
         const unsigned extraPhase = inverse ? 1 : 3;
         if (axis == 'X')
-            z[q].Multiply(x[q], extraPhase);
+            z.MultiplyRow(q, x, q, extraPhase);
         else if (axis == 'Z')
-            x[q].Multiply(z[q], extraPhase);
+            x.MultiplyRow(q, z, q, extraPhase);
         else
         {
             scratch.Clear();
             MultiplyImage(scratch, x, z, q, 'Y');
-            x[q].Multiply(scratch, extraPhase);
-            z[q].Multiply(scratch, extraPhase);
+            x.EditRow(q).Multiply(scratch, extraPhase);
+            z.EditRow(q).Multiply(scratch, extraPhase);
         }
     }
 
@@ -507,60 +813,152 @@ class InverseMap
     // measured is scratch storage of the same width.
     void CollapseZ(size_t qubit, size_t pivot, bool outcome, TableauRow<false> measured, int workers) noexcept
     {
-        measured.CopyFrom(z[qubit]);
-        unsigned measuredY = 0;
-        for (size_t w = 0; w < measured.Words(); ++w)
-            measuredY += Popcount(measured.X.words[w] & measured.Z.words[w]);
+        // Fixed-width kernels reuse the measured image across unpadded rows.
+        switch (z.words)
+        {
+        case 1: return CollapseShort<1>(qubit, pivot, outcome);
+        case 2: return CollapseShort<2>(qubit, pivot, outcome);
+        case 3: return CollapseShort<3>(qubit, pivot, outcome);
+        case 4: return CollapseShort<4>(qubit, pivot, outcome);
+        case 5: return CollapseShort<5>(qubit, pivot, outcome);
+        case 6: return CollapseShort<6>(qubit, pivot, outcome);
+        case 7: return CollapseShort<7>(qubit, pivot, outcome);
+        case 8:
+            // At 512 qubits CollapseWorkers can already select a parallel scan.
+            if (workers <= 1)
+                return CollapseShort<8>(qubit, pivot, outcome);
+            break;
+        }
+        measured.CopyFrom(std::as_const(z)[qubit]);
         const size_t pivotWord = pivot / 64;
         const Word mask = Word(1) << (pivot % 64);
-        const auto update = [&](TableauRow<false> row, bool anticommutes) {
-            // Only the image of physical X_qubit anticommutes with measured Z.
-            // Rows without logical X_p need only their two pivot bits changed.
-            if (!row.X[pivot])
+        const unsigned measuredPhase = z.Storage(qubit).OrderedPhase(z.words);
+        const auto update = [&](PackedTableau &table, size_t q, bool anticommutes) {
+            auto row = table.Storage(q);
+            if (!((row.x[pivotWord] | row.z[pivotWord]) & mask) && !anticommutes)
+                return;
+            if (!(row.x[pivotWord] & mask))
             {
-                row.X[pivot] = anticommutes;
-                row.Z[pivot] = false;
+                // This slot has no Y at the pivot before or after the change.
+                if (anticommutes)
+                    row.x[pivotWord] |= mask;
+                if (row.z[pivotWord] & mask)
+                    row.z[pivotWord] &= ~mask;
                 return;
             }
-            const bool sign = bool(row.PhaseSign) ^ bool(measured.PhaseSign) ^ anticommutes ^ outcome;
-            unsigned phase = 2 * unsigned(sign) + measuredY;
-            for (size_t w = 0; w < row.Words(); ++w)
-            {
-                const Word rx = row.X.words[w], rz = row.Z.words[w];
-                Word nx = rx ^ measured.X.words[w], nz = rz ^ measured.Z.words[w];
-                if (w == pivotWord)
-                {
-                    nx = (nx & ~mask) | (anticommutes ? mask : 0);
-                    nz |= mask;
-                }
-                // Convert between Hermitian-Pauli and ordered X/Z phases;
-                // absorb the observed outcome into the new logical-Z signs.
-                phase += Popcount(rx & rz) - Popcount(nx & nz) + 2 * Popcount(rx & measured.Z.words[w]);
-                row.X.words[w] = nx;
-                row.Z.words[w] = nz;
-            }
-            assert((phase & 1) == 0);
-            row.PhaseSign = (phase & 2) != 0;
+            const unsigned phase =
+                row.OrderedPhase(table.words) + measuredPhase + 2 * unsigned(anticommutes != outcome);
+            // The rebasing phase uses X_left . Z_measured. Exchanging the X and Z
+            // arguments gives that parity and applies the same wordwise XOR.
+            const Word parity =
+                PackedTableau::XorProduct(row.z, row.x, measured.Z.words, measured.X.words, table.words);
+            row.x[pivotWord] = (row.x[pivotWord] & ~mask) | (anticommutes ? mask : 0);
+            row.z[pivotWord] |= mask;
+            row.SetOrdered(phase + 2 * Popcount(parity), table.words);
         };
         const size_t n = z.size();
+        const auto visit = [&](size_t begin, size_t end) {
+            for (size_t q = begin; q < end; ++q)
+                update(x, q, q == qubit);
+            for (size_t q = begin; q < end; ++q)
+                update(z, q, false);
+        };
         if (workers <= 1)
         {
-            for (size_t q = 0; q < n; ++q)
-            {
-                update(x[q], q == qubit);
-                update(z[q], false);
-            }
+            visit(0, n);
             return;
         }
+        // A worker walks adjacent rows from each slab. A block covers 64 phase bytes.
+        constexpr int rowsPerBlock = 64;
 #pragma omp parallel for num_threads(workers)
-        for (long long q = 0; q < static_cast<long long>(n); ++q)
+        for (long long first = 0; first < static_cast<long long>(n); first += rowsPerBlock)
         {
-            update(x[q], size_t(q) == qubit);
-            update(z[q], false);
+            const size_t begin = static_cast<size_t>(first);
+            visit(begin, std::min(n, begin + rowsPerBlock));
         }
     }
 
   private:
+    template <size_t W> void CollapseShort(size_t qubit, size_t pivot, bool outcome) noexcept
+    {
+        const auto measured = z.Storage(qubit);
+        const unsigned measuredPhase = measured.OrderedPhase(W);
+        std::array<Word, W> mx, mz;
+        std::copy_n(measured.x, W, mx.begin());
+        std::copy_n(measured.z, W, mz.begin());
+        const size_t pivotWord = W == 1 ? 0 : pivot / 64;
+        const Word mask = Word(1) << (pivot % 64);
+        const auto project = [&](PackedTableau &table, bool imageX) {
+            // These widths use two adjacent, unpadded planes per row.
+            if constexpr (W > 4)
+            {
+                const auto update = [&](size_t q, Word *bits) {
+                    const bool anticommutes = imageX && q == qubit;
+                    if (!(bits[pivotWord] & mask))
+                    {
+                        bits[pivotWord] |= anticommutes ? mask : 0;
+                        bits[W + pivotWord] &= ~mask;
+                        return;
+                    }
+                    RowStorage row{bits, bits + W, &table.phases[q]};
+                    const unsigned phase = row.OrderedPhase(W) + measuredPhase + 2 * unsigned(anticommutes != outcome);
+                    // Reversing the planes accumulates old X & measured Z for the rebasing phase.
+                    const Word overlap = PackedTableau::XorProduct(row.z, row.x, mz.data(), mx.data(), W);
+                    row.x[pivotWord] = (row.x[pivotWord] & ~mask) | (anticommutes ? mask : 0);
+                    row.z[pivotWord] |= mask;
+                    row.SetOrdered(phase + 2 * Popcount(overlap), W);
+                };
+                // A sparse pivot can leave a group of rows untouched. The X image
+                // of the measured qubit must still be updated when its pivot is clear.
+                constexpr size_t group = 4;
+                size_t q = 0;
+                Word *bits = table.bits.get();
+                for (; table.rows - q >= group; q += group, bits += 2 * W * group)
+                {
+                    Word active = 0;
+                    for (size_t k = 0; k < group; ++k)
+                        active |= bits[2 * W * k + pivotWord] | bits[2 * W * k + W + pivotWord];
+                    if ((active & mask) || (imageX && q <= qubit && qubit < q + group))
+                        for (size_t k = 0; k < group; ++k)
+                            update(q + k, bits + 2 * W * k);
+                }
+                for (; q < table.rows; ++q, bits += 2 * W)
+                    update(q, bits);
+                return;
+            }
+            Word *bits = table.bits.get();
+            for (size_t q = 0; q < table.rows; ++q, bits += 2 * W)
+            {
+                const bool anticommutes = imageX && q == qubit;
+                if (!(bits[pivotWord] & mask))
+                {
+                    bits[pivotWord] |= anticommutes ? mask : 0;
+                    bits[W + pivotWord] &= ~mask;
+                    continue;
+                }
+                RowStorage row{bits, bits + W, &table.phases[q]};
+                const unsigned phase = row.OrderedPhase(W) + measuredPhase + 2 * unsigned(anticommutes != outcome);
+                Word overlap = 0;
+                for (size_t w = 0; w < W; ++w)
+                {
+                    const Word rx = row.x[w];
+                    overlap ^= rx & mz[w];
+                    Word nx = rx ^ mx[w], nz = row.z[w] ^ mz[w];
+                    if (w == pivotWord)
+                    {
+                        nx = (nx & ~mask) | (anticommutes ? mask : 0);
+                        nz |= mask;
+                    }
+                    row.x[w] = nx;
+                    row.z[w] = nz;
+                }
+                row.SetOrdered(phase + 2 * Popcount(overlap), W);
+            }
+        };
+        project(x, true);
+        project(z, false);
+    }
+
     PackedTableau &x;
     PackedTableau &z;
 };

@@ -82,7 +82,7 @@ class StabilizerState
         ValidateQubit(qubit);
         size_t pivot;
         if (!IsRandomResult(qubit, pivot))
-            return bool(inverseZ[qubit].PhaseSign);
+            return bool(std::as_const(inverseZ)[qubit].PhaseSign);
         const bool outcome = rnd(gen);
         CollapseRandomQubit(qubit, pivot, outcome);
         return outcome;
@@ -223,23 +223,19 @@ class StabilizerState
     {
         if (savedX.HasSameShape(inverseX) && savedZ.HasSameShape(inverseZ))
         {
-            savedX.CopyFrom(inverseX);
-            savedZ.CopyFrom(inverseZ);
+            detail::PackedTableau::CopyInversePair(savedX, savedZ, inverseX, inverseZ);
             return;
         }
         // First save (or save after ClearSavedState): publish both allocations
         // together. Repeated saves above cannot throw or partially fail.
-        detail::PackedTableau x(inverseX), z(inverseZ);
-        savedX.swap(x);
-        savedZ.swap(z);
+        detail::PackedTableau::CloneInversePair(savedX, savedZ, inverseX, inverseZ);
     }
 
     void RestoreState() noexcept
     {
         if (savedX.empty())
             return;
-        inverseX.CopyFrom(savedX);
-        inverseZ.CopyFrom(savedZ);
+        detail::PackedTableau::CopyInversePair(inverseX, inverseZ, savedX, savedZ);
         InvalidateDistribution();
     }
 
@@ -314,10 +310,11 @@ class StabilizerState
 
     template <class Consumer> bool TrySimpleSample(const std::vector<size_t> &qubits, Consumer consume)
     {
+        const auto &images = std::as_const(inverseZ);
         size_t first = getNrQubits();
         for (size_t q : qubits)
         {
-            const auto row = inverseZ[q];
+            const auto row = images[q];
             if (!row.HasX())
                 continue;
             if (first == getNrQubits())
@@ -325,7 +322,7 @@ class StabilizerState
                 first = q;
                 continue;
             }
-            const auto previous = inverseZ[first];
+            const auto previous = images[first];
             for (size_t w = 0; w < row.Words(); ++w)
                 if (row.X.words[w] != previous.X.words[w])
                     return false;
@@ -338,14 +335,14 @@ class StabilizerState
         bool referenceSign = false;
         if (first != getNrQubits())
         {
-            const auto reference = inverseZ[first];
+            const auto reference = images[first];
             referenceSign = bool(reference.PhaseSign);
             for (size_t w = 0; w < reference.Words(); ++w)
                 referenceY += detail::Popcount(reference.X.words[w] & reference.Z.words[w]);
         }
         for (size_t output = 0; output < qubits.size(); ++output)
         {
-            const auto row = inverseZ[qubits[output]];
+            const auto row = images[qubits[output]];
             bool value = bool(row.PhaseSign);
             if (row.HasX())
             {

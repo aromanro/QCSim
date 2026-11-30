@@ -1,19 +1,19 @@
 cmake_minimum_required(VERSION 3.10)
+# Make Release the initial configuration for multi-config generators that use
+# the first entry (e.g. Ninja Multi-Config). Preserve explicit selections.
+get_property(qcsim_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(qcsim_multi_config AND NOT DEFINED CMAKE_CONFIGURATION_TYPES AND NOT DEFINED ENV{CMAKE_CONFIGURATION_TYPES})
+    set(CMAKE_CONFIGURATION_TYPES "Release;Debug;RelWithDebInfo;MinSizeRel" CACHE STRING "Available configurations")
+endif()
 project(QCSim)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED True)
 
-if(MSVC)
-    add_compile_options(/bigobj)
+if(NOT qcsim_multi_config AND NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build configuration" FORCE)
 endif()
 
-set(default_build_type "Release")
-if(NOT CMAKE_BUILD_TYPE)
-    set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Choose Release or Debug" FORCE)
-endif()
-
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall")
 set(EXECUTABLE_OUTPUT_PATH ${CMAKE_BINARY_DIR}/bin)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
@@ -73,29 +73,6 @@ endif()
 
 find_package(OpenMP REQUIRED)
 
-include(CheckCXXCompilerFlag)
-function(enable_cxx_flag flag)
-    string(FIND "${CMAKE_CXX_FLAGS}" "${flag}" flag_set)
-    if(flag_set EQUAL -1)
-        check_cxx_compiler_flag("${flag}" flag_supported)
-        if(flag_supported)
-            set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${flag}" PARENT_SCOPE)
-        endif()
-        unset(flag_supported CACHE)
-    endif()
-endfunction()
-
-if(CMAKE_HOST_SYSTEM_PROCESSOR STREQUAL "x86_64" OR CMAKE_HOST_SYSTEM_PROCESSOR STREQUAL "amd64" OR CMAKE_HOST_SYSTEM_PROCESSOR STREQUAL "AMD64")
-    if(UNIX OR APPLE)
-        if (NOT CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
-            set(SIMD_FLAGS -mavx2 -mfma)
-            enable_cxx_flag("-mpopcnt")
-        endif()
-    elseif(MSVC)
-	    set(SIMD_FLAGS /arch:AVX2)
-    endif()
-endif()
-
 INCLUDE_DIRECTORIES ( QCSim "${EIGEN5_INCLUDE_DIR}" "${FFTW3_DIR}" )
 LINK_DIRECTORIES (${FFTW3_DIR})
 IF(WIN32)
@@ -105,12 +82,157 @@ ELSE()
 ENDIF()
 
 add_executable (QCSim ${SOURCES})
-
-if(OpenMP_CXX_FOUND)
-    target_link_libraries(QCSim PUBLIC OpenMP::OpenMP_CXX)
+if(WIN32 AND EXISTS "${FFTW3_DIR}/libfftw3-3.dll")
+    add_custom_command(TARGET QCSim POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${FFTW3_DIR}/libfftw3-3.dll" "$<TARGET_FILE_DIR:QCSim>" VERBATIM)
 endif()
 
-target_compile_options(QCSim PUBLIC ${SIMD_FLAGS})
+target_link_libraries(QCSim PRIVATE OpenMP::OpenMP_CXX)
+if(MSVC)
+    target_compile_options(QCSim PRIVATE /bigobj /W4 /fp:precise)
+    # Match the Release configuration of the native Visual Studio project.
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND NOT DEFINED CMAKE_INTERPROCEDURAL_OPTIMIZATION AND
+       NOT DEFINED CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE)
+        set_property(TARGET QCSim PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+    endif()
+else()
+    target_compile_options(QCSim PRIVATE -Wall)
+endif()
+
+set(qcsim_arch "${CMAKE_SYSTEM_PROCESSOR}")
+if(CMAKE_VS_PLATFORM_NAME)
+    set(qcsim_arch "${CMAKE_VS_PLATFORM_NAME}")
+elseif(MSVC AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID)
+    set(qcsim_arch "${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}")
+elseif(APPLE AND CMAKE_OSX_ARCHITECTURES)
+    set(qcsim_arch "${CMAKE_OSX_ARCHITECTURES}")
+endif()
+string(TOLOWER "${qcsim_arch}" qcsim_arch)
+if(qcsim_arch MATCHES "^(x86_64|amd64|x64)$")
+    if(MSVC)
+        target_compile_options(QCSim PRIVATE /arch:AVX2)
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(QCSim PRIVATE -mavx2 -mfma -mpopcnt)
+    endif()
+endif()
+
+set(QCSIM_USE_LAPACKE AUTO CACHE STRING "Use LAPACKE for larger tensor bond SVDs: AUTO, ON (required), or OFF")
+set_property(CACHE QCSIM_USE_LAPACKE PROPERTY TYPE STRING)
+set_property(CACHE QCSIM_USE_LAPACKE PROPERTY STRINGS AUTO ON OFF)
+string(TOUPPER "${QCSIM_USE_LAPACKE}" qcsim_lapacke_mode)
+if(NOT qcsim_lapacke_mode MATCHES "^(AUTO|ON|OFF)$")
+    message(FATAL_ERROR "QCSIM_USE_LAPACKE must be AUTO, ON or OFF")
+endif()
+if(NOT qcsim_lapacke_mode STREQUAL "OFF")
+    set(QCSIM_LAPACKE_ROOT "" CACHE PATH "Installation prefix of LAPACKE or OpenBLAS")
+    set(QCSIM_LAPACKE_LIBRARY "" CACHE FILEPATH "Override the LAPACKE library selected by automatic detection")
+    set(QCSIM_LAPACK_LIBRARIES "" CACHE STRING "Additional LAPACK/BLAS libraries for a split or static installation")
+    option(QCSIM_LAPACKE_SINGLE_THREADED "The supplied LAPACKE library is guaranteed to use only one thread" OFF)
+    set(qcsim_lapacke_roots "${QCSIM_LAPACKE_ROOT}" "$ENV{QCSIM_LAPACKE_ROOT}" "${OpenBLAS_ROOT}" "$ENV{OpenBLAS_ROOT}")
+    if(WIN32)
+        # The Visual Studio solution's dependency layout keeps Eigen and OpenBLAS side by side.
+        get_filename_component(qcsim_dependency_dir "${EIGEN5_INCLUDE_DIR}" DIRECTORY)
+        list(APPEND qcsim_lapacke_roots "${qcsim_dependency_dir}/OpenBLAS" "$ENV{ProgramW6432}/OpenBLAS")
+    endif()
+    find_path(QCSIM_LAPACKE_INCLUDE_DIR lapacke.h HINTS ${qcsim_lapacke_roots}
+              PATH_SUFFIXES include include/openblas openblas)
+    if(QCSIM_LAPACKE_LIBRARY)
+        set(qcsim_lapacke_candidates "${QCSIM_LAPACKE_LIBRARY}")
+    else()
+        # OpenBLAS may include LAPACKE. Distributions can also ship a separate liblapacke.
+        find_library(QCSIM_OPENBLAS_LIBRARY NAMES openblas libopenblas HINTS ${qcsim_lapacke_roots} PATH_SUFFIXES lib lib64)
+        find_library(QCSIM_NETLIB_LAPACKE_LIBRARY NAMES lapacke liblapacke HINTS ${qcsim_lapacke_roots} PATH_SUFFIXES lib lib64)
+        set(qcsim_lapacke_candidates "${QCSIM_OPENBLAS_LIBRARY}" "${QCSIM_NETLIB_LAPACKE_LIBRARY}")
+        mark_as_advanced(QCSIM_OPENBLAS_LIBRARY QCSIM_NETLIB_LAPACKE_LIBRARY)
+    endif()
+
+    include(CheckCXXSourceCompiles)
+    include(CMakePushCheckState)
+    cmake_push_check_state(RESET)
+    set(CMAKE_REQUIRED_INCLUDES "${QCSIM_LAPACKE_INCLUDE_DIR}")
+    set(qcsim_svd_probe "
+        #include <complex>
+        #ifdef _MSC_VER
+        #pragma warning(disable : 4190)
+        #endif
+        #ifndef lapack_complex_float
+        #define lapack_complex_float std::complex<float>
+        #endif
+        #ifndef lapack_complex_double
+        #define lapack_complex_double std::complex<double>
+        #endif
+        #include <lapacke.h>
+        int main() { return LAPACKE_zgesdd(LAPACK_COL_MAJOR, 'N', 0, 0, nullptr, 1,
+                                           nullptr, nullptr, 1, nullptr, 1); }")
+    foreach(qcsim_candidate IN LISTS qcsim_lapacke_candidates)
+        if(qcsim_candidate AND QCSIM_LAPACKE_INCLUDE_DIR)
+            set(CMAKE_REQUIRED_LIBRARIES "${qcsim_candidate}" ${QCSIM_LAPACK_LIBRARIES})
+            # On Linux the distribution can package just the C interface in liblapacke.
+            # Link the discovered OpenBLAS explicitly to expose its worker-count query.
+            if(UNIX AND NOT QCSIM_LAPACKE_LIBRARY AND NOT QCSIM_LAPACK_LIBRARIES AND
+               qcsim_candidate STREQUAL QCSIM_NETLIB_LAPACKE_LIBRARY AND QCSIM_OPENBLAS_LIBRARY)
+                list(APPEND CMAKE_REQUIRED_LIBRARIES "${QCSIM_OPENBLAS_LIBRARY}")
+                unset(QCSIM_HAS_SPLIT_LAPACKE CACHE)
+                check_cxx_source_compiles("${qcsim_svd_probe}" QCSIM_HAS_SPLIT_LAPACKE)
+                if(QCSIM_HAS_SPLIT_LAPACKE)
+                    set(qcsim_lapacke_libraries ${CMAKE_REQUIRED_LIBRARIES})
+                    break()
+                endif()
+                set(CMAKE_REQUIRED_LIBRARIES "${qcsim_candidate}")
+            endif()
+            unset(QCSIM_HAS_LAPACKE_ZGESDD CACHE)
+            check_cxx_source_compiles("${qcsim_svd_probe}" QCSIM_HAS_LAPACKE_ZGESDD)
+            if(QCSIM_HAS_LAPACKE_ZGESDD)
+                set(qcsim_lapacke_libraries ${CMAKE_REQUIRED_LIBRARIES})
+                break()
+            endif()
+        endif()
+    endforeach()
+    if(qcsim_lapacke_libraries)
+        message(STATUS "QCSim tensor SVD: LAPACKE available (${qcsim_lapacke_libraries}) with runtime selection by matrix size and threading")
+        target_compile_definitions(QCSim PRIVATE QCSIM_USE_LAPACKE)
+        if(QCSIM_LAPACKE_SINGLE_THREADED)
+            target_compile_definitions(QCSim PRIVATE QCSIM_LAPACKE_SINGLE_THREADED)
+        else()
+            unset(QCSIM_LAPACKE_OPENBLAS CACHE)
+            check_cxx_source_compiles("extern \"C\" int openblas_get_num_threads();
+                int main() { return openblas_get_num_threads(); }" QCSIM_LAPACKE_OPENBLAS)
+            if(QCSIM_LAPACKE_OPENBLAS)
+                target_compile_definitions(QCSim PRIVATE QCSIM_LAPACKE_OPENBLAS)
+            endif()
+        endif()
+        target_include_directories(QCSim PRIVATE "${QCSIM_LAPACKE_INCLUDE_DIR}")
+        target_link_libraries(QCSim PRIVATE ${qcsim_lapacke_libraries})
+        if(WIN32)
+            # Some OpenBLAS packages ship libopenblas.dll with an import library
+            # that records libopenblas.exp.dll. Stage the name the loader expects.
+            foreach(qcsim_library IN LISTS qcsim_lapacke_libraries)
+                if(EXISTS "${qcsim_library}")
+                    file(STRINGS "${qcsim_library}" qcsim_dll_name LIMIT_COUNT 1
+                         REGEX "^(lib)?([Oo]pen[Bb][Ll][Aa][Ss]|lapacke)[a-zA-Z0-9_.-]*[.][Dd][Ll][Ll]$")
+                    if(qcsim_dll_name)
+                        get_filename_component(qcsim_libdir "${qcsim_library}" DIRECTORY)
+                        string(REPLACE ".exp.dll" ".dll" qcsim_package_name "${qcsim_dll_name}")
+                        unset(qcsim_package_dll CACHE)
+                        find_file(qcsim_package_dll NAMES "${qcsim_dll_name}" "${qcsim_package_name}"
+                                  PATHS "${qcsim_libdir}" "${qcsim_libdir}/../bin" NO_DEFAULT_PATH)
+                        if(qcsim_package_dll)
+                            add_custom_command(TARGET QCSim POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                                "${qcsim_package_dll}" "$<TARGET_FILE_DIR:QCSim>/${qcsim_dll_name}" VERBATIM)
+                        endif()
+                    endif()
+                endif()
+            endforeach()
+        endif()
+    elseif(qcsim_lapacke_mode STREQUAL "ON")
+        message(FATAL_ERROR "Cannot compile and link LAPACKE_zgesdd. Set QCSIM_LAPACKE_ROOT or supply QCSIM_LAPACKE_INCLUDE_DIR, QCSIM_LAPACKE_LIBRARY and any required QCSIM_LAPACK_LIBRARIES.")
+    else()
+        message(STATUS "QCSim tensor SVD: Eigen (usable LAPACKE not found)")
+    endif()
+    cmake_pop_check_state()
+else()
+    message(STATUS "QCSim tensor SVD: Eigen (LAPACKE disabled)")
+endif()
 
 include(CTest)
 if(BUILD_TESTING)

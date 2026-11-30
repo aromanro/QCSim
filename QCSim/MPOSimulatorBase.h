@@ -2,6 +2,7 @@
 
 #include "BondDimensionSummary.h"
 #include "TensorPauli.h"
+#include "TensorSampling.h"
 
 #include <algorithm>
 #include <array>
@@ -1320,22 +1321,52 @@ class MPOSimulatorBase : public MPOSimulatorInterface
         std::cerr << message.str() << std::endl;
     }
 
+    template <class Emit> void ForEachSampleUpTo(size_t sites, size_t shots, Emit emit)
+    {
+        PrepareSampling();
+        using SiteMap = Eigen::Map<const MatrixClass, 0, Eigen::OuterStride<>>;
+        const auto branches = [&](size_t site, const MatrixClass &left, MatrixClass &zero, MatrixClass &one) {
+            const auto &g = gammas[site];
+            const IndexType L = g.dimension(0), R = g.dimension(3);
+            zero.noalias() = left * SiteMap(g.data(), L, R, Eigen::OuterStride<>(4 * L));
+            one.noalias() = left * SiteMap(g.data() + 3 * L, L, R, Eigen::OuterStride<>(4 * L));
+            const auto weight0 = (zero * samplingRight[site + 1])(0, 0);
+            const auto weight1 = (one * samplingRight[site + 1])(0, 0);
+            const auto total = weight0 + weight1;
+            if (!std::isfinite(total.real()) || !std::isfinite(total.imag()) || std::abs(total) == 0.)
+                throw std::runtime_error("Cannot sample an MPO with zero or non-finite conditional weight");
+            const double probability = (weight0 / total).real();
+            if (!std::isfinite(probability))
+                throw std::runtime_error("Cannot sample an MPO with a non-finite probability");
+            return ValidMeasurementProbability(probability);
+        };
+        ForEachTensorSample<MatrixClass>(
+            sites, shots, [&](size_t site) { return size_t(gammas[site].dimension(3)); }, branches,
+            [](size_t, bool, double, const MatrixClass &, MatrixClass &next) { RescaleSamplingEnvironment(next); },
+            rng, [&](auto &engine) { return uniformZeroOne(engine); },
+            [](double sample, double prob0) { return !(sample < prob0); }, emit);
+    }
+
     // samples qubits [0, limit] one after the other, each conditioned on the previous outcomes,
     // without collapsing the state; the remaining qubits are traced out. Shared by both the
     // full and the subset MeasureNoCollapse overloads.
     std::unordered_map<IndexType, bool> MeasureNoCollapseUpTo(IndexType limit)
     {
-        std::unordered_map<IndexType, bool> res;
+        std::unordered_map<IndexType, bool> result;
+        if (gammas.empty())
+            return result;
+        limit = std::clamp<IndexType>(limit, 0, static_cast<IndexType>(gammas.size()) - 1);
+        ForEachSampleUpTo(static_cast<size_t>(limit) + 1, 1, [&](const auto &bits) {
+            result.reserve(bits.size());
+            for (size_t q = 0; q < bits.size(); ++q)
+                result.emplace(static_cast<IndexType>(q), bits[q] != 0);
+        });
+        return result;
+    }
 
-        const IndexType n = static_cast<IndexType>(gammas.size());
-        if (n == 0)
-            return res;
-
-        if (limit < 0)
-            limit = 0;
-        if (limit >= n)
-            limit = n - 1;
-
+    void PrepareSampling()
+    {
+        const auto n = static_cast<IndexType>(gammas.size());
         // Reuse traced suffixes until the tensor representation changes. Rescale locally:
         // their common scale cancels in each conditional probability, avoiding small
         // joint probabilities and repeated whole-chain contractions.
@@ -1356,32 +1387,6 @@ class MPOSimulatorBase : public MPOSimulatorInterface
             }
             samplingRight.swap(right);
         }
-
-        MatrixClass left = MatrixClass::Ones(1, 1);
-        MatrixClass left0, left1;
-        res.reserve(static_cast<size_t>(limit) + 1);
-        for (IndexType qubit = 0; qubit <= limit; ++qubit)
-        {
-            const auto &g = gammas[qubit];
-            const IndexType L = g.dimension(0), R = g.dimension(3);
-            left0.noalias() = left * SiteMap(g.data(), L, R, Eigen::OuterStride<>(4 * L));
-            left1.noalias() = left * SiteMap(g.data() + 3 * L, L, R, Eigen::OuterStride<>(4 * L));
-            const std::complex<double> weight0 = (left0 * samplingRight[qubit + 1])(0, 0);
-            const std::complex<double> weight1 = (left1 * samplingRight[qubit + 1])(0, 0);
-            const std::complex<double> total = weight0 + weight1;
-            if (!std::isfinite(total.real()) || !std::isfinite(total.imag()) || std::abs(total) == 0.)
-                throw std::runtime_error("Cannot sample an MPO with zero or non-finite conditional weight");
-            const double probability = (weight0 / total).real();
-            if (!std::isfinite(probability))
-                throw std::runtime_error("Cannot sample an MPO with a non-finite probability");
-            const double prob0 = ValidMeasurementProbability(probability);
-            const bool zeroMeasured = uniformZeroOne(rng) < prob0;
-            res[qubit] = !zeroMeasured;
-            left.swap(zeroMeasured ? left0 : left1);
-            RescaleSamplingEnvironment(left);
-        }
-
-        return res;
     }
 
     static void RescaleSamplingEnvironment(MatrixClass &environment)

@@ -66,11 +66,11 @@
     <TargetExt Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">.exe</TargetExt>
     <LinkIncremental Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">true</LinkIncremental>
     <GenerateManifest Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">true</GenerateManifest>
-    <OutDir Condition="'$(Configuration)|$(Platform)'=='Release|x64'">C:\Work\Blog\QCSim\bin\Release\</OutDir>
+    <OutDir Condition="'$(Configuration)|$(Platform)'=='Release|x64'">$(ProjectDir)bin\Release\</OutDir>
     <IntDir Condition="'$(Configuration)|$(Platform)'=='Release|x64'">qcsim.dir\Release\</IntDir>
     <TargetName Condition="'$(Configuration)|$(Platform)'=='Release|x64'">qcsim</TargetName>
     <TargetExt Condition="'$(Configuration)|$(Platform)'=='Release|x64'">.exe</TargetExt>
-    <LinkIncremental Condition="'$(Configuration)|$(Platform)'=='Release|x64'">true</LinkIncremental>
+    <LinkIncremental Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</LinkIncremental>
     <GenerateManifest Condition="'$(Configuration)|$(Platform)'=='Release|x64'">true</GenerateManifest>
     <OutDir Condition="'$(Configuration)|$(Platform)'=='MinSizeRel|x64'">C:\Work\Blog\QCSim\bin\MinSizeRel\</OutDir>
     <IntDir Condition="'$(Configuration)|$(Platform)'=='MinSizeRel|x64'">qcsim.dir\MinSizeRel\</IntDir>
@@ -91,9 +91,30 @@
     <LibraryPath>C:\LIBs\fftw-3.3.5-dll64;$(LibraryPath)</LibraryPath>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
-    <IncludePath>C:\LIBs\fftw-3.3.5-dll64;C:\LIBs\eigen;$(IncludePath)</IncludePath>
-    <ExecutablePath>C:\LIBs\fftw-3.3.5-dll64;$(ExecutablePath)</ExecutablePath>
-    <LibraryPath>C:\LIBs\fftw-3.3.5-dll64;$(LibraryPath)</LibraryPath>
+    <EIGEN5_INCLUDE_DIR Condition="'$(EIGEN5_INCLUDE_DIR)'==''">C:\LIBs\eigen</EIGEN5_INCLUDE_DIR>
+    <FFTW3_DIR Condition="'$(FFTW3_DIR)'==''">C:\LIBs\fftw-3.3.5-dll64</FFTW3_DIR>
+    <IncludePath>$(FFTW3_DIR);$(EIGEN5_INCLUDE_DIR);$(IncludePath)</IncludePath>
+    <ExecutablePath>$(FFTW3_DIR);$(ExecutablePath)</ExecutablePath>
+    <LibraryPath>$(FFTW3_DIR);$(LibraryPath)</LibraryPath>
+    <QCSIM_USE_LAPACKE Condition="'$(QCSIM_USE_LAPACKE)'==''">AUTO</QCSIM_USE_LAPACKE>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64' and '$(QCSIM_USE_LAPACKE)'!='OFF'">
+    <QCSIM_LAPACKE_ROOT Condition="'$(QCSIM_LAPACKE_ROOT)'=='' and '$(QCSIM_LAPACKE_LIBRARY)'!='' and $([System.IO.Path]::IsPathRooted('$(QCSIM_LAPACKE_LIBRARY)'))">$([MSBuild]::NormalizePath($([System.IO.Path]::GetDirectoryName('$(QCSIM_LAPACKE_LIBRARY)')), '..'))</QCSIM_LAPACKE_ROOT>
+    <QCSIM_LAPACKE_ROOT Condition="'$(QCSIM_LAPACKE_ROOT)'==''">$(OpenBLAS_ROOT)</QCSIM_LAPACKE_ROOT>
+    <QCSIM_LAPACKE_ROOT Condition="'$(QCSIM_LAPACKE_ROOT)'=='' and (Exists('C:\LIBs\OpenBLAS\include\lapacke.h') or Exists('C:\LIBs\OpenBLAS\include\openblas\lapacke.h'))">C:\LIBs\OpenBLAS</QCSIM_LAPACKE_ROOT>
+    <QCSIM_LAPACKE_ROOT Condition="'$(QCSIM_LAPACKE_ROOT)'=='' and (Exists('$(ProgramW6432)\OpenBLAS\include\lapacke.h') or Exists('$(ProgramW6432)\OpenBLAS\include\openblas\lapacke.h'))">$(ProgramW6432)\OpenBLAS</QCSIM_LAPACKE_ROOT>
+    <QCSIM_LAPACKE_ROOT Condition="'$(QCSIM_LAPACKE_ROOT)'=='' and '$(VcpkgInstalledDir)'!='' and '$(VcpkgTriplet)'!=''">$(VcpkgInstalledDir)\$(VcpkgTriplet)</QCSIM_LAPACKE_ROOT>
+    <QCSIM_LAPACKE_ROOT Condition="'$(QCSIM_LAPACKE_ROOT)'=='' and '$(VCPKG_ROOT)'!=''">$(VCPKG_ROOT)\installed\x64-windows</QCSIM_LAPACKE_ROOT>
+    <QCSIM_LAPACKE_INCLUDE_DIR Condition="'$(QCSIM_LAPACKE_INCLUDE_DIR)'=='' and Exists('$(QCSIM_LAPACKE_ROOT)\include\openblas\lapacke.h')">$(QCSIM_LAPACKE_ROOT)\include\openblas</QCSIM_LAPACKE_INCLUDE_DIR>
+    <QCSIM_LAPACKE_INCLUDE_DIR Condition="'$(QCSIM_LAPACKE_INCLUDE_DIR)'=='' and '$(QCSIM_LAPACKE_ROOT)'!=''">$(QCSIM_LAPACKE_ROOT)\include</QCSIM_LAPACKE_INCLUDE_DIR>
+    <QCSIM_LAPACKE_LIBRARY Condition="'$(QCSIM_LAPACKE_LIBRARY)'=='' and Exists('$(QCSIM_LAPACKE_ROOT)\lib\lapacke.lib')">$(QCSIM_LAPACKE_ROOT)\lib\lapacke.lib</QCSIM_LAPACKE_LIBRARY>
+    <QCSIM_LAPACKE_LIBRARY Condition="'$(QCSIM_LAPACKE_LIBRARY)'=='' and Exists('$(QCSIM_LAPACKE_ROOT)\lib\liblapacke.lib')">$(QCSIM_LAPACKE_ROOT)\lib\liblapacke.lib</QCSIM_LAPACKE_LIBRARY>
+    <QCSIM_LAPACKE_LIBRARY Condition="'$(QCSIM_LAPACKE_LIBRARY)'=='' and Exists('$(QCSIM_LAPACKE_ROOT)\lib\libopenblas.lib')">$(QCSIM_LAPACKE_ROOT)\lib\libopenblas.lib</QCSIM_LAPACKE_LIBRARY>
+    <QCSIM_LAPACKE_LIBRARY Condition="'$(QCSIM_LAPACKE_LIBRARY)'=='' and Exists('$(QCSIM_LAPACKE_ROOT)\lib\openblas.lib')">$(QCSIM_LAPACKE_ROOT)\lib\openblas.lib</QCSIM_LAPACKE_LIBRARY>
+    <_QCSimLapackFound Condition="Exists('$(QCSIM_LAPACKE_INCLUDE_DIR)\lapacke.h') and Exists('$(QCSIM_LAPACKE_LIBRARY)')">true</_QCSimLapackFound>
+    <QCSIM_OPENBLAS_DLL Condition="'$(QCSIM_OPENBLAS_DLL)'=='' and Exists('$(QCSIM_LAPACKE_ROOT)\bin\libopenblas.dll')">$(QCSIM_LAPACKE_ROOT)\bin\libopenblas.dll</QCSIM_OPENBLAS_DLL>
+    <QCSIM_OPENBLAS_DLL Condition="'$(QCSIM_OPENBLAS_DLL)'=='' and Exists('$(QCSIM_LAPACKE_ROOT)\bin\openblas.dll')">$(QCSIM_LAPACKE_ROOT)\bin\openblas.dll</QCSIM_OPENBLAS_DLL>
+    <QCSIM_OPENBLAS_DLL Condition="'$(QCSIM_OPENBLAS_DLL)'=='' and Exists('$(QCSIM_LAPACKE_ROOT)\bin\libopenblas.exp.dll')">$(QCSIM_LAPACKE_ROOT)\bin\libopenblas.exp.dll</QCSIM_OPENBLAS_DLL>
   </PropertyGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <ClCompile>
@@ -142,7 +163,7 @@
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <ClCompile>
-      <AdditionalIncludeDirectories>C:\Work\Blog\QCSim\QCSim;C:\LIBs\eigen\Eigen;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)QCSim;$(EIGEN5_INCLUDE_DIR)\Eigen;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <AssemblerListingLocation>$(IntDir)</AssemblerListingLocation>
       <ExceptionHandling>Sync</ExceptionHandling>
       <InlineFunctionExpansion>AnySuitable</InlineFunctionExpansion>
@@ -168,10 +189,10 @@
     </ClCompile>
     <ResourceCompile>
       <PreprocessorDefinitions>%(PreprocessorDefinitions);WIN32;_WINDOWS;NDEBUG;CMAKE_INTDIR=\"Release\"</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>C:\Work\Blog\QCSim\QCSim;C:\LIBs\eigen\Eigen;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)QCSim;$(EIGEN5_INCLUDE_DIR)\Eigen;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ResourceCompile>
     <Midl>
-      <AdditionalIncludeDirectories>C:\Work\Blog\QCSim\QCSim;C:\LIBs\eigen\Eigen;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)QCSim;$(EIGEN5_INCLUDE_DIR)\Eigen;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <OutputDirectory>$(ProjectDir)/$(IntDir)</OutputDirectory>
       <HeaderFileName>%(Filename).h</HeaderFileName>
       <TypeLibraryName>%(Filename).tlb</TypeLibraryName>
@@ -183,8 +204,9 @@
       <AdditionalLibraryDirectories>%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <AdditionalOptions>%(AdditionalOptions) /machine:x64</AdditionalOptions>
       <GenerateDebugInformation>false</GenerateDebugInformation>
-      <ProgramDataBaseFile>C:/Work/Blog/QCSim/bin/Release/qcsim.pdb</ProgramDataBaseFile>
+      <ProgramDataBaseFile>$(OutDir)$(TargetName).pdb</ProgramDataBaseFile>
       <SubSystem>Console</SubSystem>
+      <LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
     </Link>
@@ -280,15 +302,15 @@
     </ProjectReference>
   </ItemDefinitionGroup>
   <ItemGroup>
-    <ClCompile Include="C:\Work\Blog\QCSim\QCSim\QCSim.cpp" />
-    <ClCompile Include="C:\Work\Blog\QCSim\QCSim\Tests.cpp" />
-    <ClCompile Include="C:\Work\Blog\QCSim\QCSim\AdderTests.cpp" />
-    <ClCompile Include="C:\Work\Blog\QCSim\QCSim\ErrorCorrectionTests.cpp" />
-    <ClCompile Include="C:\Work\Blog\QCSim\QCSim\FFT.cpp" />
-    <ClCompile Include="C:\Work\Blog\QCSim\QCSim\GatesTests.cpp" />
-    <ClCompile Include="C:\Work\Blog\QCSim\QCSim\MeasurementsTests.cpp" />
-    <ClCompile Include="C:\Work\Blog\QCSim\QCSim\ParadoxesTests.cpp" />
-    <ClCompile Include="C:\Work\Blog\QCSim\QCSim\SimulationTests.cpp" />
+    <ClCompile Include="QCSim\QCSim.cpp" />
+    <ClCompile Include="QCSim\Tests.cpp" />
+    <ClCompile Include="QCSim\AdderTests.cpp" />
+    <ClCompile Include="QCSim\ErrorCorrectionTests.cpp" />
+    <ClCompile Include="QCSim\FFT.cpp" />
+    <ClCompile Include="QCSim\GatesTests.cpp" />
+    <ClCompile Include="QCSim\MeasurementsTests.cpp" />
+    <ClCompile Include="QCSim\ParadoxesTests.cpp" />
+    <ClCompile Include="QCSim\SimulationTests.cpp" />
     <ClCompile Include="QCSim\CliffordTests.cpp" />
     <ClCompile Include="QCSim\DensityMatrixTests.cpp" />
     <ClCompile Include="QCSim\DeutschJozsaTests.cpp" />
@@ -316,6 +338,7 @@
     <ClInclude Include="QCSim\CliffordTableau.h" />
     <ClInclude Include="QCSim\CliffordProbability.h" />
     <ClInclude Include="QCSim\CoinFlipping.h" />
+    <ClInclude Include="QCSim\DenseGateBatch.h" />
     <ClInclude Include="QCSim\DensityMatrix.h" />
     <ClInclude Include="QCSim\DeutschJozsa.h" />
     <ClInclude Include="QCSim\DistributedCNOT.h" />
@@ -414,8 +437,10 @@
     <ClInclude Include="QCSim\SuperdenseCoding.h" />
     <ClInclude Include="QCSim\Teleportation.h" />
     <ClInclude Include="QCSim\TeleportedCNOT.h" />
+    <ClInclude Include="QCSim\TensorBondSVD.h" />
     <ClInclude Include="QCSim\TensorNetworkRegressionTests.h" />
     <ClInclude Include="QCSim\TensorPauli.h" />
+    <ClInclude Include="QCSim\TensorSampling.h" />
     <ClInclude Include="QCSim\TableTrain.h" />
     <ClInclude Include="QCSim\ThreeSiteTensor.h" />
     <ClInclude Include="QCSim\ThreeQubitTensorRegressionTests.h" />
@@ -424,6 +449,59 @@
     <ClInclude Include="QCSim\Utils.h" />
     <ClInclude Include="QCSim\VQE.h" />
   </ItemGroup>
+  <Target Name="QCSimReportTensorBackend" BeforeTargets="PrepareForBuild" DependsOnTargets="SetBuildDefaultEnvironmentVariables" Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <Error Condition="'$(QCSIM_USE_LAPACKE)'!='AUTO' and '$(QCSIM_USE_LAPACKE)'!='ON' and '$(QCSIM_USE_LAPACKE)'!='OFF'" Text="QCSIM_USE_LAPACKE must be AUTO, ON or OFF." />
+    <!-- OpenBLAS can be built without LAPACKE. Check the actual library and any split dependencies. -->
+    <MakeDir Condition="'$(_QCSimLapackFound)'=='true'" Directories="$(IntDir)" />
+    <ItemGroup Condition="'$(_QCSimLapackFound)'=='true'">
+      <_QCSimLapackLibraries Include="$(QCSIM_LAPACKE_LIBRARY);$(QCSIM_LAPACK_LIBRARIES)" />
+    </ItemGroup>
+    <PropertyGroup Condition="'$(_QCSimLapackFound)'=='true'">
+      <_QCSimProbe>&quot;$(VC_ExecutablePath_x64_x64)\link.exe&quot; /nologo /machine:x64 /dll /noentry /noimplib /ignore:4001 /out:&quot;$(IntDir)qcsim-lapacke-probe.dll&quot; @(_QCSimLapackLibraries->'&quot;%(Identity)&quot;', ' ')</_QCSimProbe>
+    </PropertyGroup>
+    <Exec Condition="'$(_QCSimLapackFound)'=='true'" Command="$(_QCSimProbe) /include:LAPACKE_zgesdd" IgnoreExitCode="true" IgnoreStandardErrorWarningFormat="true" StandardOutputImportance="low">
+      <Output TaskParameter="ExitCode" PropertyName="_QCSimSvdProbe" />
+    </Exec>
+    <PropertyGroup Condition="'$(_QCSimSvdProbe)'=='0'">
+      <_QCSimLapackEnabled>true</_QCSimLapackEnabled>
+      <_QCSimThreadPolicy Condition="'$(QCSIM_LAPACKE_SINGLE_THREADED)'=='ON'">QCSIM_LAPACKE_SINGLE_THREADED</_QCSimThreadPolicy>
+    </PropertyGroup>
+    <Exec Condition="'$(_QCSimLapackEnabled)'=='true' and '$(_QCSimThreadPolicy)'==''" Command="$(_QCSimProbe) /include:openblas_get_num_threads" IgnoreExitCode="true" IgnoreStandardErrorWarningFormat="true" StandardOutputImportance="low">
+      <Output TaskParameter="ExitCode" PropertyName="_QCSimOpenBLASProbe" />
+    </Exec>
+    <PropertyGroup Condition="'$(_QCSimOpenBLASProbe)'=='0'">
+      <_QCSimThreadPolicy>QCSIM_LAPACKE_OPENBLAS</_QCSimThreadPolicy>
+    </PropertyGroup>
+    <ItemGroup Condition="'$(_QCSimLapackEnabled)'=='true'">
+      <ClCompile Update="@(ClCompile)">
+        <AdditionalIncludeDirectories>$(QCSIM_LAPACKE_INCLUDE_DIR);%(ClCompile.AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+        <PreprocessorDefinitions>QCSIM_USE_LAPACKE;$(_QCSimThreadPolicy);%(ClCompile.PreprocessorDefinitions)</PreprocessorDefinitions>
+      </ClCompile>
+      <Library Include="@(_QCSimLapackLibraries)" />
+    </ItemGroup>
+    <Error Condition="'$(QCSIM_USE_LAPACKE)'=='ON' and '$(_QCSimLapackEnabled)'!='true'" Text="Cannot link LAPACKE_zgesdd. Set QCSIM_LAPACKE_ROOT, or QCSIM_LAPACKE_INCLUDE_DIR, QCSIM_LAPACKE_LIBRARY and any required QCSIM_LAPACK_LIBRARIES." />
+    <Message Importance="high" Condition="'$(_QCSimLapackEnabled)'=='true'" Text="QCSim tensor SVD: LAPACKE available ($(QCSIM_LAPACKE_LIBRARY)) with runtime selection by matrix size and threading." />
+    <Message Importance="high" Condition="'$(_QCSimLapackEnabled)'!='true'" Text="QCSim tensor SVD uses Eigen." />
+  </Target>
+  <Target Name="QCSimCopyMathRuntime" AfterTargets="Build" DependsOnTargets="QCSimReportTensorBackend" Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <Copy Condition="Exists('$(FFTW3_DIR)\libfftw3-3.dll')" SourceFiles="$(FFTW3_DIR)\libfftw3-3.dll" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+    <ItemGroup Condition="'$(_QCSimLapackEnabled)'=='true'">
+      <_QCSimLapackDll Include="$(QCSIM_LAPACKE_RUNTIME_DLLS)" />
+      <_QCSimLapackDll Include="$(QCSIM_LAPACKE_ROOT)\bin\lapacke.dll" Condition="Exists('$(QCSIM_LAPACKE_ROOT)\bin\lapacke.dll')" />
+      <_QCSimLapackDll Include="$(QCSIM_LAPACKE_ROOT)\bin\liblapacke.dll" Condition="Exists('$(QCSIM_LAPACKE_ROOT)\bin\liblapacke.dll')" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_QCSimLapackDll)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+    <!-- Some Windows OpenBLAS packages ship a DLL whose import-library name differs from its filename. -->
+    <Exec Condition="'$(_QCSimLapackEnabled)'=='true' and Exists('$(QCSIM_OPENBLAS_DLL)')" Command="&quot;$(VC_ExecutablePath_x64_x64)\dumpbin.exe&quot; /nologo /dependents &quot;$(TargetPath)&quot; @(_QCSimLapackDll->'&quot;%(FullPath)&quot;', ' ')" ConsoleToMSBuild="true" StandardOutputImportance="low">
+      <Output TaskParameter="ConsoleOutput" ItemName="_QCSimImports" />
+    </Exec>
+    <ItemGroup>
+      <_QCSimOpenBLASImport Include="@(_QCSimImports)" Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('%(_QCSimImports.Identity)', '(?i)^\s*(lib)?openblas[\w.-]*\.dll\s*$'))">
+        <ImportName>$([System.String]::Copy('%(_QCSimImports.Identity)').Trim())</ImportName>
+      </_QCSimOpenBLASImport>
+    </ItemGroup>
+    <Copy Condition="'%(_QCSimOpenBLASImport.ImportName)'!=''" SourceFiles="$(QCSIM_OPENBLAS_DLL)" DestinationFiles="$(OutDir)%(_QCSimOpenBLASImport.ImportName)" SkipUnchangedFiles="true" />
+  </Target>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>

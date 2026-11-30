@@ -3,6 +3,7 @@
 #include "MPOSimulatorBase.h"
 #include "StructuredGateOperations.h"
 #include "TableTrain.h"
+#include "TensorBondSVD.h"
 #include "ThreeSiteTensor.h"
 
 #include <iostream>
@@ -30,7 +31,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
 
     MPOSimulatorImpl(size_t N, unsigned int addseed = 0) : MPOSimulatorBase(N, addseed)
     {
-#ifdef USE_FAST_SVD
+#if defined(USE_FAST_SVD) && !defined(QCSIM_USE_LAPACKE)
         SVD.setSwitchSize(blockSizeLimit); // lower sizes will use Jacobi
 #endif
     }
@@ -1270,7 +1271,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         if (computeWithJacobi)
             jacobiSVD.compute(input);
         else
-            SVD.compute(input);
+            ComputeTensorBondSVD(SVD, input, enableMultithreading);
         if ((computeWithJacobi ? jacobiSVD.info() : SVD.info()) != Eigen::Success)
             throw std::runtime_error("MPO three-site SVD failed");
         const auto &raw = computeWithJacobi ? jacobiSVD.singularValues() : SVD.singularValues();
@@ -1562,7 +1563,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             jacobiSVD.compute(svdMatrix);
 #ifdef USE_FAST_SVD
         else
-            SVD.compute(svdMatrix);
+            ComputeTensorBondSVD(SVD, svdMatrix, enableMultithreading);
 
         // A failed decomposition (non-finite input) leaves the previous results in the reused SVD
         // objects; never read them.
@@ -1934,7 +1935,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
     // with Hastings' method the U matrix from the SVD is not needed, only V
 #ifdef USE_FAST_SVD
     constexpr static IndexType blockSizeLimit = 16;
-    Eigen::BDCSVD<MatrixClass, Eigen::DecompositionOptions::ComputeThinV> SVD;
+    TensorBondSVD SVD;
 #endif
     constexpr static double krausCompletenessTolerance = 1E-10;
     Eigen::JacobiSVD<MatrixClass, Eigen::DecompositionOptions::ComputeThinV> jacobiSVD;

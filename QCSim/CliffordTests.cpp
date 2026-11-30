@@ -399,6 +399,38 @@ bool CliffordPackedRegression()
     signedRows[0].CopyFrom(signedRows[1]);
     if (!CliffordCheck(signedRows[0] == signedRows[1], "Explicit row copy includes sign"))
         return false;
+    // A const image follows its logical observable across H and SWAP. A
+    // retained writable image also keeps a stable address and the Hermitian-sign convention.
+    QC::Clifford::detail::PackedTableau x(257), z(257);
+    QC::Clifford::detail::InverseMap map(x, z);
+    map.SetIdentity();
+    const auto physicalX = std::as_const(x)[2];
+    auto writable = x[7];
+    auto *const writableWords = writable.X.words;
+    map.ApplyH(2);
+    if (!CliffordCheck(physicalX.Z[2] && !physicalX.X[2], "Held image follows H"))
+        return false;
+    map.ApplySwap(2, 256);
+    if (!CliffordCheck(physicalX.X[256] && !physicalX.Z[256], "Held image follows SWAP"))
+        return false;
+    map.ApplyS(7);
+    map.ApplyH(7);
+    if (!CliffordCheck(writable.Z[7] && !writable.X[7], "Writable image follows the exchanged row"))
+        return false;
+    writableWords[1] ^= uint64_t(1) << 1;
+    if (!CliffordCheck(std::as_const(x)[7].X[65], "A write through the saved address updates the live row"))
+        return false;
+    writable.PhaseSign = true;
+    map.ApplyS(7);
+    QC::Clifford::detail::PackedTableau copy(x);
+    if (!CliffordCheck(copy == x && writable.X[7] && writable.X[65] && !writable.Z[7] && bool(writable.PhaseSign),
+                       "Ordered product reads an edited row"))
+        return false;
+    map.SetIdentity();
+    const auto copied = std::as_const(copy)[7];
+    if (!CliffordCheck(copied.X[65] && bool(copied.PhaseSign) && !std::as_const(x)[7].X[65],
+                       "Resetting the source preserves the copied row and sign"))
+        return false;
     std::mt19937 rng(9173);
     for (size_t n : {0, 1, 2, 63, 64, 65, 127, 128, 129, 1025})
         for (unsigned repeat = 0; repeat < 128; ++repeat)
@@ -1248,6 +1280,32 @@ bool CliffordBoundaryRegression()
                            sim.ExpectationValue("Z") == 1.0,
                        "Basis index bounds and short Pauli strings"))
         return false;
+    for (size_t width : {100, 160, 259, 321, 385, 449})
+    {
+        CliffordRegressionSimulator bell(width);
+        const size_t last = width - 1;
+        bell.ApplyH(last);
+        bell.ApplyCX(65, last);
+        std::string observable(width, 'i');
+        observable[65] = 'x';
+        if (!CliffordCheck(bell.ExpectationValue(observable) == 0., "A logical X beyond the first word has zero expectation"))
+            return false;
+        observable[last] = 'x';
+        if (!CliffordCheck(bell.ExpectationValue(observable) == 1., "Two off-diagonal images can give a stabilizer"))
+            return false;
+        observable[65] = observable[last] = 'y';
+        if (!CliffordCheck(bell.ExpectationValue(observable) == -1., "The product of two physical Y factors has its sign"))
+            return false;
+        observable[0] = 'x';
+        observable.back() = '?';
+        if (!CliffordCheck(CliffordRejects<std::runtime_error>([&] { bell.ExpectationValue(observable); }),
+                           "A nonzero logical X word still validates the rest of the string"))
+            return false;
+        const bool outcome = bell.MeasureQubit(65);
+        if (!CliffordCheck(bell.GetQubitProbability(last) == double(outcome) && bell.MeasureQubit(last) == outcome,
+                           "A projection with a pivot in the last packed word preserves the Bell correlation"))
+            return false;
+    }
     CliffordRegressionSimulator empty(0);
     if (!CliffordCheck(empty.AllProbabilities() == std::vector<double>{1.0} &&
                            empty.getBasisStateProbability(1) == 0.0 && empty.ExpectationValue("") == 1.0,

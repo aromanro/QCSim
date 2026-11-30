@@ -3,6 +3,8 @@
 #include "LocalCliffordRecognition.h"
 #include "LocalPauli.h"
 #include "StabilizerState.h"
+#include <algorithm>
+#include <iterator>
 #include <memory>
 #include <string>
 
@@ -226,93 +228,76 @@ class StabilizerSimulator : public StabilizerState
     {
         if (pauliString.size() > getNrQubits())
             throw std::invalid_argument("Pauli string exceeds the number of qubits");
-        std::vector<std::pair<size_t, char>> positions;
-        std::pair<size_t, char> first{0, 'I'};
-        for (size_t q = 0; q < pauliString.size(); ++q)
-        {
-            char c;
-            switch (pauliString[q])
+
+        const auto identity = [](char p) { return p == 'I' || p == 'i'; };
+        const auto firstOp = std::find_if_not(pauliString.begin(), pauliString.end(), identity);
+        if (firstOp == pauliString.end())
+            return 1.;
+        const size_t first = static_cast<size_t>(firstOp - pauliString.begin());
+        const auto lastOp = std::find_if_not(pauliString.rbegin(), pauliString.rend(), identity);
+        const size_t end = static_cast<size_t>(lastOp.base() - pauliString.begin());
+
+        // Y = iXZ. Visit the physical factors in product order, including this
+        // extra exponent on the Z factor of a Y.
+        const auto visitFactors = [&](auto visit) {
+            for (size_t q = first; q < end; ++q)
             {
-            case 'I':
-            case 'i':
-                continue;
-            case 'X':
-            case 'x':
-                c = 'X';
-                break;
-            case 'Y':
-            case 'y':
-                c = 'Y';
-                break;
-            case 'Z':
-            case 'z':
-                c = 'Z';
-                break;
-            default:
-                throw std::runtime_error("Invalid operator in the Pauli string");
+                // Fold the ASCII case bit once before selecting the X and Z factors.
+                const auto op = static_cast<unsigned char>(pauliString[q]) | ('a' ^ 'A');
+                if (op == 'i')
+                    continue;
+                if (op != 'x' && op != 'y' && op != 'z')
+                    throw std::runtime_error("Invalid operator in the Pauli string");
+                if (op != 'z' && !visit(inverseX, q, 0))
+                    return false;
+                if (op != 'x' && !visit(inverseZ, q, unsigned(op == 'y')))
+                    return false;
             }
-            if (first.second == 'I')
-                first = {q, c};
-            else
-            {
-                if (positions.empty())
-                {
-                    positions.reserve(pauliString.size());
-                    positions.push_back(first);
-                }
-                positions.emplace_back(q, c);
-            }
-        }
-        if (first.second == 'I')
-            return 1.0;
-        // Sparse one-qubit observables need no allocation or scratch product.
-        if (positions.empty())
-        {
-            if (first.second != 'Y')
-            {
-                const auto row = first.second == 'X' ? inverseX[first.first] : inverseZ[first.first];
-                return row.HasX() ? 0.0 : (row.PhaseSign ? -1.0 : 1.0);
-            }
-            const auto x = inverseX[first.first], z = inverseZ[first.first];
-            unsigned phase = 1 + 2 * unsigned(bool(x.PhaseSign) != bool(z.PhaseSign));
-            for (size_t w = 0; w < x.Words(); ++w)
-            {
-                if (x.X.words[w] != z.X.words[w])
-                    return 0.0;
-                phase += detail::Popcount(x.X.words[w] & x.Z.words[w]) + detail::Popcount(z.X.words[w] & z.Z.words[w]) +
-                         2 * detail::Popcount(x.Z.words[w] & z.X.words[w]);
-            }
-            assert((phase & 1) == 0);
-            return (phase & 2) ? -1.0 : 1.0;
-        }
-        detail::PackedTableau work(1, getNrQubits());
-        auto result = work[0];
-        bool allDiagonal = true, diagonalSign = false;
-        const auto accumulate = [&](auto row) {
-            diagonalSign ^= bool(row.PhaseSign);
-            for (size_t w = 0; w < result.Words(); ++w)
-            {
-                const auto x = row.X.words[w];
-                result.X.words[w] ^= x;
-                if (x)
-                    allDiagonal = false;
-            }
+            return true;
         };
-        for (const auto &op : positions)
+
+        // One nonzero word in the net logical X mask makes the expectation
+        // zero. Check its first word while validating the entire input.
+        detail::Word firstX = 0;
+        unsigned phase = 0;
+        visitFactors([&](const auto &table, size_t q, unsigned extra) {
+            firstX ^= table[q].X.words[0];
+            phase += extra;
+            return true;
+        });
+        if (firstX)
+            return 0.;
+
+        if (end == first + 1 && pauliString[first] != 'Y' && pauliString[first] != 'y')
         {
-            if (op.second != 'Z')
-                accumulate(inverseX[op.first]);
-            if (op.second != 'X')
-                accumulate(inverseZ[op.first]);
+            const auto &table = (pauliString[first] == 'Z' || pauliString[first] == 'z') ? inverseZ : inverseX;
+            return table[first].HasX() ? 0. : (table.DiagonalSign(first) ? -1. : 1.);
         }
-        if (result.HasX())
-            return 0.0;
-        if (allDiagonal)
-            return diagonalSign ? -1.0 : 1.0;
-        result.Clear();
-        for (const auto &op : positions)
-            detail::MultiplyImage(result, inverseX, inverseZ, op.first, op.second);
-        return result.PhaseSign ? -1.0 : 1.0;
+        bool negative = false;
+        if (visitFactors([&](const auto &table, size_t q, unsigned) {
+                const auto row = table[q];
+                if (row.HasX())
+                    return false;
+                negative ^= table.DiagonalSign(q);
+                return true;
+            }))
+            return negative ? -1. : 1.;
+
+        const size_t words = (getNrQubits() - 1) / 64 + 1;
+        detail::Word local[8]{};
+        std::vector<detail::Word> buffer;
+        if (2 * words > std::size(local))
+            buffer.resize(2 * words);
+        auto *const x = buffer.empty() ? local : buffer.data();
+        auto *const z = x + words;
+        visitFactors([&](const auto &table, size_t q, unsigned) {
+            table.MultiplyInto(q, x, z, phase);
+            return true;
+        });
+        if (std::any_of(x + 1, x + words, [](detail::Word word) { return word != 0; }))
+            return 0.;
+        assert((phase & 1U) == 0);
+        return (phase & 2U) ? -1. : 1.;
     }
 
     std::unique_ptr<StabilizerSimulator> Clone() const

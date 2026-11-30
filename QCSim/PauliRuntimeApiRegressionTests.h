@@ -21,6 +21,52 @@ inline void Close(double actual, double expected, const char *message)
     Require(std::isfinite(actual) && std::isfinite(expected) && std::abs(actual - expected) < 3e-10, message);
 }
 
+inline void ObservableBatch()
+{
+    PauliPropagator sim;
+    sim.SetNrQubits(12);
+    sim.EnableParallel(3);
+    sim.SetStepsBetweenDeduplication(5);
+    for (size_t layer = 0; layer < 3; ++layer)
+    {
+        for (int q = 0; q < 12; ++q)
+        {
+            sim.ApplyRY(q, .13 + .07 * q);
+            sim.ApplyRZ(q, -.11 * q);
+        }
+        for (int q = static_cast<int>(layer % 2); q + 1 < 12; q += 2)
+            sim.ApplyCX(q, q + 1);
+    }
+    std::vector<std::string> paulis{"", "x", "Z", "zy"};
+    for (size_t i = 0; i < 64; ++i)
+    {
+        std::string p(12, 'I');
+        p[i % 12] = 'X';
+        p[(i * 7) % 12] = 'Z';
+        paulis.push_back(p);
+    }
+    Require(sim.ExpectationValues({}).empty(), "Empty observable batch added a result");
+    for (size_t threshold : {size_t(16384), size_t(8)})
+    {
+        sim.SetParallelThreshold(threshold);
+        const auto values = sim.ExpectationValues(paulis);
+        Require(values.size() == paulis.size(), "Observable batch length changed");
+        for (size_t i = 0; i < values.size(); ++i)
+            Close(values[i], sim.ExpectationValue(paulis[i]), "Observable batch lost order or changed expectation");
+    }
+    paulis.back().resize(13, 'I');
+    bool failed = false;
+    try
+    {
+        sim.ExpectationValues(paulis);
+    }
+    catch (const std::invalid_argument &)
+    {
+        failed = true;
+    }
+    Require(failed && sim.ExpectationValue("") == 1., "Invalid batch input left the pool or workspace unusable");
+}
+
 inline void ContractionChecks()
 {
     size_t checks = 0;
@@ -256,6 +302,7 @@ inline void ValidationBoundaries()
 
 inline void Run()
 {
+    ObservableBatch();
     ContractionChecks();
     ValidationBoundaries();
     for (int width : {4, 65, 129, 256, 257, 511, 512, 513})
