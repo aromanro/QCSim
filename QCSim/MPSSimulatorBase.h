@@ -680,9 +680,8 @@ class MPSSimulatorBase : public MPSSimulatorInterface
     // from the tensors (ReCanonicalize) or the chain is reset; the gauge mode of MPSSimulatorImpl computes its
     // environments from the tensors instead of taking them from the form while this is false.
     bool canonicalFormExact = true;
-    // Whether a cut the user asked for (bond limit, singular value threshold) has discarded Schmidt values since the
-    // chain was last reset. Only for diagnostics: it tells a state that is approximate by request from one that is
-    // not.
+    // Whether a bond or entanglement limit has discarded Schmidt values since the last reset. Diagnostics
+    // and routing rollback use this history even after the caller lifts the limit.
     bool schmidtValuesDiscarded = false;
 
     BondDimensionSummary<IndexType> bondDimensions;

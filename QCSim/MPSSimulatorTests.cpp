@@ -3104,6 +3104,151 @@ static bool NonUnitaryGateTestMPS()
     }
 }
 
+static void CheckTruncatedRoutingRollbackMPS()
+{
+    using namespace QC::TensorNetworkRegression;
+    const Matrix identity = Matrix::Identity(4, 4);
+    for (bool capRank : {false, true})
+        for (bool meetInMiddle : {false, true})
+        {
+            QC::TensorNetworks::MPSSimulator initial(4);
+            initial.ApplyGate(QC::Gates::HadamardGate<>(), 0);
+            for (int q = 1; q < 4; ++q)
+                initial.ApplyGate(QC::Gates::CNOTGate<>(), q, q - 1);
+            initial.ApplyGate(QC::Gates::PauliXGate<>(), meetInMiddle ? 1 : 0);
+            if (capRank)
+                initial.setLimitBondDimension(1);
+            else
+                initial.setLimitEntanglement(.6);
+            if (meetInMiddle)
+                initial.SetMeetingPositionCallback([](const auto &) { return 1; });
+            else
+                initial.ApplyGate(Gate(identity, 0, 1));
+            const auto before = initial.getRegisterStorage();
+            const auto map = initial.getQubitsMap(), bonds = initial.getBondDimensions();
+            Close(before.squaredNorm(), 1., "Initial capped GHZ state lost its norm");
+            // Degenerate Schmidt values allow different choices of GHZ branch. Consistent cuts can succeed.
+            // Incompatible cuts give zero weight even to the identity channel and must roll back.
+            for (bool channel : {false, true})
+                for (bool observe : {false, true})
+                {
+                    auto mps = initial.Clone();
+                    int notifications = 0;
+                    if (observe)
+                        mps->SetBondDimensionSummaryCallback([&](auto) { ++notifications; });
+                    try
+                    {
+                        if (channel)
+                            mps->ApplyKrausOperator({identity}, .5, 0, 3);
+                        else
+                            mps->ApplyGate(Gate(Matrix(.99 * identity), 0, 3));
+                    }
+                    catch (const std::domain_error &)
+                    {
+                        Close(mps->getRegisterStorage(), before, "Refused capped route changed the state");
+                        Require(mps->getQubitsMap() == map && mps->getBondDimensions() == bonds && notifications == 0,
+                                "Refused capped route retained swaps or published bond notifications");
+                        continue;
+                    }
+                    Close(mps->getRegisterStorage().squaredNorm(), 1., "Accepted capped route lost its norm");
+                }
+        }
+}
+
+static void CheckNestedRoutingNotificationsMPS()
+{
+    using namespace QC::TensorNetworkRegression;
+    using Simulator = QC::TensorNetworks::MPSSimulator;
+    const Matrix accepted = .5 * Matrix::Identity(4, 4);
+    Matrix refused = Matrix::Zero(4, 4), refusedThree = Matrix::Zero(8, 8);
+    refused(3, 3) = refusedThree(7, 7) = 1.;
+    for (bool commit : {false, true})
+    {
+        Simulator mps(5);
+        const auto before = mps.getRegisterStorage();
+        const auto map = mps.getQubitsMap();
+        int parentCalls = 0, copyCalls = 0;
+        std::unique_ptr<Simulator> copy;
+        mps.SetBondDimensionCallback([&](const auto &) { ++parentCalls; });
+        mps.SetMeetingPositionCallback([&](const auto &) {
+            copy = std::make_unique<Simulator>(mps);
+            copy->SetBondDimensionCallback([&](const auto &) { ++copyCalls; });
+            copy->ApplyGate(QC::Gates::CNOTGate<>(), 0, 1);
+            Require(copyCalls == 1 && parentCalls == 0, "A simulator copy shared its parent's pending notifications");
+
+            mps.ApplyGate(Gate(Matrix(.5 * Matrix::Identity(8, 8)), 0, 2, 4));
+            const auto innerMap = mps.getQubitsMap();
+            Throws<std::domain_error>([&] { mps.ApplyGate(Gate(refusedThree, 1, 2, 3)); },
+                                      "Nested zero-weight filter was accepted");
+            Require(parentCalls == 0 && mps.getQubitsMap() == innerMap,
+                    "Nested rollback exposed tentative notifications or lost an earlier route");
+            return 1;
+        });
+        if (commit)
+        {
+            mps.ApplyGate(Gate(accepted, 0, 4));
+            // Two swaps and a gate in the nested call, then one swap and the outer gate.
+            Require(parentCalls == 5, "Nested commit lost or duplicated bond notifications");
+        }
+        else
+        {
+            Throws<std::domain_error>([&] { mps.ApplyGate(Gate(refused, 0, 4)); }, "Outer zero-weight filter accepted");
+            Require(parentCalls == 0 && mps.getQubitsMap() == map, "Outer rollback exposed a nested route");
+            Close(mps.getRegisterStorage(), before, "Outer rollback changed the state");
+        }
+        copy->ApplyGate(QC::Gates::CNOTGate<>(), 0, 1);
+        Require(copyCalls == 2, "A simulator copy retained a completed routing operation");
+    }
+}
+
+static void CheckRoutingCallbackRegistrationMPS()
+{
+    using namespace QC::TensorNetworkRegression;
+    using Simulator = QC::TensorNetworks::MPSSimulator;
+    const Matrix identity = Matrix::Identity(4, 4);
+    Simulator initial(5);
+    initial.ApplyGate(QC::Gates::HadamardGate<>(), 1);
+    initial.ApplyGate(QC::Gates::CNOTGate<>(), 2, 1);
+    initial.SetMeetingPositionCallback([](const auto &) { return 2; });
+    auto reference = initial.Clone();
+    std::vector<std::vector<Simulator::IndexType>> expected;
+    std::vector<Simulator::IndexType> maxima;
+    reference->SetBondDimensionCallback([&](const auto &v) { expected.push_back(v); });
+    reference->SetBondDimensionSummaryCallback([&](auto v) { maxima.push_back(v); });
+    reference->ApplyGate(Gate(identity, 0, 4));
+    Require(expected.size() == 4 && expected.front() != expected[1], "Expected changing bond snapshots during routing");
+
+    for (bool summaryFirst : {false, true})
+    {
+        auto mps = initial.Clone();
+        std::vector<std::vector<Simulator::IndexType>> observed;
+        std::vector<Simulator::IndexType> observedMaxima;
+        const auto full = [&](const auto &v) { observed.push_back(v); };
+        const auto summary = [&](auto v) { observedMaxima.push_back(v); };
+        if (summaryFirst)
+            mps->SetBondDimensionSummaryCallback([&](auto v) {
+                summary(v);
+                if (observedMaxima.size() == 1)
+                {
+                    mps->SetBondDimensionCallback(full);
+                    // The newly registered observer must receive the committed route's historical snapshots.
+                    mps->Clear();
+                }
+            });
+        else
+            mps->SetBondDimensionCallback([&](const auto &v) {
+                full(v);
+                if (observed.size() == 1)
+                    mps->SetBondDimensionSummaryCallback(summary);
+            });
+        mps->ApplyGate(Gate(Matrix(.5 * identity), 0, 4));
+        Require(
+            std::equal(observed.begin(), observed.end(), expected.begin() + (summaryFirst ? 1 : 0), expected.end()) &&
+                observedMaxima == maxima,
+            "A callback registered during routing replay received incorrect bond data");
+    }
+}
+
 // A two-qubit operator on qubits that are apart is routed first, by swaps that change the map and, on a chain that is
 // limited, cut its bonds. One that was then refused (a filter or the operators of a channel that leave nothing of the
 // state, a matrix or a list of operators the chain does not take) left the chain routed and cut, and the bond
@@ -3117,6 +3262,9 @@ static bool RefusedRoutedOperatorTestMPS()
     std::cout << "\nMPS operators refused on qubits that are apart" << std::endl;
     try
     {
+        CheckTruncatedRoutingRollbackMPS();
+        CheckNestedRoutingNotificationsMPS();
+        CheckRoutingCallbackRegistrationMPS();
         const int qubits = 8;
         // Gate(matrix, qubit, control): the qubit is the low bit of the matrix index, the control the high one.
         Matrix flip = Matrix::Zero(2, 2), lowOnZero = Matrix::Zero(4, 4), highOnZero = Matrix::Zero(4, 4);
@@ -3132,7 +3280,7 @@ static bool RefusedRoutedOperatorTestMPS()
         const Matrix filter = Unitary(4, 900) * values * Unitary(4, 901);
         const Matrix rounded = Unitary(4, 902).cast<std::complex<float>>().cast<Complex>();
 
-        // Whether operators can leave nothing of a state: what decides if the chain is copied before the swaps.
+        // Check the operator weight bound on a normalized state.
         {
             const auto mayLeaveNothing = [](const std::vector<Matrix> &operators) {
                 return Impl::MayLeaveNothing(operators.data(), operators.size());
@@ -3297,8 +3445,7 @@ static bool RefusedRoutedOperatorTestMPS()
                     "An accepted MPS filter routed its qubits differently from a gate");
         }
 
-        // The operators of a channel leave something of every state: the step is never refused and takes no copy
-        // of the chain. Here one of the two has no weight at all, and the other is drawn whatever the number.
+        // On this exact chain one operator has zero weight and the other is drawn for every random value.
         for (const double random : {0., .3, .999})
         {
             Simulator mps(qubits);
@@ -3310,7 +3457,7 @@ static bool RefusedRoutedOperatorTestMPS()
                   "An MPS projection the state already satisfies changed it");
         }
 
-        // So does a matrix that is unitary but for its rounding: a filter for the chain, applied without a copy.
+        // A rounded unitary on an exact chain without callbacks also avoids a copy.
         {
             Simulator mps(qubits), exact(qubits);
             prepare(mps, 0, 0);

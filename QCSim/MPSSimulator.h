@@ -323,10 +323,12 @@ class MPSSimulator : public MPSSimulatorInterface,
                 BringTwoQubitsTogether(qubit, controllingQubit1);
                 impl.ApplyGate(gate, qubitsMap[qubit], qubitsMap[controllingQubit1]);
             };
-            if (!gate.isUnitary() && MPSSimulatorImpl::MayLeaveNothing(&matrix, 1))
+            if (!gate.isUnitary() && NeedsRoutingRollback(&matrix, 1))
+            {
                 WithRoutingRollback(routed);
-            else
-                routed();
+                return;
+            }
+            routed();
         }
         else
             impl.ApplyGate(gate, qubit1, qubit2);
@@ -348,19 +350,18 @@ class MPSSimulator : public MPSSimulatorInterface,
                             controllingQubit2);
         if ((matrix.array() == std::complex<double>(0.)).all())
             throw std::domain_error("A zero three-qubit operator cannot produce a normalized MPS");
-        const bool unitary = ThreeSite::IsUnitary(matrix);
-        if (unitary)
+        if (!ThreeSite::IsUnitary(matrix))
         {
-            BringThreeQubitsTogether(qubit, controllingQubit1, controllingQubit2);
-            impl.ApplyThreeQubitGate(gate, qubitsMap[qubit], qubitsMap[controllingQubit1], qubitsMap[controllingQubit2],
-                                     true);
-        }
-        else
             WithRoutingRollback([&]() {
                 BringThreeQubitsTogether(qubit, controllingQubit1, controllingQubit2);
                 impl.ApplyThreeQubitGate(gate, qubitsMap[qubit], qubitsMap[controllingQubit1],
                                          qubitsMap[controllingQubit2], false);
             });
+            return;
+        }
+        BringThreeQubitsTogether(qubit, controllingQubit1, controllingQubit2);
+        impl.ApplyThreeQubitGate(gate, qubitsMap[qubit], qubitsMap[controllingQubit1], qubitsMap[controllingQubit2],
+                                 true);
         if (bondDimensionCallback || bondDimensionSummaryCallback)
             NotifyBondDimensions();
     }
@@ -378,8 +379,8 @@ class MPSSimulator : public MPSSimulatorInterface,
     // The same for 4x4 operators on two qubits, `qubit` the low bit of the matrix index and `controllingQubit1`
     // the high one. Qubits that are not neighbours on the chain are brought together first, as for a gate, and as
     // for a gate a step that is refused leaves the chain, the map and what the callbacks were told as they were:
-    // the operators are checked before the swaps, and operators that may leave nothing of the state (see
-    // MPSSimulatorImpl::MayLeaveNothing) have the swaps undone when they do.
+    // the operators are checked before the swaps, and routing is rolled back if the swaps or operators can
+    // leave the state with zero weight.
     size_t ApplyKrausOperator(const std::vector<MatrixClass> &kraus, double random, IndexType qubit,
                               IndexType controllingQubit1)
     {
@@ -395,10 +396,12 @@ class MPSSimulator : public MPSSimulatorInterface,
                 BringTwoQubitsTogether(qubit, controllingQubit1);
                 chosen = impl.ApplyKrausOperator(kraus, random, qubitsMap[qubit], qubitsMap[controllingQubit1]);
             };
-            if (MPSSimulatorImpl::MayLeaveNothing(kraus.data(), kraus.size()))
+            if (NeedsRoutingRollback(kraus.data(), kraus.size()))
+            {
                 WithRoutingRollback(routed);
-            else
-                routed();
+                return chosen;
+            }
+            routed();
         }
         else
             chosen = impl.ApplyKrausOperator(kraus, random, qubitsMap[qubit], qubitsMap[controllingQubit1]);
@@ -809,42 +812,84 @@ class MPSSimulator : public MPSSimulatorInterface,
             qubitsMapInv[i] = qubitsMap[i] = i;
     }
 
-    // What the bond dimension callbacks are told after one swap.
+    // A sweep can change several bonds. Between sweeps, adjacent swaps only update the bond they cross.
     struct BondNotification
     {
         std::vector<IndexType> dimensions;
-        IndexType maximum = 1;
+        IndexType changedBond;
+        IndexType dimension;
+        IndexType maximum;
     };
 
-    // Routes qubits together and applies to them what the chain may still refuse there: a filter or the operators
-    // of a channel that leave nothing of the state. The swaps change the map and, on a chain that is limited, cut
-    // its bonds, so a refusal restores the chain and the map as they were (the copy this takes is the price of an
-    // operation that can be refused; a unitary gate never pays it). A failed operation must not expose tentative
-    // routing or cuts to observers either: what each swap would have told the callbacks is kept, and delivered
-    // after commit, when queries see the final state.
+    struct RoutingNotifications
+    {
+        bool active = false;
+        std::vector<BondNotification> events;
+
+        RoutingNotifications() = default;
+
+        // Each simulator owns its in-flight operations, including when a meeting callback copies it.
+        RoutingNotifications(const RoutingNotifications &) noexcept
+        {
+        }
+
+        RoutingNotifications &operator=(const RoutingNotifications &) noexcept
+        {
+            return *this;
+        }
+    };
+
+    bool NeedsRoutingRollback(const MatrixClass *operators, size_t count) const
+    {
+        // The lower bound on operator weight assumes the routed state still has a nonzero norm. Cuts can
+        // discard its last component, and callbacks can change the state or its limits while routing.
+        return impl.limitSize || impl.limitEntanglement || impl.schmidtValuesDiscarded || !impl.canonicalFormExact ||
+               meetingPositionCallback || bondDimensionCallback || bondDimensionSummaryCallback ||
+               MPSSimulatorImpl::MayLeaveNothing(operators, count);
+    }
+
+    // Nested operations append to the outer operation's notifications. Each rollback removes its own suffix.
     template <class Operation> void WithRoutingRollback(Operation &&operation)
     {
         auto previousMap = qubitsMap, previousInverse = qubitsMapInv;
-        std::vector<BondNotification> notifications;
-        deferredNotifications = &notifications;
+        const bool nested = routingNotifications.active;
+        const size_t firstEvent = routingNotifications.events.size();
+        routingNotifications.active = true;
         try
         {
-            impl.WithRollback(operation);
+            impl.WithRollback([&]() {
+                operation();
+                // Include the gate's final payload before any replayed callback can change the chain.
+                if (bondDimensionCallback || bondDimensionSummaryCallback)
+                    NotifyBondDimensions();
+            });
         }
         catch (...)
         {
-            deferredNotifications = nullptr;
+            routingNotifications.events.resize(firstEvent);
+            routingNotifications.active = nested;
             qubitsMap.swap(previousMap);
             qubitsMapInv.swap(previousInverse);
             throw;
         }
-        deferredNotifications = nullptr;
-        for (const auto &notification : notifications)
+        routingNotifications.active = nested;
+        if (nested)
+            return;
+
+        // Detach the committed events before callbacks can start another routing operation.
+        std::vector<BondNotification> committed;
+        committed.swap(routingNotifications.events);
+        std::vector<IndexType> dimensions;
+        for (auto &event : committed)
         {
+            if (event.changedBond < 0)
+                dimensions.swap(event.dimensions);
+            else
+                dimensions[event.changedBond] = event.dimension;
             if (bondDimensionCallback)
-                bondDimensionCallback(notification.dimensions);
+                bondDimensionCallback(dimensions);
             if (bondDimensionSummaryCallback)
-                bondDimensionSummaryCallback(notification.maximum);
+                bondDimensionSummaryCallback(event.maximum);
         }
     }
 
@@ -868,6 +913,7 @@ class MPSSimulator : public MPSSimulatorInterface,
         std::sort(logical.begin(), logical.end(),
                   [this](IndexType a, IndexType b) { return qubitsMap[a] < qubitsMap[b]; });
         const IndexType middle = qubitsMap[logical[1]];
+        bool firstSwap = true;
         for (int side : {0, 2})
         {
             const IndexType moving = logical[side];
@@ -876,11 +922,7 @@ class MPSSimulator : public MPSSimulatorInterface,
             while (qubitsMap[moving] != destination)
             {
                 const IndexType from = qubitsMap[moving], to = from + step;
-                const IndexType displaced = qubitsMapInv[to];
-                impl.ApplyRoutingSwap(swapGate, from, to);
-                ExchangeQubitPositions(moving, displaced);
-                if (bondDimensionCallback || bondDimensionSummaryCallback)
-                    NotifyBondDimensions();
+                SwapAdjacentSites(from, to, firstSwap);
             }
         }
     }
@@ -894,6 +936,15 @@ class MPSSimulator : public MPSSimulatorInterface,
         qubitsMap[qubit2] = real1;
         qubitsMapInv[real1] = qubit2;
         qubitsMapInv[real2] = qubit1;
+    }
+
+    void SwapAdjacentSites(IndexType first, IndexType second, bool &firstSwap)
+    {
+        const bool swept = impl.ApplyRoutingSwap(swapGate, first, second);
+        ExchangeQubitPositions(qubitsMapInv[first], qubitsMapInv[second]);
+        if (bondDimensionCallback || bondDimensionSummaryCallback)
+            NotifyBondDimensions(firstSwap || swept ? -1 : std::min(first, second));
+        firstSwap = false;
     }
 
     // Validates the complete set before either qubit map is read (as MPOSimulator does).
@@ -940,24 +991,11 @@ class MPSSimulator : public MPSSimulatorInterface,
 
         const IndexType targetQubitReal = swapDown ? realq1 + 1 : realq2 - 1;
         IndexType movingQubitReal = swapDown ? realq2 : realq1;
-        const IndexType movingQubitInv = swapDown ? qubit2 : qubit1;
-
+        bool firstSwap = true;
         do
         {
             const IndexType toQubitReal = movingQubitReal + (swapDown ? -1 : 1);
-            const IndexType toQubitInv = qubitsMapInv[toQubitReal];
-
-            impl.ApplyRoutingSwap(swapGate, movingQubitReal, toQubitReal);
-
-            qubitsMap[toQubitInv] = movingQubitReal;
-            qubitsMapInv[movingQubitReal] = toQubitInv;
-
-            qubitsMap[movingQubitInv] = toQubitReal;
-            qubitsMapInv[toQubitReal] = movingQubitInv;
-
-            if (bondDimensionCallback || bondDimensionSummaryCallback)
-                NotifyBondDimensions();
-
+            SwapAdjacentSites(movingQubitReal, toQubitReal, firstSwap);
             movingQubitReal = toQubitReal;
         } while (movingQubitReal != targetQubitReal);
 
@@ -1011,25 +1049,14 @@ class MPSSimulator : public MPSSimulatorInterface,
         // A callback may request local routing by returning -1.
         assert(meetPosition >= realq1 && meetPosition < realq2);
 
+        bool firstSwap = true;
         // Move lower qubit (qubit1) rightward from realq1 to meetPosition
         {
             IndexType movingReal = realq1;
             while (movingReal < meetPosition)
             {
                 const IndexType toReal = movingReal + 1;
-                const IndexType toInv = qubitsMapInv[toReal];
-
-                impl.ApplyRoutingSwap(swapGate, movingReal, toReal);
-
-                qubitsMap[toInv] = movingReal;
-                qubitsMapInv[movingReal] = toInv;
-
-                qubitsMap[qubit1] = toReal;
-                qubitsMapInv[toReal] = qubit1;
-
-                if (bondDimensionCallback || bondDimensionSummaryCallback)
-                    NotifyBondDimensions();
-
+                SwapAdjacentSites(movingReal, toReal, firstSwap);
                 movingReal = toReal;
             }
         }
@@ -1040,19 +1067,7 @@ class MPSSimulator : public MPSSimulatorInterface,
             while (movingReal > meetPosition + 1)
             {
                 const IndexType toReal = movingReal - 1;
-                const IndexType toInv = qubitsMapInv[toReal];
-
-                impl.ApplyRoutingSwap(swapGate, toReal, movingReal);
-
-                qubitsMap[toInv] = movingReal;
-                qubitsMapInv[movingReal] = toInv;
-
-                qubitsMap[qubit2] = toReal;
-                qubitsMapInv[toReal] = qubit2;
-
-                if (bondDimensionCallback || bondDimensionSummaryCallback)
-                    NotifyBondDimensions();
-
+                SwapAdjacentSites(toReal, movingReal, firstSwap);
                 movingReal = toReal;
             }
         }
@@ -1171,17 +1186,18 @@ class MPSSimulator : public MPSSimulatorInterface,
 
     MeetingPositionCallback meetingPositionCallback;
 
-    void NotifyBondDimensions() const
+    void NotifyBondDimensions(IndexType changedBond = -1)
     {
-        if (deferredNotifications)
+        if (routingNotifications.active)
         {
-            // inside an operation that may still be undone: kept for its commit (see WithRoutingRollback)
-            BondNotification notification;
-            if (bondDimensionCallback)
-                notification.dimensions = impl.getBondDimensions();
-            if (bondDimensionSummaryCallback)
-                notification.maximum = impl.getMaxBondDimension();
-            deferredNotifications->push_back(std::move(notification));
+            // Either callback may be installed during replay. Keep the first snapshot of each route and
+            // subsequent local changes so a summary observer need not store the whole chain for every swap.
+            BondNotification event{{}, changedBond, 0, impl.getMaxBondDimension()};
+            if (changedBond < 0)
+                event.dimensions = impl.getBondDimensions();
+            else
+                event.dimension = impl.getBondDimension(changedBond);
+            routingNotifications.events.push_back(std::move(event));
             return;
         }
         if (bondDimensionCallback)
@@ -1192,7 +1208,7 @@ class MPSSimulator : public MPSSimulatorInterface,
 
     BondDimensionCallback bondDimensionCallback;
     BondDimensionSummaryCallback bondDimensionSummaryCallback;
-    std::vector<BondNotification> *deferredNotifications = nullptr;
+    RoutingNotifications routingNotifications;
 
     std::shared_ptr<MPSSimulatorStateInterface> savedState;
 };

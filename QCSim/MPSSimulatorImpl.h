@@ -860,13 +860,9 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                 throw std::invalid_argument("Two-qubit Kraus operators must be finite 4x4 matrices");
     }
 
-    // Whether a step through these 4x4 operators can be refused for want of a weight on some state (see
-    // ApplyKrausOperator). Their weights add up to <psi| sum_k E_k^dagger E_k |psi>. With that sum within a half of
-    // the identity (the operators of a channel, complete or nearly so; a matrix that is unitary but for its
-    // rounding) they add up to at least half the norm of the state, whatever the state: one of them is far above
-    // what counts as none, and the step is always taken. Anything else (a projector, a jump operator on its own, a
-    // matrix of extreme scale, whose sum is not finite) leaves nothing of some state, or may. The wrapper asks
-    // before it routes two qubits together: only a step that can be refused there needs the swaps undone.
+    // On a normalized state, the weights sum to <psi| sum_k E_k^dagger E_k |psi>. A sum within Frobenius
+    // distance 0.5 of the identity guarantees total weight of at least 0.5. The wrapper separately checks
+    // whether routing can discard the state before these operators reach it.
     static bool MayLeaveNothing(const MatrixClass *kraus, size_t count)
     {
         Eigen::Matrix4cd sum = Eigen::Matrix4cd::Zero();
@@ -1098,14 +1094,14 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     // The wrapper owns this immutable SWAP and supplies adjacent physical
     // sites. Reuse the normal update without revalidating its known matrix at
     // every routing step; reads still leave gauge mode exactly as for a gate.
-    void ApplyRoutingSwap(const Gates::SwapGate<MatrixClass> &gate, IndexType first, IndexType second)
+    bool ApplyRoutingSwap(const Gates::SwapGate<MatrixClass> &gate, IndexType first, IndexType second)
     {
         assert(first >= 0 && first < static_cast<IndexType>(gammas.size()));
         assert(second >= 0 && second < static_cast<IndexType>(gammas.size()));
         assert(std::abs(first - second) == 1);
         if (gaugeForReads)
             LeaveGaugeMode();
-        ApplyTwoQubitGate(gate, first, second);
+        return ApplyTwoQubitGate(gate, first, second);
     }
 
     std::complex<double> ExpectationValueImpl(const std::vector<Gates::AppliedGate<MatrixClass>> &gates)
@@ -1898,7 +1894,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         });
     }
 
-    void ApplyTwoQubitGate(const GateClass &gate, IndexType qubit, IndexType controllingQubit1,
+    // Returns true if a canonicalization sweep may have changed bonds outside the pair.
+    bool ApplyTwoQubitGate(const GateClass &gate, IndexType qubit, IndexType controllingQubit1,
                            bool dontApplyGate = false)
     {
         // it's more complex than the single qubit gate
@@ -1921,7 +1918,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
 
         const bool isSwapGate = gate.isSwapGate();
         if (!gaugeMode && !dontApplyGate && isSwapGate && TrySwapProductSites(qubit1))
-            return;
+            return false;
 
         // the size is (2 * left bond dim) x (2 * right bond dim)
         const MatrixClass thetaMatrix = ConstructTheta(gate, qubit1, dontApplyGate, isSwapGate, reversed);
@@ -1935,7 +1932,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                 decomposed = DecomposeWithEnvironments(thetaMatrix, qubit1, qubit2, unitary);
             });
             if (decomposed)
-                return;
+                return false;
             // An environment has lost rank (a projection was applied). The canonical form is restored for this
             // update, whose own environments are then exact, and the explicit ones go on from it. The update may
             // truncate, which leaves the left site off the canonical form; but the form was exact until then, so
@@ -1946,10 +1943,11 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             SetCanonicalEnvironments();
             leftValid = qubit1 + 1;
             rightValid = qubit1;
-            return;
+            return true;
         }
 
         DecomposeAndSetGammas(thetaMatrix, qubit1, qubit2);
+        return false;
     }
 
     // ---- gauge mode (see ApplyKrausOperator) ----
@@ -2556,7 +2554,9 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         // Build the new lambda and both B tensors first, then commit them together (noexcept moves),
         // so an allocation failure cannot leave the lambda paired with the old tensors.
         LambdaType newLambda = SvaluesFull.head(sz);
-        assert(newLambda[0] != 0.);
+        // Earlier cuts can leave zero weight on this block during routing. Carry it through the split
+        // so the Kraus or filter step can reject the state and roll back its route.
+        assert(newLambda[0] != 0. || !canonicalFormExact);
 
         // the norm of the kept singular values is the norm of the state after truncation
         // the lambdas are normalized, and the left B has to be scaled the same way to keep the state normalized
