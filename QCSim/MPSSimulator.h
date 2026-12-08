@@ -319,16 +319,18 @@ class MPSSimulator : public MPSSimulatorInterface,
             const auto &matrix = gate.getRawOperatorMatrix();
             if (!matrix.allFinite())
                 throw std::invalid_argument("Gate matrix contains a non-finite value");
-            const auto routed = [&]() {
-                BringTwoQubitsTogether(qubit, controllingQubit1);
-                impl.ApplyGate(gate, qubitsMap[qubit], qubitsMap[controllingQubit1]);
-            };
             if (!gate.isUnitary() && NeedsRoutingRollback(&matrix, 1))
             {
-                WithRoutingRollback(routed);
+                WithRoutingRollback(
+                    [&]() {
+                        BringTwoQubitsTogether(qubit, controllingQubit1);
+                        impl.ApplyFilter(matrix, 2, qubitsMap[qubit], qubitsMap[controllingQubit1]);
+                    },
+                    qubit1, qubit2);
                 return;
             }
-            routed();
+            BringTwoQubitsTogether(qubit, controllingQubit1);
+            impl.ApplyGate(gate, qubitsMap[qubit], qubitsMap[controllingQubit1]);
         }
         else
             impl.ApplyGate(gate, qubit1, qubit2);
@@ -398,7 +400,7 @@ class MPSSimulator : public MPSSimulatorInterface,
             };
             if (NeedsRoutingRollback(kraus.data(), kraus.size()))
             {
-                WithRoutingRollback(routed);
+                WithRoutingRollback(routed, qubitsMap[qubit], qubitsMap[controllingQubit1]);
                 return chosen;
             }
             routed();
@@ -653,16 +655,15 @@ class MPSSimulator : public MPSSimulatorInterface,
         meetingPositionCallback = std::move(callback);
     }
 
-    // Set a callback for external lookahead-based bond dimension.
-    // When set, this takes priority over both the heuristic and the
-    // local optimizer.  Pass nullptr to clear.
+    // Report bond dimensions at each routing swap and at the final gate. A guarded filter or channel
+    // delivers these snapshots after it commits, so a callback querying the simulator sees the final map.
+    // A refused operation emits no snapshots. Pass nullptr to clear.
     void SetBondDimensionCallback(BondDimensionCallback callback)
     {
         bondDimensionCallback = std::move(callback);
     }
 
-    // Same notification boundaries as the full snapshot callback. Reports the
-    // current maximum (not a historical maximum); callers may accumulate it.
+    // Uses the same delivery timing. Each payload is the largest bond at that step of the operation.
     void SetBondDimensionSummaryCallback(BondDimensionSummaryCallback callback)
     {
         impl.EnableBondDimensionSummary(static_cast<bool>(callback));
@@ -833,10 +834,7 @@ class MPSSimulator : public MPSSimulatorInterface,
         {
         }
 
-        RoutingNotifications &operator=(const RoutingNotifications &) noexcept
-        {
-            return *this;
-        }
+        RoutingNotifications &operator=(const RoutingNotifications &) = delete;
     };
 
     bool NeedsRoutingRollback(const MatrixClass *operators, size_t count) const
@@ -848,28 +846,42 @@ class MPSSimulator : public MPSSimulatorInterface,
                MPSSimulatorImpl::MayLeaveNothing(operators, count);
     }
 
-    // Nested operations append to the outer operation's notifications. Each rollback removes its own suffix.
-    template <class Operation> void WithRoutingRollback(Operation &&operation)
+    // A refused operation must hide its tentative swaps and cuts from observers. Queue their historical
+    // payloads until the outer operation commits. A nested refusal removes only its own events.
+    template <class Operation>
+    void WithRoutingRollback(Operation &&operation, IndexType site1 = -1, IndexType site2 = -1)
     {
-        auto previousMap = qubitsMap, previousInverse = qubitsMapInv;
+        // A meeting callback can change any site. The three-site algorithm can also sweep outside its route.
+        const bool local = site1 >= 0 && !meetingPositionCallback;
+        const size_t first = local ? static_cast<size_t>(std::min(site1, site2)) : 0;
+        const size_t end = local ? static_cast<size_t>(std::max(site1, site2)) + 1 : qubitsMap.size();
+        MPSSimulatorImpl::SavedRange<IndexType> previousInverse(qubitsMapInv, first, end);
+        // A callback can replace the chain with one of another size. Keep both full maps in that case.
+        auto previousMap = local ? std::vector<IndexType>{} : qubitsMap;
         const bool nested = routingNotifications.active;
         const size_t firstEvent = routingNotifications.events.size();
         routingNotifications.active = true;
         try
         {
-            impl.WithRollback([&]() {
-                operation();
-                // Include the gate's final payload before any replayed callback can change the chain.
-                if (bondDimensionCallback || bondDimensionSummaryCallback)
-                    NotifyBondDimensions();
-            });
+            impl.WithRollback(
+                [&]() {
+                    operation();
+                    // Include the gate's final payload before any replayed callback can change the chain.
+                    if (bondDimensionCallback || bondDimensionSummaryCallback)
+                        NotifyBondDimensions();
+                },
+                first, end);
         }
         catch (...)
         {
             routingNotifications.events.resize(firstEvent);
             routingNotifications.active = nested;
-            qubitsMap.swap(previousMap);
-            qubitsMapInv.swap(previousInverse);
+            previousInverse.Restore(qubitsMapInv);
+            if (local)
+                for (size_t site = first; site < end; ++site)
+                    qubitsMap[qubitsMapInv[site]] = static_cast<IndexType>(site);
+            else
+                qubitsMap.swap(previousMap);
             throw;
         }
         routingNotifications.active = nested;

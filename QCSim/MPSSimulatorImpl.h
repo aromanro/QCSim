@@ -427,6 +427,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     // threshold) is applied. That is what a read needs, see EnsureCanonical.
     void RestoreCanonicalForm(bool compress)
     {
+        if (activeRollback.tensors)
+            activeRollback.tensors->SaveRest(*this);
         // The sweeps below rebuild everything from the tensors: they need no environment and leave none stale.
         LeaveGaugeMode();
         if (lambdas.empty())
@@ -871,7 +873,19 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             const Eigen::Matrix4cd e = kraus[k];
             sum.noalias() += e.adjoint() * e;
         }
-        return !((sum - Eigen::Matrix4cd::Identity()).norm() <= 0.5);
+        if ((sum - Eigen::Matrix4cd::Identity()).squaredNorm() <= 0.25)
+            return false;
+
+        // A scaled unitary or an invertible filter can also have positive weight everywhere. Leave room
+        // for rounding both in the sum of the effects and in the sampled weights. Keep extreme scales guarded.
+        const double scale = sum.diagonal().real().maxCoeff();
+        if (!sum.allFinite() || scale < std::sqrt(std::numeric_limits<double>::min()) ||
+            scale > std::sqrt(std::numeric_limits<double>::max()))
+            return true;
+        sum /= scale;
+        const double margin = 16. * (DensityRounding + count * std::numeric_limits<double>::epsilon());
+        sum.diagonal().array() -= margin;
+        return sum.llt().info() != Eigen::Success;
     }
 
     // The same step for 4x4 operators on two neighbouring sites, `qubit` the low bit of the matrix index and
@@ -1709,32 +1723,110 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         bondDimensions.Update(site, rank);
     }
 
-    // A filter can annihilate the state after QR has changed its representation,
-    // or after the wrapper has routed its qubits together (swaps that cut the
-    // bonds of a limited chain). Save only semantic state, including cached
-    // environments; SVD workspaces and RNG are unaffected. Ordinary unitary
-    // gates never enter this copying path.
-    template <class Operation> void WithRollback(Operation &&operation)
+    template <class T> struct SavedRange
     {
-        auto previousGammas = gammas;
-        auto previousLambdas = lambdas;
-        auto previousLeft = leftEnv, previousRight = rightEnv;
-        auto previousLeftCanonical = leftCanonical, previousRightCanonical = rightCanonical;
+        SavedRange(const std::vector<T> &source, size_t begin, size_t end)
+            : first(std::min(begin, source.size())), originalSize(source.size()),
+              values(source.begin() + first, source.begin() + std::min(end, source.size()))
+        {
+        }
+
+        void SaveRest(const std::vector<T> &source)
+        {
+            if (values.size() == originalSize)
+                return;
+            assert(source.size() == originalSize);
+            std::vector<T> all(originalSize);
+            const size_t after = first + values.size();
+            std::copy_n(source.begin(), first, all.begin());
+            std::copy(source.begin() + after, source.end(), all.begin() + after);
+            std::move(values.begin(), values.end(), all.begin() + first);
+            values.swap(all);
+            first = 0;
+        }
+
+        void Restore(std::vector<T> &destination)
+        {
+            if (values.size() == originalSize)
+                destination.swap(values);
+            else
+                std::move(values.begin(), values.end(), destination.begin() + first);
+        }
+
+        size_t first, originalSize;
+        std::vector<T> values;
+    };
+
+    struct SavedTensors
+    {
+        SavedTensors(const MPSSimulatorImpl &mps, size_t first, size_t end)
+            : gammas(mps.gammas, first, end), lambdas(mps.lambdas, first, end), left(mps.leftEnv, first, end),
+              right(mps.rightEnv, first, end), leftCanonical(mps.leftCanonical, first, end),
+              rightCanonical(mps.rightCanonical, first, end)
+        {
+        }
+
+        void SaveRest(const MPSSimulatorImpl &mps)
+        {
+            gammas.SaveRest(mps.gammas);
+            lambdas.SaveRest(mps.lambdas);
+            SaveEnvironments(mps);
+        }
+
+        void SaveEnvironments(const MPSSimulatorImpl &mps)
+        {
+            left.SaveRest(mps.leftEnv);
+            right.SaveRest(mps.rightEnv);
+            leftCanonical.SaveRest(mps.leftCanonical);
+            rightCanonical.SaveRest(mps.rightCanonical);
+        }
+
+        SavedRange<GammaType> gammas;
+        SavedRange<LambdaType> lambdas;
+        SavedRange<MatrixClass> left, right;
+        SavedRange<char> leftCanonical, rightCanonical;
+    };
+
+    struct ActiveRollback
+    {
+        SavedTensors *tensors = nullptr;
+        ActiveRollback() = default;
+
+        // A simulator copied by a meeting callback owns its subsequent operations.
+        ActiveRollback(const ActiveRollback &) noexcept
+        {
+        }
+
+        ActiveRollback &operator=(const ActiveRollback &) = delete;
+    } activeRollback;
+
+    // Two-site routing writes tensors within [first, end). Beyond it, environment lookups can fill
+    // previously invalid cache entries. Restoring the validity bounds makes those entries unreachable
+    // again. A canonical sweep must save the rest before it can change any tensor or clear the caches.
+    template <class Operation>
+    void WithRollback(Operation &&operation, size_t first = 0, size_t end = std::numeric_limits<size_t>::max())
+    {
+        auto *parent = activeRollback.tensors;
+        if (parent)
+            parent->SaveRest(*this);
+        SavedTensors saved(*this, first, end);
         const auto previousLeftValid = leftValid, previousRightValid = rightValid;
         const bool previousGauge = gaugeMode, previousReads = gaugeForReads;
         const bool previousCanonical = canonicalFormExact, previousDiscarded = schmidtValuesDiscarded;
+        activeRollback.tensors = &saved;
         try
         {
             operation();
         }
         catch (...)
         {
-            gammas.swap(previousGammas);
-            lambdas.swap(previousLambdas);
-            leftEnv.swap(previousLeft);
-            rightEnv.swap(previousRight);
-            leftCanonical.swap(previousLeftCanonical);
-            rightCanonical.swap(previousRightCanonical);
+            activeRollback.tensors = parent;
+            saved.gammas.Restore(gammas);
+            saved.lambdas.Restore(lambdas);
+            saved.left.Restore(leftEnv);
+            saved.right.Restore(rightEnv);
+            saved.leftCanonical.Restore(leftCanonical);
+            saved.rightCanonical.Restore(rightCanonical);
             leftValid = previousLeftValid;
             rightValid = previousRightValid;
             gaugeMode = previousGauge;
@@ -1744,6 +1836,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             bondDimensions.Refresh(lambdas);
             throw;
         }
+        activeRollback.tensors = parent;
     }
 
     void ApplyThreeQubitGate(const GateClass &gate, IndexType target, IndexType control1, IndexType control2,
@@ -2001,6 +2094,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
 
     void LeaveGaugeMode()
     {
+        if (gaugeMode && activeRollback.tensors)
+            activeRollback.tensors->SaveEnvironments(*this);
         gaugeMode = false;
         gaugeForReads = false;
         leftEnv.clear();
@@ -2556,7 +2651,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         LambdaType newLambda = SvaluesFull.head(sz);
         // Earlier cuts can leave zero weight on this block during routing. Carry it through the split
         // so the Kraus or filter step can reject the state and roll back its route.
-        assert(newLambda[0] != 0. || !canonicalFormExact);
+        assert(newLambda[0] != 0. || (activeRollback.tensors && !canonicalFormExact));
 
         // the norm of the kept singular values is the norm of the state after truncation
         // the lambdas are normalized, and the left B has to be scaled the same way to keep the state normalized

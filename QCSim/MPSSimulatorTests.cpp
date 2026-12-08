@@ -3155,6 +3155,56 @@ static void CheckTruncatedRoutingRollbackMPS()
         }
 }
 
+static void CheckInteriorRoutingRollbackMPS()
+{
+    using namespace QC::TensorNetworkRegression;
+    using Simulator = QC::TensorNetworks::MPSSimulator;
+    const Matrix id = Matrix::Identity(2, 2);
+    Matrix minus = Matrix::Identity(4, 4) * .5;
+    minus(0, 1) = minus(1, 0) = minus(2, 3) = minus(3, 2) = -.5;
+
+    Simulator initial(10);
+    initial.setLimitBondDimension(2);
+    unsigned int seed = 1200;
+    for (int layer = 0; layer < 6; ++layer)
+        for (int q = layer % 2; q + 1 < 10; q += 2)
+            if (q != 2 && q != 3)
+                initial.ApplyGate(Gate(Unitary(4, ++seed), q, q + 1));
+    initial.ApplyGate(QC::Gates::HadamardGate<>(), 3);
+    initial.ApplyGate(QC::Gates::SwapGate<>(), 0, 5);
+
+    // The logical pair (3, 0) occupies sites 3 and 5. A zero operator is refused locally.
+    // Projecting |+> onto |-> has cancelling amplitudes and forces a whole-chain sweep before refusal.
+    for (int gauge = 0; gauge < 3; ++gauge)
+        for (bool sweep : {false, true})
+        {
+            auto mps = initial.Clone();
+            if (gauge == 1)
+                mps->LocalDensityMatrix(2); // environments kept for reads
+            else if (gauge == 2)
+                mps->ApplyKrausOperator({id}, .3, 8); // environments kept across gates
+            const auto twin = mps->Clone();
+            int calls = 0;
+            mps->SetBondDimensionSummaryCallback([&](auto) { ++calls; });
+            const Matrix op = sweep ? minus : Matrix::Zero(4, 4);
+            Throws<std::domain_error>([&] { mps->ApplyKrausOperator({op}, .5, 3, 0); },
+                                      "An interior zero-weight channel was accepted");
+            Require(calls == 0 && mps->getQubitsMap() == twin->getQubitsMap() &&
+                        mps->getBondDimensions() == twin->getBondDimensions() &&
+                        mps->getMaxBondDimension() == twin->getMaxBondDimension(),
+                    "A refused interior route retained a swap, a cut or a notification");
+            Close(mps->getRegisterStorage(), twin->getRegisterStorage(), "A refused interior route changed the state");
+            for (auto *chain : {mps.get(), twin.get()})
+            {
+                chain->LocalDensityMatrix(0);
+                chain->ApplyGate(Gate(Unitary(4, 1300), 1, 8));
+                chain->ApplyKrausOperator({Matrix(.9 * Matrix::Identity(4, 4))}, .4, 7, 2);
+            }
+            Close(mps->getRegisterStorage(), twin->getRegisterStorage(),
+                  "An interior rollback changed subsequent gates outside the route");
+        }
+}
+
 static void CheckNestedRoutingNotificationsMPS()
 {
     using namespace QC::TensorNetworkRegression;
@@ -3198,6 +3248,8 @@ static void CheckNestedRoutingNotificationsMPS()
         }
         copy->ApplyGate(QC::Gates::CNOTGate<>(), 0, 1);
         Require(copyCalls == 2, "A simulator copy retained a completed routing operation");
+        copy->ReCanonicalize();
+        Close(copy->getRegisterStorage(), before, "A copied simulator's sweep retained the parent's rollback");
     }
 }
 
@@ -3263,6 +3315,7 @@ static bool RefusedRoutedOperatorTestMPS()
     try
     {
         CheckTruncatedRoutingRollbackMPS();
+        CheckInteriorRoutingRollbackMPS();
         CheckNestedRoutingNotificationsMPS();
         CheckRoutingCallbackRegistrationMPS();
         const int qubits = 8;
@@ -3291,12 +3344,15 @@ static bool RefusedRoutedOperatorTestMPS()
             Matrix damping = Matrix::Identity(4, 4);
             damping(3, 3) = std::sqrt(.6);
             Require(!mayLeaveNothing(channel) && !mayLeaveNothing({lowOnZero, lowOnOne}) &&
-                        !mayLeaveNothing({rounded}) && !mayLeaveNothing({damping}),
-                    "Operators that leave something of every state are taken for some that may leave nothing");
-            Require(mayLeaveNothing({lowOnZero}) && mayLeaveNothing({zero}) && mayLeaveNothing({filter}) &&
-                        mayLeaveNothing({Matrix(2. * Unitary(4, 913))}) &&
-                        mayLeaveNothing({Matrix(1E200 * Unitary(4, 914))}) && mayLeaveNothing({notFinite}),
-                    "Operators that may leave nothing of a state are taken for a channel");
+                        !mayLeaveNothing({rounded}) && !mayLeaveNothing({damping}) && !mayLeaveNothing({values}) &&
+                        !mayLeaveNothing({filter}) && !mayLeaveNothing({Matrix(2. * Unitary(4, 913))}),
+                    "A well-conditioned operator unnecessarily required routing rollback");
+            Matrix nearSingular = values;
+            nearSingular(3, 3) = 1E-15;
+            Require(mayLeaveNothing({lowOnZero}) && mayLeaveNothing({zero}) && mayLeaveNothing({nearSingular}) &&
+                        mayLeaveNothing({Matrix(1E200 * Unitary(4, 914))}) &&
+                        mayLeaveNothing({Matrix(1E-200 * Unitary(4, 915))}) && mayLeaveNothing({notFinite}),
+                    "An unresolved operator weight bypassed routing rollback");
             Require(!Gate(rounded, 0, 7).isUnitary() && !Gate(filter, 0, 7).isUnitary(),
                     "The matrices of the refused routing test are not what the test takes them for");
         }
