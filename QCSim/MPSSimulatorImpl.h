@@ -366,8 +366,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         {
             if ((matrix.array() == std::complex<double>(0.)).all())
                 throw std::domain_error("A zero three-qubit operator cannot produce a normalized MPS");
-            WithThreeSiteRollback(
-                [&]() { ApplyThreeQubitGate(gate, qubit, controllingQubit1, controllingQubit2, false); });
+            WithRollback([&]() { ApplyThreeQubitGate(gate, qubit, controllingQubit1, controllingQubit2, false); });
         }
     }
 
@@ -850,6 +849,35 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         return chosen;
     }
 
+    // The operators of a two-qubit channel: at least one, each a finite 4x4 matrix. The wrapper asks before it brings
+    // the two qubits together, so that operators refused for what they are leave the chain as it was.
+    static void RequireTwoQubitKrausOperators(const std::vector<MatrixClass> &kraus)
+    {
+        if (kraus.empty())
+            throw std::invalid_argument("A channel must contain at least one Kraus operator");
+        for (const auto &e : kraus)
+            if (e.rows() != 4 || e.cols() != 4 || !e.allFinite())
+                throw std::invalid_argument("Two-qubit Kraus operators must be finite 4x4 matrices");
+    }
+
+    // Whether a step through these 4x4 operators can be refused for want of a weight on some state (see
+    // ApplyKrausOperator). Their weights add up to <psi| sum_k E_k^dagger E_k |psi>. With that sum within a half of
+    // the identity (the operators of a channel, complete or nearly so; a matrix that is unitary but for its
+    // rounding) they add up to at least half the norm of the state, whatever the state: one of them is far above
+    // what counts as none, and the step is always taken. Anything else (a projector, a jump operator on its own, a
+    // matrix of extreme scale, whose sum is not finite) leaves nothing of some state, or may. The wrapper asks
+    // before it routes two qubits together: only a step that can be refused there needs the swaps undone.
+    static bool MayLeaveNothing(const MatrixClass *kraus, size_t count)
+    {
+        Eigen::Matrix4cd sum = Eigen::Matrix4cd::Zero();
+        for (size_t k = 0; k < count; ++k)
+        {
+            const Eigen::Matrix4cd e = kraus[k];
+            sum.noalias() += e.adjoint() * e;
+        }
+        return !((sum - Eigen::Matrix4cd::Identity()).norm() <= 0.5);
+    }
+
     // The same step for 4x4 operators on two neighbouring sites, `qubit` the low bit of the matrix index and
     // `controllingQubit1` the high one. The two-site tensor is built once. With the environments around it, it
     // gives the reduced density matrix of the pair, and so the probability of every operator; the operator drawn
@@ -864,11 +892,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             throw std::invalid_argument("Qubit index out of bounds");
         if (std::abs(qubit - controllingQubit1) != 1)
             throw std::invalid_argument("Two-qubit Kraus operators need to act on adjacent qubits");
-        if (kraus.empty())
-            throw std::invalid_argument("A channel must contain at least one Kraus operator");
-        for (const auto &e : kraus)
-            if (e.rows() != 4 || e.cols() != 4 || !e.allFinite())
-                throw std::invalid_argument("Two-qubit Kraus operators must be finite 4x4 matrices");
+        RequireTwoQubitKrausOperators(kraus);
 
         const IndexType qubit1 = std::min(qubit, controllingQubit1), qubit2 = qubit1 + 1;
         // The left site is the high bit of the operators' index, unless it is `qubit`.
@@ -1689,10 +1713,12 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         bondDimensions.Update(site, rank);
     }
 
-    // A filter can annihilate the state after QR has changed its representation.
-    // Save only semantic state, including cached environments; SVD workspaces and
-    // RNG are unaffected. Ordinary unitary gates never enter this copying path.
-    template <class Operation> void WithThreeSiteRollback(Operation &&operation)
+    // A filter can annihilate the state after QR has changed its representation,
+    // or after the wrapper has routed its qubits together (swaps that cut the
+    // bonds of a limited chain). Save only semantic state, including cached
+    // environments; SVD workspaces and RNG are unaffected. Ordinary unitary
+    // gates never enter this copying path.
+    template <class Operation> void WithRollback(Operation &&operation)
     {
         auto previousGammas = gammas;
         auto previousLambdas = lambdas;

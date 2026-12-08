@@ -1,3 +1,4 @@
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <limits>
@@ -3103,6 +3104,234 @@ static bool NonUnitaryGateTestMPS()
     }
 }
 
+// A two-qubit operator on qubits that are apart is routed first, by swaps that change the map and, on a chain that is
+// limited, cut its bonds. One that was then refused (a filter or the operators of a channel that leave nothing of the
+// state, a matrix or a list of operators the chain does not take) left the chain routed and cut, and the bond
+// callbacks told of an operation that did not happen. After a refusal everything is as it was: the state, the map,
+// the bonds, what the callbacks were told, and what the chain does next.
+static bool RefusedRoutedOperatorTestMPS()
+{
+    using namespace QC::TensorNetworkRegression;
+    using Simulator = QC::TensorNetworks::MPSSimulator;
+    using Impl = QC::TensorNetworks::MPSSimulatorImpl;
+    std::cout << "\nMPS operators refused on qubits that are apart" << std::endl;
+    try
+    {
+        const int qubits = 8;
+        // Gate(matrix, qubit, control): the qubit is the low bit of the matrix index, the control the high one.
+        Matrix flip = Matrix::Zero(2, 2), lowOnZero = Matrix::Zero(4, 4), highOnZero = Matrix::Zero(4, 4);
+        flip(0, 1) = flip(1, 0) = 1.;
+        lowOnZero(0, 0) = lowOnZero(2, 2) = 1.;
+        highOnZero(0, 0) = highOnZero(1, 1) = 1.;
+        const Matrix zero = Matrix::Zero(4, 4), lowOnOne = Matrix::Identity(4, 4) - lowOnZero;
+        Matrix notFinite = Matrix::Identity(4, 4);
+        notFinite(2, 1) = std::numeric_limits<double>::quiet_NaN();
+        // A filter far from unitary, and a unitary matrix that came through single precision.
+        Matrix values = Matrix::Identity(4, 4);
+        values.diagonal() << 1., .8, .5, .3;
+        const Matrix filter = Unitary(4, 900) * values * Unitary(4, 901);
+        const Matrix rounded = Unitary(4, 902).cast<std::complex<float>>().cast<Complex>();
+
+        // Whether operators can leave nothing of a state: what decides if the chain is copied before the swaps.
+        {
+            const auto mayLeaveNothing = [](const std::vector<Matrix> &operators) {
+                return Impl::MayLeaveNothing(operators.data(), operators.size());
+            };
+            const std::vector<Matrix> channel{Matrix(std::sqrt(.7) * Unitary(4, 910)),
+                                              Matrix(std::sqrt(.2) * Unitary(4, 911)),
+                                              Matrix(std::sqrt(.1) * Unitary(4, 912))};
+            Matrix damping = Matrix::Identity(4, 4);
+            damping(3, 3) = std::sqrt(.6);
+            Require(!mayLeaveNothing(channel) && !mayLeaveNothing({lowOnZero, lowOnOne}) &&
+                        !mayLeaveNothing({rounded}) && !mayLeaveNothing({damping}),
+                    "Operators that leave something of every state are taken for some that may leave nothing");
+            Require(mayLeaveNothing({lowOnZero}) && mayLeaveNothing({zero}) && mayLeaveNothing({filter}) &&
+                        mayLeaveNothing({Matrix(2. * Unitary(4, 913))}) &&
+                        mayLeaveNothing({Matrix(1E200 * Unitary(4, 914))}) && mayLeaveNothing({notFinite}),
+                    "Operators that may leave nothing of a state are taken for a channel");
+            Require(!Gate(rounded, 0, 7).isUnitary() && !Gate(filter, 0, 7).isUnitary(),
+                    "The matrices of the refused routing test are not what the test takes them for");
+        }
+
+        // Qubit 0 is |1> and in no bond, so its projection onto |0> leaves nothing; the others are entangled. The
+        // qubits meet where the local optimizer has them (0), where the heuristic has them (1), or where a callback
+        // has them: in the middle (2), or at qubit 0 (3), which then stays where it is.
+        const auto prepare = [&](Simulator &mps, int limit, int routing) {
+            if (limit)
+                mps.setLimitBondDimension(limit);
+            if (routing == 1)
+                mps.SetUseOptimalMeetingPosition(false);
+            else if (routing >= 2)
+                mps.SetMeetingPositionCallback([routing](const auto &) { return routing == 2 ? 3 : 0; });
+            mps.ApplyGate(Gate(flip, 0));
+            unsigned int seed = 500;
+            for (int layer = 0; layer < 6; ++layer)
+            {
+                for (int q = 1; q < qubits; ++q)
+                    mps.ApplyGate(Gate(Unitary(2, ++seed), q));
+                for (int q = 1 + layer % 2; q + 1 < qubits; q += 2)
+                    mps.ApplyGate(Gate(Unitary(4, ++seed), q, q + 1));
+            }
+        };
+
+        struct Refusal
+        {
+            const char *message;
+            bool forWeight; // std::domain_error, where the others are std::invalid_argument
+            std::function<void(Simulator &)> apply;
+        };
+
+        // Refused on any state: operators that are zero, and what is refused for the arguments alone.
+        const std::vector<Refusal> refusals{
+            {"A zero MPS gate was applied on qubits apart", true,
+             [&](Simulator &mps) { mps.ApplyGate(Gate(zero, 0, 7)); }},
+            {"A zero MPS gate was applied on qubits apart, in the other order", true,
+             [&](Simulator &mps) { mps.ApplyGate(Gate(zero, 7, 0)); }},
+            {"A compact MPS gate that is zero was applied on qubits apart", true,
+             [&](Simulator &mps) { mps.ApplyGate(Gate::Diagonal({0., 0., 0., 0.}, {0, 7})); }},
+            {"An MPS gate with a value that is not finite was applied on qubits apart", false,
+             [&](Simulator &mps) { mps.ApplyGate(Gate(notFinite, 0, 7)); }},
+            {"MPS Kraus operators that are zero were applied on qubits apart", true,
+             [&](Simulator &mps) { mps.ApplyKrausOperator(std::vector<Matrix>{zero, zero}, .7, 0, 7); }},
+            {"An MPS channel without operators was applied on qubits apart", false,
+             [&](Simulator &mps) { mps.ApplyKrausOperator(std::vector<Matrix>{}, .5, 0, 7); }},
+            {"An MPS Kraus operator of the wrong shape was applied on qubits apart", false,
+             [&](Simulator &mps) { mps.ApplyKrausOperator(std::vector<Matrix>{lowOnOne, flip}, .5, 0, 7); }},
+            {"An MPS Kraus operator with a value that is not finite was applied on qubits apart", false,
+             [&](Simulator &mps) { mps.ApplyKrausOperator(std::vector<Matrix>{lowOnOne, notFinite}, .5, 0, 7); }},
+        };
+        // Refused on this state: projections of qubit 0 onto |0>. Their weight is an exact zero while the tensor
+        // of qubit 0 is as the flip left it, so these are asked where the other qubit is the one that moves (a
+        // qubit swapped through entangled sites comes out with the rounding of the swaps on its amplitudes).
+        const std::vector<Refusal> projections{
+            {"An MPS filter that leaves no state was applied on qubits apart", true,
+             [&](Simulator &mps) { mps.ApplyGate(Gate(lowOnZero, 0, 7)); }},
+            {"An MPS filter that leaves no state was applied on qubits apart, in the other order", true,
+             [&](Simulator &mps) { mps.ApplyGate(Gate(highOnZero, 7, 0)); }},
+            {"A compact MPS filter that leaves no state was applied on qubits apart", true,
+             [&](Simulator &mps) { mps.ApplyGate(Gate::Diagonal({1., 0., 1., 0.}, {0, 7})); }},
+            {"MPS Kraus operators that leave no state were applied on qubits apart", true,
+             [&](Simulator &mps) {
+                 mps.ApplyKrausOperator(std::vector<Matrix>{lowOnZero, Matrix(.5 * lowOnZero)}, .7, 0, 7);
+             }},
+        };
+
+        // On an exact chain and on one cut from the start, wherever the qubits meet.
+        for (const int limit : {0, 2})
+            for (const int routing : {0, 1, 2, 3})
+            {
+                Simulator mps(qubits), twin(qubits);
+                prepare(mps, limit, routing);
+                prepare(twin, limit, routing);
+                const Eigen::VectorXcd before = mps.getRegisterStorage();
+                const auto map = mps.getQubitsMap();
+                const auto bonds = mps.getBondDimensions();
+                int told = 0;
+                mps.SetBondDimensionCallback([&](const auto &) { ++told; });
+                mps.SetBondDimensionSummaryCallback([&](auto) { ++told; });
+                std::vector<Refusal> asked = refusals;
+                if (routing == 3)
+                    asked.insert(asked.end(), projections.begin(), projections.end());
+                for (const auto &refusal : asked)
+                {
+                    if (refusal.forWeight)
+                        Throws<std::domain_error>([&] { refusal.apply(mps); }, refusal.message);
+                    else
+                        Throws<std::invalid_argument>([&] { refusal.apply(mps); }, refusal.message);
+                    Require(mps.getQubitsMap() == map, "A refused MPS operator left its qubits routed");
+                    Require(mps.getBondDimensions() == bonds && told == 0,
+                            "A refused MPS operator changed the bonds, or the callbacks were told of its swaps");
+                    Require((mps.getRegisterStorage() - before).cwiseAbs().maxCoeff() < 1E-13,
+                            "A refused MPS operator on qubits apart changed the state");
+                }
+                // What is accepted afterwards goes as on a chain that was never asked.
+                mps.SetBondDimensionCallback(nullptr);
+                mps.SetBondDimensionSummaryCallback(nullptr);
+                for (Simulator *chain : {&mps, &twin})
+                {
+                    chain->ApplyGate(Gate(filter, 7, 0));
+                    chain->ApplyGate(Gate(Unitary(4, 920), 2, 6));
+                    chain->ApplyKrausOperator(std::vector<Matrix>{lowOnZero, lowOnOne}, .4, 5, 1);
+                    chain->ApplyGate(Gate(Unitary(4, 921), 0, 4));
+                }
+                Require(mps.getQubitsMap() == twin.getQubitsMap() &&
+                            mps.getBondDimensions() == twin.getBondDimensions(),
+                        "An MPS chain routes differently after a refused operator");
+                Require((mps.getRegisterStorage() - twin.getRegisterStorage()).cwiseAbs().maxCoeff() < 1E-12,
+                        "An MPS chain goes on differently after a refused operator");
+            }
+
+        // A filter that is accepted tells the callbacks what each swap left, and then what it left itself, as a
+        // unitary gate on the same qubits does: but once it is done, when the map is the one the call leaves.
+        for (const int routing : {0, 1, 2, 3})
+        {
+            Simulator routed(qubits);
+            prepare(routed, 0, routing);
+            const auto reference = routed.Clone();
+            std::vector<std::vector<Simulator::IndexType>> observed, expected, maps;
+            std::vector<Simulator::IndexType> observedMaxima, expectedMaxima;
+            routed.SetBondDimensionCallback([&](const auto &value) {
+                observed.push_back(value);
+                maps.push_back(routed.getQubitsMap());
+            });
+            routed.SetBondDimensionSummaryCallback([&](auto value) {
+                observedMaxima.push_back(value);
+                maps.push_back(routed.getQubitsMap());
+            });
+            reference->SetBondDimensionCallback([&](const auto &value) { expected.push_back(value); });
+            reference->SetBondDimensionSummaryCallback([&](auto value) { expectedMaxima.push_back(value); });
+            reference->ApplyGate(Gate(Unitary(4, 930), 1, 6));
+            routed.ApplyGate(Gate(filter, 1, 6));
+            Require(observed.size() > 2 && observed.size() == expected.size() &&
+                        observedMaxima.size() == expectedMaxima.size(),
+                    "An accepted MPS filter on qubits apart changed the number of bond notifications");
+            // every swap as for the gate; the last is what the filter left, where the gate may leave another bond
+            Require(std::equal(observed.begin(), observed.end() - 1, expected.begin()) &&
+                        std::equal(observedMaxima.begin(), observedMaxima.end() - 1, expectedMaxima.begin()) &&
+                        observed.back() == routed.getBondDimensions() &&
+                        observedMaxima.back() == routed.getMaxBondDimension(),
+                    "An accepted MPS filter on qubits apart changed what the bond callbacks are told");
+            for (const auto &seen : maps)
+                Require(seen == routed.getQubitsMap(), "A bond callback saw the tentative routing of an MPS filter");
+            Require(routed.getQubitsMap() == reference->getQubitsMap(),
+                    "An accepted MPS filter routed its qubits differently from a gate");
+        }
+
+        // The operators of a channel leave something of every state: the step is never refused and takes no copy
+        // of the chain. Here one of the two has no weight at all, and the other is drawn whatever the number.
+        for (const double random : {0., .3, .999})
+        {
+            Simulator mps(qubits);
+            prepare(mps, 0, 3);
+            const Eigen::VectorXcd before = mps.getRegisterStorage();
+            Require(mps.ApplyKrausOperator(std::vector<Matrix>{lowOnZero, lowOnOne}, random, 0, 7) == 1,
+                    "An MPS Kraus operator without weight was drawn on qubits apart");
+            Close(Matrix(mps.getRegisterStorage()), Matrix(before),
+                  "An MPS projection the state already satisfies changed it");
+        }
+
+        // So does a matrix that is unitary but for its rounding: a filter for the chain, applied without a copy.
+        {
+            Simulator mps(qubits), exact(qubits);
+            prepare(mps, 0, 0);
+            prepare(exact, 0, 0);
+            mps.ApplyGate(Gate(rounded, 0, 7));
+            exact.ApplyGate(Gate(Unitary(4, 902), 0, 7));
+            Require((mps.getRegisterStorage() - exact.getRegisterStorage()).norm() < 1E-5,
+                    "An MPS gate with a rounded unitary matrix on qubits apart is not the gate");
+            Close(mps.getRegisterStorage().squaredNorm(), 1., "MPS norm after a rounded unitary matrix");
+        }
+
+        std::cout << "Success" << std::endl;
+        return true;
+    }
+    catch (const std::exception &error)
+    {
+        std::cout << "MPS refused routed operator regression: " << error.what() << std::endl;
+        return false;
+    }
+}
+
 bool MPSSimulatorTests()
 {
     std::cout << "\nMPS Simulator Tests" << std::endl;
@@ -3134,9 +3363,9 @@ bool MPSSimulatorTests()
 
     return QC::MPSThreeSiteAudit::Run() && QC::ThreeQubitTensorRegression::Run(false) &&
            QC::ProductSwapRegression::Run(false) && ObservableAndSummaryRegressionTestMPS() &&
-           KrausGaugeModeRegressionTestMPS() && NonUnitaryGateTestMPS() && MeetingPositionFallbackTestMPS() &&
-           SwapRelabelTestMPS() && WideBasisInitializationTestMPS() && StateSimulationTest() &&
-           NumericalRankStabilityTestMPS() && checkExpectationValuesMPS() && TrimTestMPS() && TruncationModeTestMPS() &&
-           CloneTestMPS() && ReCanonicalizeRegressionTestMPS() && CanonicalFormTestMPS() &&
+           KrausGaugeModeRegressionTestMPS() && NonUnitaryGateTestMPS() && RefusedRoutedOperatorTestMPS() &&
+           MeetingPositionFallbackTestMPS() && SwapRelabelTestMPS() && WideBasisInitializationTestMPS() &&
+           StateSimulationTest() && NumericalRankStabilityTestMPS() && checkExpectationValuesMPS() && TrimTestMPS() &&
+           TruncationModeTestMPS() && CloneTestMPS() && ReCanonicalizeRegressionTestMPS() && CanonicalFormTestMPS() &&
            MultithreadingSettingTestMPS() && LongChainSamplingAndValidationTestMPS();
 }
