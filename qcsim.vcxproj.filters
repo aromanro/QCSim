@@ -84,6 +84,15 @@
     <Filter Include="Header Files\Simulators">
       <UniqueIdentifier>{ad38017e-f1f2-4f01-b10e-d77ab3da13cf}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Header Files\Simulators\MPS">
+      <UniqueIdentifier>{de623c59-27d4-41ab-9c9f-11707b2fe4b1}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Header Files\Simulators\MPSMPOCommon">
+      <UniqueIdentifier>{593ecfab-402e-4e8b-8d44-5942c09a61d4}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Header Files\Simulators\Operators">
+      <UniqueIdentifier>{2c63210c-2789-4abf-88bf-bb3d678d03d5}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="QCSim\BernsteinVazirani.h">
@@ -272,29 +281,11 @@
     <ClInclude Include="QCSim\MPOSimulatorBase.h">
       <Filter>Header Files\Simulators</Filter>
     </ClInclude>
-    <ClInclude Include="QCSim\MPSSimulatorInterface.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
     <ClInclude Include="QCSim\MPOSimulatorImpl.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\MPOSimulatorInterface.h">
       <Filter>Header Files\Simulators</Filter>
     </ClInclude>
     <ClInclude Include="QCSim\MPSThreeSiteAuditTests.h">
       <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\MPSSimulator.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\MPSSimulatorBase.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\MPSSimulatorImpl.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\Operators.h">
-      <Filter>Header Files\Simulators</Filter>
     </ClInclude>
     <ClInclude Include="QCSim\PathIntegral.h">
       <Filter>Header Files\Simulators</Filter>
@@ -332,16 +323,10 @@
     <ClInclude Include="QCSim\PauliTransfer.h">
       <Filter>Header Files\Simulators</Filter>
     </ClInclude>
-    <ClInclude Include="QCSim\QuantumGate.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
     <ClInclude Include="QCSim\QubitRegister.h">
       <Filter>Header Files\Simulators</Filter>
     </ClInclude>
     <ClInclude Include="QCSim\QubitRegisterCalculator.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\SimpleGates.h">
       <Filter>Header Files\Simulators</Filter>
     </ClInclude>
     <ClInclude Include="QCSim\StabilizerState.h">
@@ -356,23 +341,11 @@
     <ClInclude Include="QCSim\TensorNetworkRegressionTests.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="QCSim\TensorBondSVD.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\TensorSampling.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\TensorPauli.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
     <ClInclude Include="QCSim\MPOSimulatorRegressionTests.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="QCSim\QuantumCryptography.h">
       <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\BondDimensionSummary.h">
-      <Filter>Header Files\Simulators</Filter>
     </ClInclude>
     <ClInclude Include="QCSim\ProductSwapRegressionTests.h">
       <Filter>Header Files</Filter>
@@ -428,23 +401,59 @@
     <ClInclude Include="QCSim\LocalGateExtensions.h">
       <Filter>Header Files\Simulators</Filter>
     </ClInclude>
-    <ClInclude Include="QCSim\StructuredGate.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\StructuredGateOperations.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
     <ClInclude Include="QCSim\StructuredGateRegressionTests.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="QCSim\ThreeSiteTensor.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\TableTrain.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
     <ClInclude Include="QCSim\ThreeQubitTensorRegressionTests.h">
       <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\MPSSimulator.h">
+      <Filter>Header Files\Simulators\MPS</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\MPSSimulatorBase.h">
+      <Filter>Header Files\Simulators\MPS</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\MPSSimulatorImpl.h">
+      <Filter>Header Files\Simulators\MPS</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\MPOSimulatorInterface.h">
+      <Filter>Header Files\Simulators</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\MPSSimulatorInterface.h">
+      <Filter>Header Files\Simulators\MPS</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\ThreeSiteTensor.h">
+      <Filter>Header Files\Simulators\MPSMPOCommon</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\TensorBondSVD.h">
+      <Filter>Header Files\Simulators\MPSMPOCommon</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\TableTrain.h">
+      <Filter>Header Files\Simulators\MPSMPOCommon</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\TensorPauli.h">
+      <Filter>Header Files\Simulators\MPSMPOCommon</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\TensorSampling.h">
+      <Filter>Header Files\Simulators\MPSMPOCommon</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\BondDimensionSummary.h">
+      <Filter>Header Files\Simulators\MPSMPOCommon</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\SimpleGates.h">
+      <Filter>Header Files\Simulators\Operators</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\QuantumGate.h">
+      <Filter>Header Files\Simulators\Operators</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\Operators.h">
+      <Filter>Header Files\Simulators\Operators</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\StructuredGateOperations.h">
+      <Filter>Header Files\Simulators\Operators</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\StructuredGate.h">
+      <Filter>Header Files\Simulators\Operators</Filter>
     </ClInclude>
   </ItemGroup>
 </Project>
