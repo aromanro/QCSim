@@ -2461,6 +2461,64 @@ static bool KrausGaugeModeRegressionTestMPS()
                       "MPS probabilities after a jump in gauge mode");
         }
 
+        // A measured bit has exactly one physical slice. Splitting it as the right site, routing it through
+        // other tensors and rebuilding the canonical form must never give the opposite projector any weight.
+        for (const int cap : {2, 8})
+            for (const bool persistent : {false, true})
+                for (const bool multiple : {false, true})
+                {
+                    QC::TensorNetworks::MPSSimulator mps(8);
+                    mps.setLimitBondDimension(cap);
+                    Prepare(mps, 6);
+                    mps.SetSeed(103);
+                    if (persistent)
+                        mps.ApplyKrausOperator({identity2}, .5, 5);
+                    const bool bit = multiple ? mps.MeasureQubits({2, 4}).at(2) : mps.MeasureQubit(2);
+                    const Matrix &opposite = bit ? zero : one;
+                    Matrix pair = Matrix::Zero(4, 4);
+                    pair.topLeftCorner(2, 2) = pair.bottomRightCorner(2, 2) = opposite;
+                    mps.SetMeetingPositionCallback([](const auto &) { return 6; });
+                    for (const bool restore : {false, true})
+                    {
+                        if (restore)
+                            mps.ReCanonicalize();
+                        Require(mps.GetProbability(2, bit) == 0., "MPS measurement left weight on the opposite bit");
+                        const Eigen::VectorXcd before = mps.getRegisterStorage();
+                        const auto map = mps.getQubitsMap();
+                        const auto bonds = mps.getBondDimensions();
+                        Throws<std::domain_error>([&] { mps.ApplyGate(Gate(opposite, 2)); },
+                                                  "MPS accepted the opposite projector after measurement");
+                        Throws<std::domain_error>([&] { mps.ApplyKrausOperator({pair, .5 * pair}, .4, 2, 7); },
+                                                  "MPS routed a measured bit into a zero-weight Kraus branch");
+                        Require(mps.getQubitsMap() == map && mps.getBondDimensions() == bonds,
+                                "A refused projection of a measured MPS bit left its route behind");
+                        Close(mps.getRegisterStorage(), before, "A refused projection changed the measured MPS");
+                    }
+
+                    // The three-site splits interleave the physical columns. Exercise both splits and
+                    // then move the QR boundary past the measured site, with no user cuts.
+                    mps.dontLimitBondDimension();
+                    mps.ApplyKrausOperator({identity2}, .5, 0);
+                    const Eigen::VectorXcd before = mps.getRegisterStorage();
+                    for (int first : {0, 1, 3})
+                    {
+                        mps.ApplyGate(Gate(Matrix::Identity(8, 8), first, first + 1, first + 2));
+                        Require(mps.GetProbability(2, bit) == 0., "MPS three-site update filled an absent slice");
+                        Close(mps.getRegisterStorage(), before, "MPS three-site identity changed a measured state");
+                    }
+                }
+
+        // A small positive population can be real even below the scale of SVD roundoff. No absolute
+        // probability cutoff should discard it, or a filter whose common scale is tiny.
+        {
+            Impl rare(2);
+            rare.ApplyGate(Gate(turn(1E-17), 1));
+            rare.ApplyKrausOperator({one}, .5, 1);
+            Close(rare.GetProbability(1, false), 1., "MPS dropped a genuine rare projection");
+            rare.ApplyKrausOperator({Matrix(1E-17 * identity4)}, .5, 0, 1);
+            Close(rare.getRegisterStorage().squaredNorm(), 1., "MPS dropped a scaled two-site operation");
+        }
+
         // The same steps against a dense reference, operation by operation: random circuits of weak entanglers
         // (amplitudes down to 1e-13), unitaries, identity and damping channels, measurements in a generic basis and
         // projectors on states nearly orthogonal to the one just projected on. The reference applies the operator
@@ -3558,11 +3616,7 @@ static bool RefusedRoutedOperatorTestMPS()
              [&](Simulator &mps) { mps.ApplyKrausOperator(std::vector<Matrix>{lowOnOne, flip}, .5, 0, 7); }},
             {"An MPS Kraus operator with a value that is not finite was applied on qubits apart", false,
              [&](Simulator &mps) { mps.ApplyKrausOperator(std::vector<Matrix>{lowOnOne, notFinite}, .5, 0, 7); }},
-        };
-        // Refused on this state: projections of qubit 0 onto |0>. Their weight is an exact zero while the tensor
-        // of qubit 0 is as the flip left it, so these are asked where the other qubit is the one that moves (a
-        // qubit swapped through entangled sites comes out with the rounding of the swaps on its amplitudes).
-        const std::vector<Refusal> projections{
+            // These projections must have exactly zero weight even if qubit 0 itself moves through entangled sites.
             {"An MPS filter that leaves no state was applied on qubits apart", true,
              [&](Simulator &mps) { mps.ApplyGate(Gate(lowOnZero, 0, 7)); }},
             {"An MPS filter that leaves no state was applied on qubits apart, in the other order", true,
@@ -3588,10 +3642,7 @@ static bool RefusedRoutedOperatorTestMPS()
                 int told = 0;
                 mps.SetBondDimensionCallback([&](const auto &) { ++told; });
                 mps.SetBondDimensionSummaryCallback([&](auto) { ++told; });
-                std::vector<Refusal> asked = refusals;
-                if (routing == 3)
-                    asked.insert(asked.end(), projections.begin(), projections.end());
-                for (const auto &refusal : asked)
+                for (const auto &refusal : refusals)
                 {
                     if (refusal.forWeight)
                         Throws<std::domain_error>([&] { refusal.apply(mps); }, refusal.message);
@@ -3657,16 +3708,17 @@ static bool RefusedRoutedOperatorTestMPS()
         }
 
         // On this exact chain one operator has zero weight and the other is drawn for every random value.
-        for (const double random : {0., .3, .999})
-        {
-            Simulator mps(qubits);
-            prepare(mps, 0, 3);
-            const Eigen::VectorXcd before = mps.getRegisterStorage();
-            Require(mps.ApplyKrausOperator(std::vector<Matrix>{lowOnZero, lowOnOne}, random, 0, 7) == 1,
-                    "An MPS Kraus operator without weight was drawn on qubits apart");
-            Close(Matrix(mps.getRegisterStorage()), Matrix(before),
-                  "An MPS projection the state already satisfies changed it");
-        }
+        for (const int routing : {2, 3})
+            for (const double random : {0., .3, .999})
+            {
+                Simulator mps(qubits);
+                prepare(mps, 0, routing);
+                const Eigen::VectorXcd before = mps.getRegisterStorage();
+                Require(mps.ApplyKrausOperator(std::vector<Matrix>{lowOnZero, lowOnOne}, random, 0, 7) == 1,
+                        "An MPS Kraus operator without weight was drawn on qubits apart");
+                Close(Matrix(mps.getRegisterStorage()), Matrix(before),
+                      "An MPS projection the state already satisfies changed it");
+            }
 
         // A rounded unitary on an exact chain without callbacks also avoids a copy.
         {

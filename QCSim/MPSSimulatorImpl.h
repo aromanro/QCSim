@@ -325,10 +325,10 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         // other qubit had been projected was still measured as 1 half the time), and it left the chain off its norm
         // where a two-qubit update did not happen to restore it. It is a filter, the one operator of a channel, and
         // is applied as one: weighed on the state, normalized, with the environments kept from there on (see
-        // ApplyKrausOperator), as the three-qubit gates already apply theirs. The gate says whether it is one: a
-        // gate defined by name is unitary and nothing is tested for it, an AppliedGate tests the matrix it was given,
-        // once (see QuantumGate::isUnitary). A caller that knows its operator is a filter can also call
-        // ApplyKrausOperator with it directly.
+        // ApplyKrausOperator), as the three-qubit gates already apply theirs. Named gates declare unitarity
+        // and AppliedGate tests its matrix once (see QuantumGate::isUnitary). Reusing one-site environments
+        // requires a stricter check in ApplySingleQubitUnitary. A caller that knows its operator is a filter
+        // can also call ApplyKrausOperator with it directly.
         if (!gate.isUnitary())
         {
             ApplyFilter(matrix, gateQubits, qubit, controllingQubit1);
@@ -1537,6 +1537,32 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         return weight;
     }
 
+    // Test the entries themselves. A tolerance or even a squared norm could erase a real rare outcome.
+    template <class Derived> static bool EmptyPhysicalSlice(const Eigen::MatrixBase<Derived> &block)
+    {
+        return block(0, 0) == std::complex<double>{} && (block.array() == std::complex<double>{}).all();
+    }
+
+    // The two physical slices occupy consecutive groups of rows. If one is absent, factor only the
+    // other and embed Q back into its original rows. A full QR can introduce rounding noise or complete
+    // a rank-deficient basis in the absent slice. Clearing that part of Q afterwards would lose orthogonality.
+    template <class Derived>
+    static MatrixClass SiteQR(const Eigen::MatrixBase<Derived> &matrix, MatrixClass &triangular)
+    {
+        const IndexType half = matrix.rows() / 2;
+        const bool zero = EmptyPhysicalSlice(matrix.topRows(half)), one = EmptyPhysicalSlice(matrix.bottomRows(half));
+        const IndexType rows = zero != one ? half : matrix.rows();
+        const IndexType start = zero && !one ? half : 0;
+        const IndexType rank = std::min(matrix.cols(), rows);
+        Eigen::HouseholderQR<MatrixClass> qr(matrix.middleRows(start, rows));
+        triangular = qr.matrixQR().topRows(rank).template triangularView<Eigen::Upper>();
+        if (rows == matrix.rows())
+            return qr.householderQ() * MatrixClass::Identity(rows, rank);
+        MatrixClass Q = MatrixClass::Zero(matrix.rows(), rank);
+        Q.middleRows(start, rows) = qr.householderQ() * MatrixClass::Identity(rows, rank);
+        return Q;
+    }
+
     // M = B_i reshaped as (L, 2R). QR of M^dagger gives M = R^dagger Q^dagger:
     // keep Q^dagger at this site and move R^dagger left. No lambda or rank cutoff.
     void RightCanonicalizeSite(IndexType site)
@@ -1544,16 +1570,15 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         const GammaType &gamma = gammas[site];
         const IndexType L = gamma.dimension(0);
         const IndexType R = gamma.dimension(2);
-        const IndexType rank = std::min(L, 2 * R);
         MatrixClass adjoint(2 * R, L);
         for (IndexType physical = 0; physical < 2; ++physical)
             for (IndexType r = 0; r < R; ++r)
                 for (IndexType l = 0; l < L; ++l)
                     adjoint(physical * R + r, l) = std::conj(gamma(l, physical, r));
 
-        Eigen::HouseholderQR<MatrixClass> qr(adjoint);
-        const MatrixClass Q = qr.householderQ() * MatrixClass::Identity(2 * R, rank);
-        const MatrixClass triangular = qr.matrixQR().topRows(rank).template triangularView<Eigen::Upper>();
+        MatrixClass triangular;
+        const MatrixClass Q = SiteQR(adjoint, triangular);
+        const IndexType rank = Q.cols();
         const GammaType &previous = gammas[site - 1];
         const IndexType previousL = previous.dimension(0);
         const Eigen::Map<const MatrixClass> previousMatrix(previous.data(), 2 * previousL, L);
@@ -1672,6 +1697,66 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         return thetaMatrix;
     }
 
+    // The solver owns the spectrum and usually V until the next split. Only an exactly absent
+    // physical slice needs a separate V, stored in the caller's expandedV.
+    struct SplitFactors
+    {
+        const MatrixClass &V;
+        const LambdaType &values;
+        IndexType rank;
+    };
+
+    SplitFactors ComputeSplitSVD(const MatrixClass &input)
+    {
+#ifdef USE_FAST_SVD
+        if (input.rows() >= blockSizeLimit || input.cols() >= blockSizeLimit)
+        {
+            ComputeTensorBondSVD(SVD, input, enableMultithreading);
+            if (SVD.info() != Eigen::Success)
+                throw std::runtime_error("MPS bond SVD failed (non-finite or numerically invalid input)");
+            return {SVD.matrixV(), SVD.singularValues(), SVD.rank()};
+        }
+#endif
+        jacobiSVD.compute(input);
+        if (jacobiSVD.info() != Eigen::Success)
+            throw std::runtime_error("MPS bond SVD failed (non-finite or numerically invalid input)");
+        return {jacobiSVD.matrixV(), jacobiSVD.singularValues(), jacobiSVD.rank()};
+    }
+
+    // Measurement or routing can leave one physical slice of the right site exactly zero. The left
+    // product theta * V preserves zero rows, but an SVD of the full matrix can mix roundoff into the
+    // rows of V for zero columns. A later projection would then normalize this noise. Factor just the
+    // occupied columns and embed V with exact zeros, preserving orthogonality even for small singular
+    // values. The metric factors never mix the two physical slices.
+    SplitFactors SplitWithSupport(const MatrixClass &theta, const MatrixClass &weighted, MatrixClass &expandedV,
+                                  bool interleaved = false)
+    {
+        // Pair splits pack columns as s*R+r. Three-site splits use s+2*r.
+        const IndexType R = theta.cols() / 2, stride = interleaved ? 2 : 1;
+        const auto slice = [&](const MatrixClass &m, IndexType start) {
+            return SliceMap(m.data() + start * m.rows(), m.rows(), R, Eigen::OuterStride<>(stride * m.rows()));
+        };
+        const IndexType second = interleaved ? 1 : R;
+        const bool absent0 = EmptyPhysicalSlice(slice(theta, 0)), absent1 = EmptyPhysicalSlice(slice(theta, second));
+        if (absent0 == absent1) // Both present, or a zero block carried through a route until refusal.
+            return ComputeSplitSVD(weighted);
+
+        const IndexType start = absent0 ? second : 0;
+        const MatrixClass compact = slice(weighted, start);
+        auto factors = ComputeSplitSVD(compact);
+        expandedV.setZero(2 * R, factors.V.cols());
+        for (IndexType r = 0; r < R; ++r)
+            expandedV.row(start + stride * r) = factors.V.row(r);
+
+        // Keep the original diagSize * epsilon * sigma_max threshold even when removing columns
+        // reduced the solver's diagonal size. Its rank already includes the absolute floor.
+        const double cutoff =
+            std::min(theta.rows(), theta.cols()) * std::numeric_limits<double>::epsilon() * factors.values[0];
+        while (factors.rank > 0 && factors.values[factors.rank - 1] < cutoff)
+            --factors.rank;
+        return {expandedV, factors.values, factors.rank};
+    }
+
     ThreeSite::Split SplitThreeSite(const MatrixClass &theta, IndexType leftDimension, const LambdaType *leftLambda)
     {
         // A rare postselected branch can be far below sqrt(DBL_MIN). Normalize
@@ -1694,26 +1779,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         MatrixClass weighted;
         if (leftLambda)
             weighted = ThreeSite::Weighted(*unweighted, leftLambda, leftDimension);
-        const MatrixClass &input = leftLambda ? weighted : *unweighted;
-#ifdef USE_FAST_SVD
-        const bool computeWithJacobi = input.rows() < blockSizeLimit && input.cols() < blockSizeLimit;
-        if (computeWithJacobi)
-            jacobiSVD.compute(input);
-        else
-            ComputeTensorBondSVD(SVD, input, enableMultithreading);
-        if ((computeWithJacobi ? jacobiSVD.info() : SVD.info()) != Eigen::Success)
-            throw std::runtime_error("MPS three-site SVD failed");
-        const auto &values = computeWithJacobi ? jacobiSVD.singularValues() : SVD.singularValues();
-        const auto &V = computeWithJacobi ? jacobiSVD.matrixV() : SVD.matrixV();
-        const IndexType rank = computeWithJacobi ? jacobiSVD.rank() : SVD.rank();
-#else
-        jacobiSVD.compute(input);
-        if (jacobiSVD.info() != Eigen::Success)
-            throw std::runtime_error("MPS three-site SVD failed");
-        const auto &values = jacobiSVD.singularValues();
-        const auto &V = jacobiSVD.matrixV();
-        const IndexType rank = jacobiSVD.rank();
-#endif
+        MatrixClass expandedV;
+        const auto [V, values, rank] = SplitWithSupport(theta, leftLambda ? weighted : *unweighted, expandedV, true);
         IndexType kept =
             limitEntanglement ? ComputeCompressedRank(values, rank, truncationMode, singularValueThreshold) : rank;
         kept = std::max<IndexType>(1, limitSize ? std::min(chi, kept) : kept);
@@ -1734,11 +1801,10 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     {
         const auto &gamma = gammas[site];
         const IndexType L = gamma.dimension(0), R = gamma.dimension(2);
-        const IndexType rank = std::min(2 * L, R);
         const Eigen::Map<const MatrixClass> matrix(gamma.data(), 2 * L, R);
-        Eigen::HouseholderQR<MatrixClass> qr(matrix);
-        const MatrixClass Q = qr.householderQ() * MatrixClass::Identity(2 * L, rank);
-        const MatrixClass transfer = qr.matrixQR().topRows(rank).template triangularView<Eigen::Upper>();
+        MatrixClass transfer;
+        const MatrixClass Q = SiteQR(matrix, transfer);
+        const IndexType rank = Q.cols();
         const auto &next = gammas[site + 1];
         const IndexType nextR = next.dimension(2);
         const Eigen::Map<const MatrixClass> nextMatrix(next.data(), R, 2 * nextR);
@@ -2367,25 +2433,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             }
         }
 
-#ifdef USE_FAST_SVD
-        const bool computeWithJacobi = weighted.rows() < blockSizeLimit && weighted.cols() < blockSizeLimit;
-        if (computeWithJacobi)
-            jacobiSVD.compute(weighted);
-        else
-            ComputeTensorBondSVD(SVD, weighted, enableMultithreading);
-        if ((computeWithJacobi ? jacobiSVD.info() : SVD.info()) != Eigen::Success)
-            throw std::runtime_error("MPS two-qubit SVD failed (non-finite or numerically invalid input)");
-        const MatrixClass &VmatrixFull = computeWithJacobi ? jacobiSVD.matrixV() : SVD.matrixV();
-        const LambdaType &SvaluesFull = computeWithJacobi ? jacobiSVD.singularValues() : SVD.singularValues();
-        const IndexType numericalRank = computeWithJacobi ? jacobiSVD.rank() : SVD.rank();
-#else
-        jacobiSVD.compute(weighted);
-        if (jacobiSVD.info() != Eigen::Success)
-            throw std::runtime_error("MPS two-qubit SVD failed (non-finite or numerically invalid input)");
-        const MatrixClass &VmatrixFull = jacobiSVD.matrixV();
-        const LambdaType &SvaluesFull = jacobiSVD.singularValues();
-        const IndexType numericalRank = jacobiSVD.rank();
-#endif
+        MatrixClass expandedV;
+        const auto [VmatrixFull, SvaluesFull, numericalRank] = SplitWithSupport(thetaMatrix, weighted, expandedV);
         // The same cuts as in the canonical form: these are the Schmidt values of the bond.
         IndexType szm = limitEntanglement
                             ? ComputeCompressedRank(SvaluesFull, numericalRank, truncationMode, singularValueThreshold)
@@ -2592,41 +2641,9 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                         weightedTheta(jszl + i, c) = thetaMatrix(jszl + i, c) * leftLambda[i];
                 }
         }
-        const MatrixClass &svdMatrix = qubit1 == 0 ? thetaMatrix : weightedTheta;
-
-#ifdef USE_FAST_SVD
-        const bool computeWithJacobi = svdMatrix.rows() < blockSizeLimit && svdMatrix.cols() < blockSizeLimit;
-#endif
-
-        // n x p is decomposed into U = n x n, singular vals diagonal matrix = n x p, V^t = p x p
-        // the thin version U = n x min(n, p), singular vals diagonal matrix = min(n,p) x min(n,p), V^t = min(n,p) x p
-        // only V is computed, U is not needed
-#ifdef USE_FAST_SVD
-        if (computeWithJacobi)
-#endif
-            jacobiSVD.compute(svdMatrix);
-#ifdef USE_FAST_SVD
-        else
-            ComputeTensorBondSVD(SVD, svdMatrix, enableMultithreading);
-
-        // Eigen's own numerical rank (no threshold is set on the SVD objects): only the singular values
-        // below diagSize * epsilon * sigma_max are dropped, they are not distinguishable from zero in double precision.
-        // Any real cut is only the user's choice (setLimitEntanglement / setLimitBondDimension).
-        // A failed decomposition (non-finite input) leaves the previous results in the reused SVD
-        // objects; never read them.
-        if ((computeWithJacobi ? jacobiSVD.info() : SVD.info()) != Eigen::Success)
-            throw std::runtime_error("MPS two-qubit SVD failed (non-finite or numerically invalid input)");
-        const MatrixClass &VmatrixFull = computeWithJacobi ? jacobiSVD.matrixV() : SVD.matrixV();
-        const LambdaType &SvaluesFull = computeWithJacobi ? jacobiSVD.singularValues() : SVD.singularValues();
-        const IndexType numericalRank = computeWithJacobi ? jacobiSVD.rank() : SVD.rank();
-#else
-        if (jacobiSVD.info() != Eigen::Success)
-            throw std::runtime_error("MPS two-qubit SVD failed (non-finite or numerically invalid input)");
-        const MatrixClass &VmatrixFull = jacobiSVD.matrixV();
-        const LambdaType &SvaluesFull = jacobiSVD.singularValues();
-
-        const IndexType numericalRank = jacobiSVD.rank();
-#endif
+        MatrixClass expandedV;
+        const auto [VmatrixFull, SvaluesFull, numericalRank] =
+            SplitWithSupport(thetaMatrix, qubit1 == 0 ? thetaMatrix : weightedTheta, expandedV);
         // If user-requested compression is enabled, further reduce the rank according to
         // the configured truncation mode, applied on the (still descending-sorted) singular values.
         IndexType szm = (applyUserCompression && limitEntanglement)
