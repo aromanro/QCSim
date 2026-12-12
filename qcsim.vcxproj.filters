@@ -93,6 +93,9 @@
     <Filter Include="Header Files\Simulators\Operators">
       <UniqueIdentifier>{2c63210c-2789-4abf-88bf-bb3d678d03d5}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Header Files\Simulators\MPO">
+      <UniqueIdentifier>{de92a100-2af0-41b2-ba94-93677f93c1ba}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="QCSim\BernsteinVazirani.h">
@@ -275,15 +278,6 @@
     <ClInclude Include="QCSim\LocalPauliSum.h">
       <Filter>Header Files\Simulators</Filter>
     </ClInclude>
-    <ClInclude Include="QCSim\MPOSimulator.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\MPOSimulatorBase.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\MPOSimulatorImpl.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
     <ClInclude Include="QCSim\MPSThreeSiteAuditTests.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -416,9 +410,6 @@
     <ClInclude Include="QCSim\MPSSimulatorImpl.h">
       <Filter>Header Files\Simulators\MPS</Filter>
     </ClInclude>
-    <ClInclude Include="QCSim\MPOSimulatorInterface.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
     <ClInclude Include="QCSim\MPSSimulatorInterface.h">
       <Filter>Header Files\Simulators\MPS</Filter>
     </ClInclude>
@@ -454,6 +445,18 @@
     </ClInclude>
     <ClInclude Include="QCSim\StructuredGate.h">
       <Filter>Header Files\Simulators\Operators</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\MPOSimulator.h">
+      <Filter>Header Files\Simulators\MPO</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\MPOSimulatorBase.h">
+      <Filter>Header Files\Simulators\MPO</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\MPOSimulatorImpl.h">
+      <Filter>Header Files\Simulators\MPO</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\MPOSimulatorInterface.h">
+      <Filter>Header Files\Simulators\MPO</Filter>
     </ClInclude>
   </ItemGroup>
 </Project>
