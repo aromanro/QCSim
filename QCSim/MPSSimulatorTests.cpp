@@ -2863,6 +2863,26 @@ static bool NonUnitaryGateTestMPS()
             Require(!rounded.InGaugeMode(), "MPS kept a read cache across a gate with a systematic norm error");
             matches(rounded, dense(psi, almost, 2), "MPS read after a rounded unitary");
 
+            // In persistent mode the remote half of a Bell pair reads the Gram containing the changed site.
+            // A cached identity would keep reporting 1/2 even as the repeated defect changes the populations.
+            for (const int site : {0, 1})
+            {
+                Impl persistent(2);
+                persistent.ApplyGate(Gate(hadamard, 0));
+                persistent.ApplyGate(Gate(cnot, 1, 0));
+                persistent.ApplyKrausOperator({Matrix::Identity(2, 2)}, .5, 1 - site);
+                const Gate gate(almost, site);
+                Require(gate.isUnitary(), "MPS drift fixture must pass the ordinary gate tolerance");
+                constexpr int repetitions = 512;
+                for (int step = 0; step < repetitions; ++step)
+                    persistent.ApplyGate(gate);
+                const double ratio = std::pow(std::norm(almost(1, 1)), repetitions);
+                Require(persistent.InGaugeMode() &&
+                            std::abs(persistent.getRegisterStorage().squaredNorm() - 1.) < 1E-12 &&
+                            std::abs(persistent.GetProbability(1 - site) - 1. / (1. + ratio)) < 1E-12,
+                        "A rounded unitary left a stale MPS environment or changed the norm in persistent mode");
+            }
+
             Impl filtered = chain;
             const Matrix weak = filter(2, .4, 520);
             filtered.ApplyGate(Gate(weak, 3));

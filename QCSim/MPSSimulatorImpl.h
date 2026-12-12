@@ -619,7 +619,14 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         RunMaybeSingleThreaded(enableMultithreading, [&]() {
             EnvironmentsForRead(0);
             if (gaugeMode && !lambdas.empty())
+            {
                 DenseRightEnvironment(0);
+#ifndef NDEBUG
+                // The sample loop accesses the remaining right blocks directly. Check them once per batch.
+                for (IndexType b = 1; b < static_cast<IndexType>(lambdas.size()); ++b)
+                    assert(CheckRightGram(b));
+#endif
+            }
         });
     }
 
@@ -1103,16 +1110,24 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     }
 
   private:
-    // A one-site unitary cancels against its adjoint in every Gram containing the site. Keep a read cache
-    // in read mode. A matrix accepted by the looser gate tolerance (or marked unitary by the caller) can
-    // accumulate a systematic norm error over repeated reads, so only reuse it to within roundoff.
+    // A one-site unitary cancels against its adjoint in every Gram containing the site. A matrix accepted
+    // by the looser gate tolerance (or marked unitary by the caller) can still accumulate a norm error.
     void ApplySingleQubitUnitary(IndexType site, const MatrixClass &matrix)
     {
-        if (gaugeForReads)
+        if (gaugeMode)
         {
             const Eigen::Matrix2cd u = matrix;
             if (!(u.adjoint() * u).isIdentity(32. * std::numeric_limits<double>::epsilon()))
+            {
+                // Only a read cache can be dropped. A persistent chain needs the normalized filter update
+                // and invalidation of the blocks containing this site, even when the defect is small.
+                if (!gaugeForReads)
+                {
+                    ApplyFilter(matrix, 1, site, 0);
+                    return;
+                }
                 LeaveGaugeMode();
+            }
         }
         ApplySingleQubitGate(gammas[site], matrix);
     }
@@ -1428,8 +1443,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     // into the tensor on the left, V^dagger into the one on the right, and the site keeps a(s) S: the same state,
     // with the two bonds of the site at the rank the projection left them and in bases in which their
     // environments are graded by S instead of having lost their rank. This is the local form of what the sweeps of
-    // a measurement do on the canonical path, and costs one decomposition of a bond-sized matrix. The lambdas of
-    // the two bonds only keep their dimensions here: nothing reads them in gauge mode.
+    // a measurement do on the canonical path, and costs one decomposition of a bond-sized matrix. The new
+    // lambdas here only record dimensions. Invalidate both bonds so neither placeholder supplies a left Gram.
     void RegaugeSite(IndexType site, const Eigen::Matrix2cd &op)
     {
         const IndexType sites = static_cast<IndexType>(gammas.size());
@@ -2116,58 +2131,92 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             Eigen::Map<Eigen::ArrayXcd>(gammas[site].data(), gammas[site].size()) /= std::sqrt(norm);
     }
 
-    // Refresh before deciding the representation. A null result denotes the implicit canonical Gram.
     // G(r', r) = <L_r'|L_r> for the block of the sites up to `bond`: G_j = sum_s M_s^dagger G_(j-1) M_s.
+    MatrixClass ComputeLeftGram(IndexType b) const
+    {
+        const GammaType &gamma = gammas[b];
+        const IndexType R = gamma.dimension(2);
+        MatrixClass env = MatrixClass::Zero(R, R);
+        for (IndexType s = 0; s < 2; ++s)
+        {
+            const SliceMap m = Slice(gamma, s);
+            if (b == 0)
+                env.noalias() += m.adjoint() * m;
+            else
+            {
+                MatrixClass weighted;
+                if (leftEnv[b - 1].size() == 0)
+                    weighted = lambdas[b - 1].cwiseAbs2().asDiagonal() * m;
+                else
+                    weighted.noalias() = leftEnv[b - 1] * m;
+                env.noalias() += m.adjoint() * weighted;
+            }
+        }
+        return env;
+    }
+
+    // H(l', l) = <R_l'|R_l> for the block of the sites after `bond`: H_(j-1) = sum_s conj(M_s) H_j M_s^T.
+    MatrixClass ComputeRightGram(IndexType b) const
+    {
+        const IndexType bonds = static_cast<IndexType>(lambdas.size());
+        const GammaType &gamma = gammas[b + 1];
+        const IndexType L = gamma.dimension(0);
+        MatrixClass env = MatrixClass::Zero(L, L);
+        for (IndexType s = 0; s < 2; ++s)
+        {
+            const SliceMap m = Slice(gamma, s);
+            if (b + 1 == bonds || rightEnv[b + 1].size() == 0)
+                env.noalias() += m.conjugate() * m.transpose();
+            else
+            {
+                const MatrixClass weighted = m.conjugate() * rightEnv[b + 1];
+                env.noalias() += weighted * m.transpose();
+            }
+        }
+        return env;
+    }
+
+#ifndef NDEBUG
+    // Verify an implicit Gram by one transfer from the adjoining valid block. This catches stale spectra
+    // or bases without sweeping the chain. Allow for accumulated rounding in the tensors and metric solves.
+    bool CheckLeftGram(IndexType b) const
+    {
+        assert(b >= 0 && b < leftValid);
+        if (leftEnv[b].size())
+            return true;
+        MatrixClass residual = ComputeLeftGram(b);
+        if (residual.rows() != lambdas[b].size())
+            return false;
+        residual.diagonal().real() -= lambdas[b].cwiseAbs2();
+        return residual.allFinite() && residual.cwiseAbs().maxCoeff() < 1E-8;
+    }
+
+    bool CheckRightGram(IndexType b) const
+    {
+        assert(b >= rightValid && b < static_cast<IndexType>(lambdas.size()));
+        if (rightEnv[b].size())
+            return true;
+        const MatrixClass gram = ComputeRightGram(b);
+        return gram.rows() == lambdas[b].size() && gram.allFinite() && gram.isIdentity(1E-8);
+    }
+#endif
+
+    // Check the requested entry on a hit, or the boundary that seeds the sweep on a miss. Refresh before
+    // deciding the representation. A null result denotes the implicit canonical Gram.
     const MatrixClass *DenseLeftEnvironment(IndexType bond)
     {
+        assert(leftValid == 0 || CheckLeftGram(std::min(bond, leftValid - 1)));
         for (IndexType b = leftValid; b <= bond; ++b)
-        {
-            const GammaType &gamma = gammas[b];
-            const IndexType R = gamma.dimension(2);
-            MatrixClass env = MatrixClass::Zero(R, R);
-            for (IndexType s = 0; s < 2; ++s)
-            {
-                const SliceMap m = Slice(gamma, s);
-                if (b == 0)
-                    env.noalias() += m.adjoint() * m;
-                else
-                {
-                    MatrixClass weighted;
-                    if (leftEnv[b - 1].size() == 0)
-                        weighted = lambdas[b - 1].cwiseAbs2().asDiagonal() * m;
-                    else
-                        weighted.noalias() = leftEnv[b - 1] * m;
-                    env.noalias() += m.adjoint() * weighted;
-                }
-            }
-            leftEnv[b] = std::move(env);
-        }
+            leftEnv[b] = ComputeLeftGram(b);
         leftValid = std::max(leftValid, bond + 1);
         return leftEnv[bond].size() ? &leftEnv[bond] : nullptr;
     }
 
-    // H(l', l) = <R_l'|R_l> for the block of the sites after `bond`: H_(j-1) = sum_s conj(M_s) H_j M_s^T.
     const MatrixClass *DenseRightEnvironment(IndexType bond)
     {
-        const IndexType bonds = static_cast<IndexType>(lambdas.size());
+        assert(rightValid == static_cast<IndexType>(lambdas.size()) || CheckRightGram(std::max(bond, rightValid)));
         for (IndexType b = rightValid - 1; b >= bond; --b)
-        {
-            const GammaType &gamma = gammas[b + 1];
-            const IndexType L = gamma.dimension(0);
-            MatrixClass env = MatrixClass::Zero(L, L);
-            for (IndexType s = 0; s < 2; ++s)
-            {
-                const SliceMap m = Slice(gamma, s);
-                if (b + 1 == bonds || rightEnv[b + 1].size() == 0)
-                    env.noalias() += m.conjugate() * m.transpose();
-                else
-                {
-                    const MatrixClass weighted = m.conjugate() * rightEnv[b + 1];
-                    env.noalias() += weighted * m.transpose();
-                }
-            }
-            rightEnv[b] = std::move(env);
-        }
+            rightEnv[b] = ComputeRightGram(b);
         rightValid = std::min(rightValid, bond);
         return rightEnv[bond].size() ? &rightEnv[bond] : nullptr;
     }
