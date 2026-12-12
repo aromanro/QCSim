@@ -2202,6 +2202,77 @@ static bool KrausGaugeModeRegressionTestMPS()
                     "A gate between accumulated MPS environments dropped a small Schmidt value");
         }
 
+        // A product pair with one occupied column needs no SVD. Check both bit orders and
+        // both columns, including a complex superposition on the left and a following rank increase.
+        for (const int first : {0, 1})
+            for (const int target : {first, first + 1})
+                for (int input = 0; input < 4; ++input)
+                {
+                    Impl chain(4);
+                    chain.setToBasisState(input << first);
+                    const int control = 2 * first + 1 - target;
+                    chain.ApplyGate(Gate(cnot, target, control));
+                    const int expected = (input << first) ^ ((((input << first) >> control) & 1) << target);
+                    Require(chain.getMaxBondDimension() == 1 && chain.getRegisterStorage()[expected] == Complex(1.),
+                            "MPS product CNOT used the wrong occupied column");
+                    Matrix rotation = hadamard;
+                    rotation.row(1) *= Complex(0., 1.);
+                    chain.ApplyGate(Gate(rotation, first));
+                    const Eigen::VectorXcd before = chain.getRegisterStorage();
+                    chain.ApplyGate(Gate(cnot, first, first + 1));
+                    chain.ApplyGate(Gate(cnot, first, first + 1));
+                    Close(chain.getRegisterStorage(), before, "MPS product split changed a relative phase");
+                    chain.ApplyGate(Gate(cnot, first + 1, first));
+                    Require(chain.getBondDimension(first) == 2, "MPS product shortcut prevented entanglement");
+                }
+
+        // A pair split can drop a nonzero singular value below the numerical rank cutoff even with
+        // no user truncation. Test the exterior Grams on both sides, then amplify the error by
+        // postselecting the weak component. An absolute tolerance on the probabilities would miss it.
+        const auto checkWeakBranch = [&](const Gate &gate, int site, bool persistent) {
+            Impl chain(5);
+            chain.setLimitBondDimension(4);
+            chain.ApplyGate(Gate(turn(1E-15), 1));
+            chain.ApplyGate(Gate(cnot, 2, 1));
+            if (persistent)
+                chain.ApplyKrausOperator({identity2}, .5, 0);
+            chain.ApplyGate(gate);
+            chain.PrepareSampling();
+            const double p = std::norm(chain.getRegisterStorage()[6]);
+            Require(p > 0. && std::abs(chain.GetProbability(site, false) / p - 1.) < 1E-12,
+                    "A numerical rank cut left the wrong Gram on a weak MPS branch");
+            chain.ApplyKrausOperator({one}, .5, site);
+            Close(chain.getRegisterStorage().squaredNorm(), 1., "Postselection used a stale MPS Gram");
+        };
+        {
+            Matrix controlled = identity4;
+            controlled.bottomRightCorner(2, 2) = turn(.2);
+            checkWeakBranch(Gate(controlled, 3, 2), 1, false);
+            checkWeakBranch(Gate(controlled, 3, 2), 1, true);
+            // Either split of a triple, then a cut that changes its internal spectrum.
+            Matrix triple = Matrix::Zero(8, 8);
+            triple.topLeftCorner(4, 4) = triple.bottomRightCorner(4, 4) = controlled;
+            checkWeakBranch(Gate(triple, 3, 2, 4), 1, false);
+            checkWeakBranch(Gate(triple, 4, 2, 3), 1, false);
+            checkWeakBranch(Gate(triple, 0, 1, 2), 2, true);
+        }
+        {
+            Impl chain(4);
+            chain.setLimitBondDimension(4);
+            chain.ApplyGate(Gate(hadamard, 1));
+            chain.ApplyGate(Gate(cnot, 2, 1));
+            Matrix weak = identity2;
+            weak(1, 1) = .1;
+            for (int step = 0; step < 16; ++step)
+                chain.ApplyKrausOperator({weak}, .5, 2);
+            chain.ApplyGate(Gate(cnot, 0, 1));
+            Require(chain.LocalDensityMatrix(2)(1, 1) == Complex{},
+                    "A numerical rank cut left the wrong left Gram on a removed MPS branch");
+            Throws<std::domain_error>([&] { chain.ApplyKrausOperator({one}, .5, 2); },
+                                      "A stale left MPS Gram gave a removed branch positive weight");
+            Close(chain.getRegisterStorage().squaredNorm(), 1., "A refused projection changed the MPS norm");
+        }
+
         // A branch whose weight is what a cancellation in the density matrix left still leaves a state of unit norm.
         {
             Matrix minus(2, 2);
@@ -2939,6 +3010,23 @@ static bool NonUnitaryGateTestMPS()
                             std::abs(persistent.getRegisterStorage().squaredNorm() - 1.) < 1E-12 &&
                             std::abs(persistent.GetProbability(1 - site) - 1. / (1. + ratio)) < 1E-12,
                         "A rounded unitary left a stale MPS environment or changed the norm in persistent mode");
+            }
+
+            // A rounded gate proportional to a unitary leaves the partner unchanged, but its common
+            // scale must be removed even when the chain stays in persistent mode.
+            {
+                Impl scaled(2);
+                scaled.ApplyGate(Gate(hadamard, 0));
+                scaled.ApplyGate(Gate(cnot, 1, 0));
+                scaled.ApplyKrausOperator({Matrix::Identity(2, 2)}, .5, 0);
+                const Eigen::VectorXcd before = scaled.getRegisterStorage();
+                const Gate gate(Matrix((1. + 4E-13) * hadamard), 0);
+                Require(gate.isUnitary(), "MPS common scale fixture must pass the ordinary gate tolerance");
+                for (int i = 0; i < 512; ++i)
+                    scaled.ApplyGate(gate);
+                Require(scaled.InGaugeMode() && (scaled.getRegisterStorage() - before).norm() < 1E-12,
+                        "A common scale error accumulated across repeated MPS gates");
+                Close(scaled.GetProbability(1), .5, "A scaled MPS unitary changed its remote partner");
             }
 
             Impl filtered = chain;
