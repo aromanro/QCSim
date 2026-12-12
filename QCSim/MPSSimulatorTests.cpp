@@ -2023,6 +2023,58 @@ static bool KrausGaugeModeRegressionTestMPS()
             return rotation;
         };
 
+        // An interior filter leaves the right blocks from its site on orthonormal. Sampling must refresh
+        // the earlier blocks, including those that were implicit before the filter. Replay the same draws
+        // against the dense conditional probabilities, including prefixes that took the one branch.
+        {
+            constexpr int qubits = 6, states = 1 << qubits;
+            QC::TensorNetworks::MPSSimulator mps(qubits);
+            Prepare(mps, 4);
+            Matrix weak = identity2;
+            weak(1, 1) = Complex(.3, .4);
+            for (const int site : {2, 4})
+            {
+                mps.ApplyKrausOperator({weak}, 0., site);
+                const Eigen::VectorXcd psi = mps.getRegisterStorage();
+                constexpr size_t shots = 128;
+                std::mt19937_64 random(792);
+                std::uniform_real_distribution<double> uniform;
+                std::unordered_map<size_t, size_t> counts;
+                for (size_t shot = 0; shot < shots; ++shot)
+                {
+                    size_t prefix = 0;
+                    for (size_t bit = 1; bit < states; bit *= 2)
+                    {
+                        double p0 = 0., p1 = 0.;
+                        for (size_t i = prefix; i < states; i += 2 * bit)
+                        {
+                            p0 += std::norm(psi[i]);
+                            p1 += std::norm(psi[i + bit]);
+                        }
+                        if (1. - uniform(random) >= p0 / (p0 + p1))
+                            prefix |= bit;
+                    }
+                    ++counts[prefix];
+                }
+                mps.SetSeed(792);
+                Require(mps.SampleCounts({0, 1, 2, 3, 4, 5}, shots) == counts,
+                        "MPS samples across dense and implicit right blocks differ from the dense state");
+
+                // Check the full complex density from both sides of the filter and at the filter itself.
+                for (int q = 0; q < qubits; ++q)
+                {
+                    Matrix rho = Matrix::Zero(2, 2);
+                    for (int i = 0; i < states; ++i)
+                        if (!(i & (1 << q)))
+                        {
+                            const Eigen::Vector2cd amplitudes(psi[i], psi[i | (1 << q)]);
+                            rho += amplitudes * amplitudes.adjoint();
+                        }
+                    Close(mps.LocalDensityMatrix(q), rho, "MPS density with mixed canonical and dense blocks");
+                }
+            }
+        }
+
         // After gates that truncate, the canonical form no longer gives the environments of a site.
         {
             const int qubits = 10;
@@ -2546,9 +2598,7 @@ static bool KrausGaugeModeRegressionTestMPS()
             // Bonds above the size up to which a two-qubit update keeps the reals of a bond on the stack: layers of
             // random gates take the middle bond of 14 qubits to 128, with a damping step after every gate so that the
             // updates run against accumulated environments. Compared after every layer, on a copy: the chain itself
-            // is not read, and stays in gauge mode. The test sees the bonds, not where the reals were taken from: a
-            // counter put into a copy of the header showed them allocated three times against an accumulated left
-            // environment, three times against a right one, and once against a canonical left one (the last step).
+            // is not read, and stays in gauge mode.
             {
                 const int qubits = 14;
                 std::mt19937_64 random(4242);
@@ -2747,7 +2797,7 @@ static bool NonUnitaryGateTestMPS()
                     p += std::norm(psi[i]);
             return p;
         };
-        const auto matches = [&](Simulator &mps, const Eigen::VectorXcd &psi, const char *message) {
+        const auto matches = [&](auto &mps, const Eigen::VectorXcd &psi, const char *message) {
             Close(Matrix(mps.getRegisterStorage()), Matrix(psi), message);
             for (int q = 0; q < static_cast<int>(mps.getNrQubits()); ++q)
                 Close(mps.GetProbability(q, true), probabilityOfZero(psi, q), message);
@@ -2759,7 +2809,7 @@ static bool NonUnitaryGateTestMPS()
                 values(k, k) = smallv + (1. - smallv) * (size - 1 - k) / (size - 1.);
             return Matrix(Unitary(size, seed) * values * Unitary(size, seed + 1));
         };
-        const auto entangle = [](Simulator &mps, int qubits, unsigned int seed) {
+        const auto entangle = [](auto &mps, int qubits, unsigned int seed) {
             for (int layer = 0; layer < 4; ++layer)
             {
                 for (int q = 0; q < qubits; ++q)
@@ -2776,6 +2826,87 @@ static bool NonUnitaryGateTestMPS()
         flip(0, 1) = flip(1, 0) = 1.;
 
         const int qubits = 6;
+        // A read after truncation normalizes one tensor. Start both paths there, then drop the reference's
+        // read cache by saving its state. Its first pair split must agree with the one after repeated reads.
+        {
+            using Impl = QC::TensorNetworks::MPSSimulatorImpl;
+            Impl chain(qubits);
+            chain.setLimitBondDimension(2);
+            entangle(chain, qubits, 460);
+            (void)chain.GetProbability(2);
+            Require(chain.InGaugeMode(), "The truncated MPS did not build read environments");
+            Impl unread = chain;
+            (void)unread.getState();
+            Require(!unread.InGaugeMode(), "The MPS reference kept its read environments");
+            Eigen::VectorXcd psi = chain.getRegisterStorage();
+            const Matrix turn = Unitary(2, 510);
+            for (int step = 0; step < 384; ++step)
+            {
+                const int q = step % qubits;
+                if (step == 0)
+                    chain.ApplyMultiControlledSites(turn, q, {}, {});
+                else
+                    chain.ApplyGate(Gate(turn, q));
+                unread.ApplyGate(Gate(turn, q));
+                Require(chain.InGaugeMode(), "A one-site MPS unitary discarded the read environments");
+                psi = dense(psi, turn, q);
+                Close(chain.GetProbability(q), probabilityOfZero(psi, q), "MPS read after a complex rotation");
+            }
+            Close(chain.getRegisterStorage().squaredNorm(), 1., "MPS norm drifted during repeated rotations and reads");
+            matches(chain, psi, "MPS read environments after repeated rotations");
+
+            // The gate tolerance allows a larger defect than is safe to accumulate in read environments.
+            Impl rounded = chain;
+            Matrix almost = Matrix::Identity(2, 2);
+            almost(1, 1) += 4E-13;
+            rounded.ApplyGate(Gate(almost, 2));
+            Require(!rounded.InGaugeMode(), "MPS kept a read cache across a gate with a systematic norm error");
+            matches(rounded, dense(psi, almost, 2), "MPS read after a rounded unitary");
+
+            Impl filtered = chain;
+            const Matrix weak = filter(2, .4, 520);
+            filtered.ApplyGate(Gate(weak, 3));
+            psi = dense(psi, weak, 3);
+            matches(filtered, psi, "MPS filter after repeated rotations and reads");
+            filtered.dontLimitBondDimension();
+            const Matrix pair = Unitary(4, 530);
+            filtered.ApplyGate(Gate(pair, 2, 3));
+            Require(filtered.InGaugeMode(), "An MPS filter failed to make the read environments persistent");
+            matches(filtered, dense(psi, pair, 2, 3), "MPS pair split after a filter on the read path");
+
+            chain.setLimitBondDimension(1);
+            unread.setLimitBondDimension(1);
+            chain.ApplyGate(Gate(pair, 2, 3));
+            unread.ApplyGate(Gate(pair, 2, 3));
+            Require(!chain.InGaugeMode() && chain.getBondDimension(2) == 1,
+                    "MPS read environments persisted across an ordinary truncated pair split");
+            Close(chain.getRegisterStorage(), unread.getRegisterStorage(), "MPS reads changed a truncated split");
+        }
+
+        // Filtering the middle of a GHZ chain leaves a canonical block on each side. Reset the original,
+        // then shrink a bond on the clone and restore the saved state with its larger bond.
+        {
+            Simulator mps(3);
+            mps.ApplyGate(Gate(hadamard, 0));
+            mps.ApplyGate(Gate(cnot, 1, 0));
+            mps.ApplyGate(Gate(cnot, 2, 1));
+            const Eigen::VectorXcd ghz = mps.getRegisterStorage();
+            mps.SaveState();
+            Matrix weak = Matrix::Identity(2, 2);
+            weak(1, 1) = .5;
+            mps.ApplyGate(Gate(weak, 1));
+            const auto clone = mps.Clone();
+            mps.setToBasisState(size_t{0});
+            const Eigen::VectorXcd psi = dense(ghz, weak, 1);
+            matches(*clone, psi, "MPS clone lost the environments of a filtered state");
+            clone->ApplyGate(Gate(cnot, 2, 1));
+            Require(clone->getBondDimensions()[1] == 1, "The MPS clone did not shrink its disentangled bond");
+            matches(*clone, dense(psi, cnot, 2, 1), "MPS clone after shrinking a canonical bond");
+            clone->RestoreState();
+            Require(clone->getBondDimensions()[1] == 2, "The MPS clone did not restore its saved bond size");
+            matches(*clone, ghz, "MPS clone kept stale environments after restoring a larger bond");
+        }
+
         // One-qubit filters, on every qubit of an entangled chain, each followed by gates and by a second filter:
         // the gates after the first go on a chain that keeps its environments.
         for (int q = 0; q < qubits; ++q)
@@ -3175,14 +3306,18 @@ static void CheckInteriorRoutingRollbackMPS()
 
     // The logical pair (3, 0) occupies sites 3 and 5. A zero operator is refused locally.
     // Projecting |+> onto |-> has cancelling amplitudes and forces a whole-chain sweep before refusal.
-    for (int gauge = 0; gauge < 3; ++gauge)
+    for (int gauge = 0; gauge < 4; ++gauge)
         for (bool sweep : {false, true})
         {
             auto mps = initial.Clone();
             if (gauge == 1)
                 mps->LocalDensityMatrix(2); // environments kept for reads
-            else if (gauge == 2)
-                mps->ApplyKrausOperator({id}, .3, 8); // environments kept across gates
+            else if (gauge >= 2)
+            {
+                if (gauge == 3)
+                    mps->ReCanonicalize(); // Enter with implicit Grams instead of a truncated chain.
+                mps->ApplyKrausOperator({id}, .3, 8);
+            }
             const auto twin = mps->Clone();
             int calls = 0;
             mps->SetBondDimensionSummaryCallback([&](auto) { ++calls; });

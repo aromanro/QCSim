@@ -212,9 +212,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         }
         if (controls.empty())
         {
-            if (gaugeForReads)
-                LeaveGaugeMode();
-            ApplySingleQubitGate(gammas[target], u);
+            ApplySingleQubitUnitary(target, u);
             return;
         }
         if (u.isIdentity(0.))
@@ -337,15 +335,15 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             return;
         }
 
-        // Environments kept only for reads (see EnvironmentsForRead) end with them: a gate goes the way it always
-        // went on a chain that holds no Kraus operator.
+        if (gateQubits == 1)
+        {
+            ApplySingleQubitUnitary(qubit, matrix);
+            return;
+        }
+        // A read must not switch an ordinary pair split to the environment-weighted algorithm.
         if (gaugeForReads)
             LeaveGaugeMode();
-
-        if (gateQubits == 1)
-            ApplySingleQubitGate(gammas[qubit], matrix);
-        else
-            ApplyTwoQubitGate(gate, qubit, controllingQubit1);
+        ApplyTwoQubitGate(gate, qubit, controllingQubit1);
     }
 
     void ApplyGate(const GateClass &gate, IndexType qubit, IndexType controllingQubit1,
@@ -621,7 +619,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         RunMaybeSingleThreaded(enableMultithreading, [&]() {
             EnvironmentsForRead(0);
             if (gaugeMode && !lambdas.empty())
-                RightEnvironment(0);
+                DenseRightEnvironment(0);
         });
     }
 
@@ -707,8 +705,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     //    singular values are the Schmidt values of the bond and cutting them is the optimal truncation, exactly as
     //    in the canonical form (see DecomposeWithEnvironments);
     //  - a unitary one-qubit gate changes no environment.
-    // No operation sweeps the chain. Whatever assumes the canonical form (measurement, expectation values, saved
-    // states) restores it first with ReCanonicalize, which ends the gauge mode.
+    // Measurements and expectation values can use these environments directly. Saving the state or repairing
+    // an ill-conditioned split restores the canonical form first (see EnsureCanonical and RestoreCanonicalForm).
 
     // Reduced density matrix of one site: rho(s, s') = <s| rho |s'>. The state is not changed. On a chain whose gates
     // have discarded Schmidt values the canonical form no longer gives the environments of the site: they are
@@ -922,16 +920,21 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             MatrixClass weighted = theta;
             if (qubit1 > 0)
             {
-                const MatrixClass &left = LeftEnvironment(qubit1 - 1);
+                const MatrixClass *left = DenseLeftEnvironment(qubit1 - 1);
                 for (IndexType j = 0; j < 2; ++j)
-                    weighted.middleRows(j * szl, szl).noalias() = left * theta.middleRows(j * szl, szl);
+                {
+                    auto rows = weighted.middleRows(j * szl, szl);
+                    if (left)
+                        rows.noalias() = *left * theta.middleRows(j * szl, szl);
+                    else
+                        rows = lambdas[qubit1 - 1].cwiseAbs2().asDiagonal() * theta.middleRows(j * szl, szl);
+                }
             }
-            if (qubit2 < bonds)
+            if (const auto *right = qubit2 < bonds ? DenseRightEnvironment(qubit2) : nullptr)
             {
-                const MatrixClass &right = RightEnvironment(qubit2);
                 for (IndexType k = 0; k < 2; ++k)
                 {
-                    const MatrixClass block = weighted.middleCols(k * szr, szr) * right.transpose();
+                    const MatrixClass block = weighted.middleCols(k * szr, szr) * right->transpose();
                     weighted.middleCols(k * szr, szr) = block;
                 }
             }
@@ -1100,6 +1103,20 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     }
 
   private:
+    // A one-site unitary cancels against its adjoint in every Gram containing the site. Keep a read cache
+    // in read mode. A matrix accepted by the looser gate tolerance (or marked unitary by the caller) can
+    // accumulate a systematic norm error over repeated reads, so only reuse it to within roundoff.
+    void ApplySingleQubitUnitary(IndexType site, const MatrixClass &matrix)
+    {
+        if (gaugeForReads)
+        {
+            const Eigen::Matrix2cd u = matrix;
+            if (!(u.adjoint() * u).isIdentity(32. * std::numeric_limits<double>::epsilon()))
+                LeaveGaugeMode();
+        }
+        ApplySingleQubitGate(gammas[site], matrix);
+    }
+
     static bool ThreeSiteIsUnitary(const MatrixClass &matrix)
     {
         return matrix.allFinite() && (matrix.adjoint() * matrix).isIdentity(1E-12);
@@ -1277,11 +1294,10 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         }
         if (first)
         {
-            if (q != 0 && gaugeMode)
+            if (const auto *left = q != 0 && gaugeMode ? self->DenseLeftEnvironment(q - 1) : nullptr)
             {
-                const MatrixClass &left = self->LeftEnvironment(q - 1);
-                w.work0.noalias() = left * w.ket0;
-                w.work1.noalias() = left * w.ket1;
+                w.work0.noalias() = *left * w.ket0;
+                w.work1.noalias() = *left * w.ket1;
                 w.ket0.swap(w.work0);
                 w.ket1.swap(w.work1);
             }
@@ -1303,11 +1319,10 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         }
         if (last)
         {
-            if (gaugeMode && q < bonds)
+            if (const auto *right = gaugeMode && q < bonds ? self->DenseRightEnvironment(q) : nullptr)
             {
-                const MatrixClass &right = self->RightEnvironment(q);
-                w.work0.noalias() = w.ket0 * right.transpose();
-                w.work1.noalias() = w.ket1 * right.transpose();
+                w.work0.noalias() = w.ket0 * right->transpose();
+                w.work1.noalias() = w.ket1 * right->transpose();
                 w.ket0.swap(w.work0);
                 w.ket1.swap(w.work1);
             }
@@ -1761,8 +1776,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     {
         SavedTensors(const MPSSimulatorImpl &mps, size_t first, size_t end)
             : gammas(mps.gammas, first, end), lambdas(mps.lambdas, first, end), left(mps.leftEnv, first, end),
-              right(mps.rightEnv, first, end), leftCanonical(mps.leftCanonical, first, end),
-              rightCanonical(mps.rightCanonical, first, end)
+              right(mps.rightEnv, first, end)
         {
         }
 
@@ -1777,14 +1791,11 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         {
             left.SaveRest(mps.leftEnv);
             right.SaveRest(mps.rightEnv);
-            leftCanonical.SaveRest(mps.leftCanonical);
-            rightCanonical.SaveRest(mps.rightCanonical);
         }
 
         SavedRange<GammaType> gammas;
         SavedRange<LambdaType> lambdas;
         SavedRange<MatrixClass> left, right;
-        SavedRange<char> leftCanonical, rightCanonical;
     };
 
     struct ActiveRollback
@@ -1825,8 +1836,6 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             saved.lambdas.Restore(lambdas);
             saved.left.Restore(leftEnv);
             saved.right.Restore(rightEnv);
-            saved.leftCanonical.Restore(leftCanonical);
-            saved.rightCanonical.Restore(rightCanonical);
             leftValid = previousLeftValid;
             rightValid = previousRightValid;
             gaugeMode = previousGauge;
@@ -1871,37 +1880,31 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                 gaugeForReads = false;
                 canonicalFormExact = false;
                 // Reuse exteriors established by a preceding three-site update.
-                // These are exact provenance flags, not approximate matrix tests.
-                const bool leftOrthonormal =
-                    first == 0 || (leftValid >= first && leftCanonical[first - 1] && lambdas[first - 1].isOnes(0.));
+                // Only a valid implicit Gram certifies the canonical form.
+                const auto leftIdentity = [&](IndexType b) { return leftEnv[b].size() == 0 && lambdas[b].isOnes(0.); };
+                const bool leftOrthonormal = first == 0 || (leftValid >= first && leftIdentity(first - 1));
                 const bool rightOrthonormal = first + 2 == static_cast<IndexType>(lambdas.size()) ||
-                                              (rightValid <= first + 2 && rightCanonical[first + 2]);
+                                              (rightValid <= first + 2 && rightEnv[first + 2].size() == 0);
                 if (!leftOrthonormal)
                 {
                     IndexType boundary = std::min(first, leftValid);
-                    while (boundary > 0 && (!leftCanonical[boundary - 1] || !lambdas[boundary - 1].isOnes(0.)))
+                    while (boundary > 0 && !leftIdentity(boundary - 1))
                         --boundary;
                     for (IndexType site = boundary; site < first; ++site)
                         LeftCanonicalizeSite(site);
                     for (IndexType bond = boundary; bond < first; ++bond)
-                    {
-                        leftEnv[bond] = MatrixClass::Identity(lambdas[bond].size(), lambdas[bond].size());
-                        leftCanonical[bond] = 1;
-                    }
+                        leftEnv[bond].resize(0, 0);
                 }
                 if (!rightOrthonormal)
                 {
                     const IndexType bonds = static_cast<IndexType>(lambdas.size());
                     IndexType boundary = std::max(first + 2, rightValid);
-                    while (boundary < bonds && !rightCanonical[boundary])
+                    while (boundary < bonds && rightEnv[boundary].size() != 0)
                         ++boundary;
                     for (IndexType site = boundary; site > first + 2; --site)
                         RightCanonicalizeSite(site);
                     for (IndexType bond = first + 2; bond < boundary; ++bond)
-                    {
-                        rightEnv[bond] = MatrixClass::Identity(lambdas[bond].size(), lambdas[bond].size());
-                        rightCanonical[bond] = 1;
-                    }
+                        rightEnv[bond].resize(0, 0);
                 }
                 leftValid = first;
                 rightValid = first + 2;
@@ -1950,37 +1953,20 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             // explicit environments: the form was exact until this update then.
             if (!canonicalWeights || ((left.truncated || last.truncated) && refreshThreeSiteEnvironments))
             {
+                // On first entry both unchanged exteriors already have implicit canonical Grams.
                 EnterGaugeMode();
-                if (canonicalWeights)
-                {
-                    // Tensors outside the interval are unchanged by either cut.
-                    for (IndexType bond = 0; bond < first; ++bond)
-                    {
-                        leftEnv[bond] = lambdas[bond].cwiseAbs2().template cast<std::complex<double>>().asDiagonal();
-                        leftCanonical[bond] = 1;
-                    }
-                    for (IndexType bond = first + 2; bond < static_cast<IndexType>(lambdas.size()); ++bond)
-                    {
-                        rightEnv[bond] = MatrixClass::Identity(lambdas[bond].size(), lambdas[bond].size());
-                        rightCanonical[bond] = 1;
-                    }
-                }
                 // The two cuts give the environments of the interval's own bonds exactly: the new
                 // left tensor times its left environment has the kept singular values as its Gram
                 // matrix, and the two tensors to its right are rows of V^dagger. The left one of
                 // the second bond follows too when the first cut kept every direction.
-                leftEnv[first] = lambdas[first].cwiseAbs2().template cast<std::complex<double>>().asDiagonal();
-                leftCanonical[first] = 1;
-                rightEnv[first] = MatrixClass::Identity(firstBond, firstBond);
-                rightEnv[first + 1] = MatrixClass::Identity(lastBond, lastBond);
-                rightCanonical[first] = rightCanonical[first + 1] = 1;
+                leftEnv[first].resize(0, 0);
+                rightEnv[first].resize(0, 0);
+                rightEnv[first + 1].resize(0, 0);
                 leftValid = first + 1;
                 rightValid = first;
                 if (!left.truncated)
                 {
-                    leftEnv[first + 1] =
-                        lambdas[first + 1].cwiseAbs2().template cast<std::complex<double>>().asDiagonal();
-                    leftCanonical[first + 1] = 1;
+                    leftEnv[first + 1].resize(0, 0);
                     leftValid = first + 2;
                 }
             }
@@ -2033,7 +2019,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             // The others, which contain the two sites, are recomputed.
             RestoreCanonicalForm(false);
             DecomposeAndSetGammas(ConstructTheta(gate, qubit1, dontApplyGate, isSwapGate, reversed), qubit1, qubit2);
-            SetCanonicalEnvironments();
+            EnterGaugeMode();
             leftValid = qubit1 + 1;
             rightValid = qubit1;
             return true;
@@ -2082,8 +2068,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     // Makes the environments available to a read that does not change the chain (a probability, an expectation
     // value, a sample), with `site` one of the sites read. On an exact canonical form the lambdas and the
     // orthonormal tensors are the environments, and nothing is done. On a form that truncations have left
-    // approximate they are computed from the tensors, by matrix products, and kept for the reads that follow: the
-    // chain is then in gauge mode for reading only, and the next gate drops them and goes on as before.
+    // approximate they are computed from the tensors and kept across reads and one-site unitaries. An ordinary
+    // pair split or routing swap drops this read-only cache. A Kraus step can reuse it and make it persistent.
     void EnvironmentsForRead(IndexType site)
     {
         if (gaugeMode || canonicalFormExact)
@@ -2100,48 +2086,20 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         gaugeForReads = false;
         leftEnv.clear();
         rightEnv.clear();
-        leftCanonical.clear();
-        rightCanonical.clear();
         leftValid = rightValid = 0;
     }
 
-    // The environments of an exact canonical form: the left block of a bond has the squared Schmidt values as its
-    // Gram matrix and the right block, built of right-orthonormal tensors, the identity.
-    void SetCanonicalEnvironments()
-    {
-        const IndexType bonds = static_cast<IndexType>(lambdas.size());
-        leftEnv.resize(bonds);
-        rightEnv.resize(bonds);
-        for (IndexType bond = 0; bond < bonds; ++bond)
-        {
-            leftEnv[bond] = lambdas[bond].cwiseAbs2().template cast<std::complex<double>>().asDiagonal();
-            rightEnv[bond] = MatrixClass::Identity(lambdas[bond].size(), lambdas[bond].size());
-        }
-        leftCanonical.assign(bonds, 1);
-        rightCanonical.assign(bonds, 1);
-        leftValid = bonds;
-        rightValid = 0;
-        gaugeMode = true;
-    }
-
-    // The environments come from the canonical form while it is exact. Once a gate has discarded Schmidt values it
-    // no longer gives them (see canonicalFormExact), and they are all computed from the tensors, when first needed.
+    // Start with empty matrices. In exact canonical form all the implicit Grams are valid. After truncation
+    // neither side is certified and the sweeps below build dense Grams on demand.
     void EnterGaugeMode()
     {
         if (gaugeMode)
             return;
-        if (canonicalFormExact)
-        {
-            SetCanonicalEnvironments();
-            return;
-        }
         const IndexType bonds = static_cast<IndexType>(lambdas.size());
         leftEnv.resize(bonds);
         rightEnv.resize(bonds);
-        leftCanonical.assign(bonds, 0);
-        rightCanonical.assign(bonds, 0);
-        leftValid = 0;
-        rightValid = bonds;
+        leftValid = canonicalFormExact ? bonds : 0;
+        rightValid = canonicalFormExact ? 0 : bonds;
         gaugeMode = true;
     }
 
@@ -2158,8 +2116,9 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             Eigen::Map<Eigen::ArrayXcd>(gammas[site].data(), gammas[site].size()) /= std::sqrt(norm);
     }
 
+    // Refresh before deciding the representation. A null result denotes the implicit canonical Gram.
     // G(r', r) = <L_r'|L_r> for the block of the sites up to `bond`: G_j = sum_s M_s^dagger G_(j-1) M_s.
-    const MatrixClass &LeftEnvironment(IndexType bond)
+    const MatrixClass *DenseLeftEnvironment(IndexType bond)
     {
         for (IndexType b = leftValid; b <= bond; ++b)
         {
@@ -2173,19 +2132,22 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                     env.noalias() += m.adjoint() * m;
                 else
                 {
-                    const MatrixClass weighted = leftEnv[b - 1] * m;
+                    MatrixClass weighted;
+                    if (leftEnv[b - 1].size() == 0)
+                        weighted = lambdas[b - 1].cwiseAbs2().asDiagonal() * m;
+                    else
+                        weighted.noalias() = leftEnv[b - 1] * m;
                     env.noalias() += m.adjoint() * weighted;
                 }
             }
             leftEnv[b] = std::move(env);
-            leftCanonical[b] = 0;
         }
         leftValid = std::max(leftValid, bond + 1);
-        return leftEnv[bond];
+        return leftEnv[bond].size() ? &leftEnv[bond] : nullptr;
     }
 
     // H(l', l) = <R_l'|R_l> for the block of the sites after `bond`: H_(j-1) = sum_s conj(M_s) H_j M_s^T.
-    const MatrixClass &RightEnvironment(IndexType bond)
+    const MatrixClass *DenseRightEnvironment(IndexType bond)
     {
         const IndexType bonds = static_cast<IndexType>(lambdas.size());
         for (IndexType b = rightValid - 1; b >= bond; --b)
@@ -2196,7 +2158,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             for (IndexType s = 0; s < 2; ++s)
             {
                 const SliceMap m = Slice(gamma, s);
-                if (b + 1 == bonds)
+                if (b + 1 == bonds || rightEnv[b + 1].size() == 0)
                     env.noalias() += m.conjugate() * m.transpose();
                 else
                 {
@@ -2205,10 +2167,9 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                 }
             }
             rightEnv[b] = std::move(env);
-            rightCanonical[b] = 0;
         }
         rightValid = std::min(rightValid, bond);
-        return rightEnv[bond];
+        return rightEnv[bond].size() ? &rightEnv[bond] : nullptr;
     }
 
     // rho(s, s') = sum conj(M_s'(l', r')) (G M_s H^T)(l', r'), with G and H the environments of the site.
@@ -2216,26 +2177,27 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     {
         const GammaType &gamma = gammas[site];
         const IndexType bonds = static_cast<IndexType>(lambdas.size());
-        MatrixClass weighted[2];
+        const auto *left = gaugeMode && site > 0 ? DenseLeftEnvironment(site - 1) : nullptr;
+        const auto *right = gaugeMode && site < bonds ? DenseRightEnvironment(site) : nullptr;
+        Eigen::Matrix2cd rho;
+        MatrixClass weighted, product;
         for (IndexType s = 0; s < 2; ++s)
         {
             const SliceMap m = Slice(gamma, s);
             if (site == 0)
-                weighted[s] = m;
-            else if (gaugeMode)
-                weighted[s].noalias() = LeftEnvironment(site - 1) * m;
+                weighted = m;
+            else if (left)
+                weighted.noalias() = *left * m;
             else
-                weighted[s] = lambdas[site - 1].cwiseAbs2().asDiagonal() * m;
-            if (gaugeMode && site < bonds)
+                weighted = lambdas[site - 1].cwiseAbs2().asDiagonal() * m;
+            if (right)
             {
-                const MatrixClass right = weighted[s] * RightEnvironment(site).transpose();
-                weighted[s] = right;
+                product.noalias() = weighted * right->transpose();
+                weighted.swap(product);
             }
-        }
-        Eigen::Matrix2cd rho;
-        for (IndexType s = 0; s < 2; ++s)
             for (IndexType s2 = 0; s2 < 2; ++s2)
-                rho(s, s2) = Slice(gamma, s2).conjugate().cwiseProduct(weighted[s]).sum();
+                rho(s, s2) = Slice(gamma, s2).conjugate().cwiseProduct(weighted).sum();
+        }
         return rho;
     }
 
@@ -2272,19 +2234,16 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         const IndexType szl = thetaMatrix.rows() / 2, szr = thetaMatrix.cols() / 2;
 
         MatrixClass weighted = thetaMatrix;
-        // The environments are brought up to date before their flags are read: recomputing one clears its flag.
-        const MatrixClass *const leftGram = qubit1 > 0 ? &LeftEnvironment(qubit1 - 1) : nullptr;
-        const MatrixClass *const rightGram = qubit2 < bonds ? &RightEnvironment(qubit2) : nullptr;
+        const auto *leftGram = qubit1 > 0 ? DenseLeftEnvironment(qubit1 - 1) : nullptr;
+        const auto *rightGram = qubit2 < bonds ? DenseRightEnvironment(qubit2) : nullptr;
         // At the bonds of a short chain the fixed costs of this update exceed its arithmetic, so it keeps them low:
         // the reals of a bond are on the stack (BondReals), a factorization takes the place of the matrix it factors,
         // and the products with half of the tensor share one buffer. The real diagonals multiply the complex matrices
         // as they are: cast to complex first, such a product is several times slower with MSVC.
         MatrixClass product;
-        if (leftGram && leftCanonical[qubit1 - 1])
+        if (qubit1 > 0 && !leftGram)
         {
-            BondReals reals(szl);
-            Eigen::Map<Eigen::VectorXd> scale(reals.Part(0), szl);
-            scale = leftGram->diagonal().real().cwiseMax(0.).cwiseSqrt();
+            const auto &scale = lambdas[qubit1 - 1];
             for (IndexType j = 0; j < 2; ++j)
                 weighted.middleRows(j * szl, szl) = scale.asDiagonal() * thetaMatrix.middleRows(j * szl, szl);
         }
@@ -2332,7 +2291,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             }
         }
         MatrixClass rightFactor; // D, upper triangular; left empty for a canonical right environment, the identity
-        if (rightGram && !rightCanonical[qubit2])
+        if (rightGram)
         {
             // H = S C S with S the square roots of its diagonal and C = U^dagger U, so D = U S, still upper triangular.
             // The grading goes into S, which is inverted exactly; a direction without weight cannot be.
@@ -2421,7 +2380,6 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                 for (IndexType i = 0; i < sz; ++i)
                     newRight(i, j, k) = rows(i, jind);
             }
-        MatrixClass newLeftEnv = newLambda.cwiseAbs2().template cast<std::complex<double>>().asDiagonal();
 
         lambdas[qubit1] = std::move(newLambda);
         bondDimensions.Update(qubit1, lambdas[qubit1].size());
@@ -2429,9 +2387,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         gammas[qubit2] = std::move(newRight);
 
         // In the new basis of the middle bond the two environments are those of the canonical form.
-        leftEnv[qubit1] = std::move(newLeftEnv);
-        rightEnv[qubit1] = MatrixClass::Identity(sz, sz);
-        leftCanonical[qubit1] = rightCanonical[qubit1] = 1;
+        leftEnv[qubit1].resize(0, 0);
+        rightEnv[qubit1].resize(0, 0);
         if (sz < numericalRank)
             schmidtValuesDiscarded = true;
         if (unitary && sz >= numericalRank)
@@ -2481,12 +2438,12 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     // The gauge mode was entered by a read on a chain whose canonical form is approximate, and no Kraus operator
     // has been applied in it: the tensors are still those of the canonical path (see EnvironmentsForRead).
     bool gaugeForReads = false;
+    // On a VALID bond only, an empty matrix denotes diag(lambdas[bond]^2) on the left or I on the right.
+    // Read the spectrum by index, never through a saved reference. A change of basis or rank must reset
+    // the corresponding entries along with the spectrum, or invalidate them (as RegaugeSite does).
+    // Invalid entries may still own old data. Only the validity bounds authorize their use.
     std::vector<MatrixClass> leftEnv, rightEnv;
     IndexType leftValid = 0, rightValid = 0;
-    // Whether a current environment still has its canonical form (the diagonal of the squared lambdas on the left,
-    // the identity on the right), as set from that form or by a decomposition, and was not accumulated through
-    // products: see the cut in DecomposeWithEnvironments.
-    std::vector<char> leftCanonical, rightCanonical;
     // The smallest pivot, relative to the largest, of an accumulated left environment scaled to a unit diagonal for
     // which DecomposeWithEnvironments still uses it: the relative error of the weight of a direction is the rounding
     // of the environment over its pivot.
@@ -2879,16 +2836,16 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             return Slice(g.data() + (one ? L : 0), L, g.dimension(2), Eigen::OuterStride<>(2 * L));
         };
         const auto weight = [&](size_t site, const Row &row) {
-            return gaugeMode && site < lambdas.size()
-                       ? (row * RightEnvironment(static_cast<IndexType>(site)).transpose()).dot(row).real()
-                       : row.squaredNorm();
+            // PrepareSampling refreshed every right block before this batch.
+            if (gaugeMode && site < lambdas.size() && rightEnv[site].size() != 0)
+                return (row * rightEnv[site].transpose()).dot(row).real();
+            return row.squaredNorm();
         };
         const auto branches = [&](size_t site, const Row &left, Row &zero, Row &) {
             zero.noalias() = left * slice(site, false);
             return ValidMeasurementProbability(weight(site, zero));
         };
-        // A canonical right block is orthonormal. With an explicit Gram environment,
-        // normalize the one branch by its own weight to account for rounding.
+        // In gauge mode normalize the one branch by its own weight even when the Gram is implicit.
         const auto normalize = [&](size_t site, bool bit, double prob0, const Row &left, Row &next) {
             double probability = prob0;
             if (bit)

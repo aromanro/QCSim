@@ -606,15 +606,19 @@ class MPSSimulator : public MPSSimulatorInterface,
         sim->impl.gammas = impl.gammas;
         sim->impl.canonicalFormExact = impl.canonicalFormExact;
         sim->impl.schmidtValuesDiscarded = impl.schmidtValuesDiscarded;
-        // A chain that keeps explicit environments (after a Kraus step) is only described with them.
+        // Implicit Grams use the clone's own lambdas. Leave invalid entries empty instead of copying stale data.
         sim->impl.gaugeMode = impl.gaugeMode;
         sim->impl.gaugeForReads = impl.gaugeForReads;
-        sim->impl.leftEnv = impl.leftEnv;
-        sim->impl.rightEnv = impl.rightEnv;
         sim->impl.leftValid = impl.leftValid;
         sim->impl.rightValid = impl.rightValid;
-        sim->impl.leftCanonical = impl.leftCanonical;
-        sim->impl.rightCanonical = impl.rightCanonical;
+        if (impl.gaugeMode)
+        {
+            sim->impl.leftEnv.resize(impl.leftEnv.size());
+            sim->impl.rightEnv.resize(impl.rightEnv.size());
+            std::copy_n(impl.leftEnv.begin(), impl.leftValid, sim->impl.leftEnv.begin());
+            std::copy(impl.rightEnv.begin() + impl.rightValid, impl.rightEnv.end(),
+                      sim->impl.rightEnv.begin() + impl.rightValid);
+        }
 
         sim->useOptimalMeetingPosition = useOptimalMeetingPosition;
         sim->meetingPositionCallback = meetingPositionCallback;
