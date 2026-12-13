@@ -10,7 +10,10 @@
 
 #include <array>
 #include <iomanip>
+#include <memory>
+#include <mutex>
 #include <sstream>
+#include <unordered_map>
 
 #define USE_FAST_SVD 1
 
@@ -125,6 +128,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             throw std::invalid_argument("Qubit index out of bounds");
         // The sweeps below work on the canonical path: explicit environments end here.
         EnsureCanonical();
+        weakReads.Clear();
         for (IndexType site = first; site <= last; ++site)
         {
             const ChainOperator::Site &operators = chain.sites[static_cast<size_t>(site - first)];
@@ -220,6 +224,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
 
         // The sweeps below work on the canonical path: explicit environments end here.
         EnsureCanonical();
+        weakReads.Clear();
         const MatrixClass difference = u - MatrixClass::Identity(2, 2);
         for (IndexType site = first; site <= last; ++site)
         {
@@ -407,6 +412,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             if (lambdas[qubit1].size() <= chi)
                 continue;
 
+            weakReads.Clear();
             // contract the two neighbour sites (no gate is applied), then re-split with a truncated SVD
             const Eigen::Tensor<std::complex<double>, 4> theta = ContractTwoQubits(qubit1);
             const MatrixClass thetaMatrix = ReshapeTheta(theta);
@@ -488,6 +494,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         MatrixClass projMat = projection / std::sqrt(probability);
         const QC::Gates::SingleQubitGate projOp(std::move(projMat));
 
+        weakReads.Clear();
         ApplySingleQubitGate(projOp, qubit);
 
         // propagate to the other qubits to the right and left until the end or there is no entanglement with the next
@@ -551,6 +558,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             MatrixClass projMat = projection / std::sqrt(probability);
             const QC::Gates::SingleQubitGate projOp(std::move(projMat));
 
+            weakReads.Clear();
             ApplySingleQubitGate(projOp, qubit);
 
             for (IndexType q = qubit; q < nextQubit; ++q)
@@ -1121,6 +1129,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     // by the looser gate tolerance (or marked unitary by the caller) can still accumulate a norm error.
     void ApplySingleQubitUnitary(IndexType site, const MatrixClass &matrix)
     {
+        weakReads.Clear();
         if (gaugeMode)
         {
             const Eigen::Matrix2cd u = matrix;
@@ -1676,9 +1685,16 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
 
         Eigen::Matrix2cd rho;
         RunMaybeSingleThreaded(enableMultithreading, [&]() { rho = DensityFromTensors(site); });
-        const bool resolvedZero =
-            rho(1, 1).real() <= 0. || PickZeroMeasurement(draw, ValidMeasurementProbability(rho(0, 0).real()));
-        return {resolvedZero, resolvedZero ? rho(0, 0).real() : rho(1, 1).real()};
+        // Use the same bounded weights for the decision and the projection. Keep the
+        // small diagonal directly, since subtracting its complement can round it away.
+        if (!rho.diagonal().allFinite())
+            throw std::domain_error("Non-finite MPS measurement probability");
+        const double resolved0 = ValidMeasurementProbability(rho(0, 0).real());
+        const double resolved1 = ValidMeasurementProbability(rho(1, 1).real());
+        if (resolved0 == 0. && resolved1 == 0.)
+            throw std::domain_error("Neither MPS measurement outcome has positive weight");
+        const bool resolvedZero = resolved1 == 0. || PickZeroMeasurement(draw, resolved0);
+        return {resolvedZero, resolvedZero ? resolved0 : resolved1};
     }
 
     static bool PickZeroMeasurement(double rndVal, double prob0)
@@ -1958,6 +1974,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         catch (...)
         {
             activeRollback.tensors = parent;
+            weakReads.Clear(); // a callback may have read the tentative state
             saved.gammas.Restore(gammas);
             saved.lambdas.Restore(lambdas);
             saved.left.Restore(leftEnv);
@@ -1983,6 +2000,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         const double maximum = std::max(op.real().cwiseAbs().maxCoeff(), op.imag().cwiseAbs().maxCoeff());
         if (!(maximum > 0.))
             throw std::domain_error("A zero three-qubit operator cannot produce a normalized MPS");
+        weakReads.Clear();
         int exponent = 0;
         std::frexp(maximum, &exponent);
         const bool extremeScale = exponent < -256 || exponent > 256;
@@ -2131,6 +2149,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             reversed = true;
         }
 
+        weakReads.Clear();
         const bool isSwapGate = gate.isSwapGate();
         if (!gaugeMode && !dontApplyGate && isSwapGate && TrySwapProductSites(qubit1))
             return false;
@@ -2216,6 +2235,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
 
     void LeaveGaugeMode()
     {
+        weakReads.Clear();
         if (gaugeMode && activeRollback.tensors)
             activeRollback.tensors->SaveEnvironments(*this);
         gaugeMode = false;
@@ -2236,6 +2256,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     {
         if (gaugeMode)
             return;
+        weakReads.Clear();
         const IndexType bonds = static_cast<IndexType>(lambdas.size());
         leftEnv.resize(bonds);
         rightEnv.resize(bonds);
@@ -2385,19 +2406,63 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         return rightEnv[bond].size() ? &rightEnv[bond] : nullptr;
     }
 
-    // A rare positive population needs relative accuracy. Contract the two blocks into scratch
-    // matrices so this one query neither changes the tensors nor makes later reads use a cache.
+    // A weak population needs relative accuracy, even on a chain whose ordinary reads are
+    // local. These blocks contain only explicit contractions of the unchanged tensors. They
+    // never put the chain into gauge mode, rescale a tensor or seed a persistent environment.
+    struct WeakReadCache
+    {
+        struct Blocks
+        {
+            // Both vectors grow from their respective ends. Their sizes are the valid extents.
+            std::vector<MatrixClass> left, right;
+            std::unordered_map<IndexType, Eigen::Matrix2cd> densities;
+        };
+
+        std::unique_ptr<Blocks> blocks;
+        std::mutex mutex;
+
+        WeakReadCache() = default;
+
+        // A simulator copy starts without any of the original's cached reads.
+        WeakReadCache(const WeakReadCache &) noexcept
+        {
+        }
+
+        // Tensor writes require exclusive access to the simulator. Only concurrent const
+        // reads need to synchronize with each other, and only on the rare path.
+        void Clear()
+        {
+            if (blocks)
+                blocks.reset();
+        }
+    };
+
+    mutable WeakReadCache weakReads;
+
     Eigen::Matrix2cd DensityFromTensors(IndexType site) const
     {
-        MatrixClass left, right;
-        for (IndexType b = 0; b < site; ++b)
-            left = ComputeLeftGram(b, &left);
-        for (IndexType b = static_cast<IndexType>(lambdas.size()) - 1; b >= site; --b)
-            right = ComputeRightGram(b, &right);
-        Eigen::Matrix2cd rho = ContractSiteDensity(site, &left, right.size() ? &right : nullptr);
+        assert(!gaugeMode && canonicalFormExact);
+        const std::lock_guard<std::mutex> guard(weakReads.mutex);
+        if (!weakReads.blocks)
+            weakReads.blocks = std::make_unique<WeakReadCache::Blocks>();
+        auto &[left, right, densities] = *weakReads.blocks;
+        const auto found = densities.find(site);
+        if (found != densities.end())
+            return found->second;
+
+        const IndexType bonds = static_cast<IndexType>(lambdas.size());
+        for (IndexType b = static_cast<IndexType>(left.size()); b < site; ++b)
+            left.push_back(ComputeLeftGram(b, left.empty() ? nullptr : &left.back()));
+        for (IndexType b = bonds - static_cast<IndexType>(right.size()) - 1; b >= site; --b)
+            right.push_back(ComputeRightGram(b, right.empty() ? nullptr : &right.back()));
+        Eigen::Matrix2cd rho = ContractSiteDensity(site, site ? &left[site - 1] : nullptr,
+                                                   site < bonds ? &right[bonds - site - 1] : nullptr);
         const double norm = rho.trace().real();
         if (norm > 0. && std::isfinite(norm))
+        {
             rho /= norm;
+            densities.emplace(site, rho);
+        }
         return rho;
     }
 

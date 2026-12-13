@@ -2277,7 +2277,32 @@ static bool KrausGaugeModeRegressionTestMPS()
             mps.ApplyGate(Gate(controlled, 3, 2));
             const double p = std::norm(mps.getRegisterStorage()[6]);
             mps.SaveState();
+
+            // Read across the same bond in both directions. Each exterior split below changes
+            // the weight seen from the opposite site without touching that site's tensor.
+            const auto checkWeakPair = [&]() {
+                const Eigen::VectorXcd psi = mps.getRegisterStorage();
+                const double left = probabilityOfOne(psi, 1), right = probabilityOfOne(psi, 2);
+                Require(left > 0. && std::abs(mps.GetProbability(1, false) / left - 1.) < 1E-12,
+                        "A weak MPS read used a stale right block");
+                Require(right > 0. && std::abs(mps.LocalDensityMatrix(2)(1, 1).real() / right - 1.) < 1E-12,
+                        "A weak MPS density used a stale left block");
+                Require(std::abs(mps.LocalDensityMatrix(1)(1, 1).real() / left - 1.) < 1E-12,
+                        "Returning to a weak MPS site changed its density");
+            };
+            checkWeakPair();
             auto copy = mps.Clone();
+            mps.ApplyGate(Gate(controlled, 3, 2));
+            checkWeakPair();
+            mps.ApplyGate(Gate(controlled, 0, 1));
+            checkWeakPair();
+            mps.ApplyGate(Gate(turn(2E-15), 1));
+            checkWeakPair();
+            Require(std::abs(copy->GetProbability(1, false) / p - 1.) < 1E-12,
+                    "Updating a weak MPS population affected its clone");
+            mps.RestoreState();
+            checkWeakPair();
+
             copy->ApplyGate(Gate(one, 1));
             Close(copy->getRegisterStorage().squaredNorm(), 1., "Cloning lost the MPS filter guard");
             copy->RestoreStateDestructive();
@@ -2299,6 +2324,26 @@ static bool KrausGaugeModeRegressionTestMPS()
             limited.ApplyGate(Gate(cnot, 4, 3));
             (void)limited.GetProbability(2);
             Require(limited.InGaugeMode(), "A numerical MPS cut masked a later bond limit");
+        }
+        {
+            // Force the weak-outcome check for either draw, without waiting to sample a rare bit.
+            // The local weights are both 1/2 even if the other site's tensor is invalid.
+            Impl chain(2);
+            chain.ApplyGate(Gate(hadamard, 1));
+            auto state = std::static_pointer_cast<QC::TensorNetworks::MPSSimulatorBaseState>(chain.getState());
+            state->weakBranchThreshold = 2.; // include the unit weight after collapse in the check
+            chain.setState(state);
+            Close(chain.GetProbability(1), .5, "Wrong cached MPS measurement weight");
+            const bool bit = chain.MeasureQubit(1);
+            Close(chain.getRegisterStorage().squaredNorm(), 1., "Weak MPS measurement lost normalization");
+            Close(chain.GetProbability(1, !bit), 1., "Weak MPS measurement kept the old density");
+            for (double invalid : {0., std::numeric_limits<double>::quiet_NaN()})
+            {
+                state->gammas[0](0, 0, 0) = invalid;
+                chain.setState(state);
+                Throws<std::domain_error>([&] { chain.MeasureQubit(1); },
+                                          "MPS measurement normalized an invalid outcome");
+            }
         }
         {
             Impl chain(4);
