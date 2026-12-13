@@ -38,20 +38,14 @@ class MPSSimulatorInterface
     using OneQubitGateTensor = Eigen::TensorFixedSize<std::complex<double>, Eigen::Sizes<2, 2>>;
     using TwoQubitsGateTensor = Eigen::TensorFixedSize<std::complex<double>, Eigen::Sizes<2, 2, 2, 2>>;
 
-    // Selects how setLimitEntanglement's threshold is interpreted when truncating a bond's
-    // singular values:
-    //  - RelativeToMax: keep sigma_i iff it is strictly greater than threshold * sigma_max
-    //    (this simulator's original behavior, matching Eigen::SVDBase::rank()'s own
-    //    relative-cutoff convention).
-    //  - DiscardedWeight: discard the smallest singular values while the cumulative sum of
-    //    their squares, normalized by the sum of squares of all of them, stays below
-    //    threshold. This is Qiskit Aer's and ITensor's convention (Aer's reduce_zeros in
-    //    matrix_product_state/svd.cpp; ITensor's default `cutoff`; NVIDIA cuTensorNet's
-    //    CUTENSORNET_TENSOR_SVD_CONFIG_DISCARDED_WEIGHT_CUTOFF).
-    //
-    // DiscardedWeight is the default (see MPSSimulatorBase) - this is a deliberate default
-    // change from earlier versions of this simulator, which only ever implemented
-    // RelativeToMax. Pass RelativeToMax explicitly to reproduce that old behavior exactly.
+    // setLimitEntanglement applies to the numerical rank of each bond.
+    //  - RelativeToMax (original behavior) discards singular values strictly
+    //    smaller than threshold * sigma_max.
+    //  - DiscardedWeight (default) discards the smallest singular values while
+    //    their cumulative squared weight divided by the total squared weight
+    //    stays strictly below the threshold.
+    // Both keep the value at equality and always retain at least one direction.
+    // A separate bond dimension cap can further reduce the retained rank.
     enum class TruncationMode
     {
         RelativeToMax,
@@ -64,7 +58,9 @@ class MPSSimulatorInterface
     virtual size_t getNrQubits() const = 0;
     virtual void Clear() = 0;
     virtual void InitOnesState() = 0;
+    // Invalid qubit indices throw std::invalid_argument without changing the state or its placement.
     virtual void setToQubitState(IndexType q) = 0;
+    // For compatibility the scalar overload ignores values that do not fit, preserving the placement too.
     virtual void setToBasisState(size_t State) = 0;
     // Bit i selects qubit i. This overload also represents basis states wider
     // than size_t; shorter vectors are zero-extended and oversized vectors are rejected.
@@ -117,8 +113,10 @@ class MPSSimulatorInterface
     virtual void setState(const std::shared_ptr<MPSSimulatorStateInterface> &state) = 0;
     virtual void setStateDestructive(std::shared_ptr<MPSSimulatorStateInterface> &state) = 0;
     virtual void MoveAtBeginningOfChain(const std::set<IndexType> &qubits) = 0;
+    // Each operand must be a finite dense 2x2 matrix on one site. Repeated sites retain application order.
     virtual std::complex<double> ExpectationValue(const std::vector<Gates::AppliedGate<MatrixClass>> &gates) = 0;
     virtual std::complex<double> ProjectOnZero() const = 0;
+    // Return only the requested keys. Sampling still draws through the last requested physical site.
     virtual std::unordered_map<IndexType, bool> MeasureNoCollapse(const std::set<IndexType> &qubits) = 0;
 };
 

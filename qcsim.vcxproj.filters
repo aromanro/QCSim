@@ -278,6 +278,15 @@
     <ClInclude Include="QCSim\LocalPauliSum.h">
       <Filter>Header Files\Simulators</Filter>
     </ClInclude>
+    <ClInclude Include="QCSim\MPSCompressionTests.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\MPSKrausBoundaryTests.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\MPSPlacementTests.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="QCSim\MPSThreeSiteAuditTests.h">
       <Filter>Header Files</Filter>
     </ClInclude>
