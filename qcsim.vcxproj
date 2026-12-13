@@ -376,6 +376,7 @@
     <ClInclude Include="QCSim\MPOSimulatorRegressionTests.h" />
     <ClInclude Include="QCSim\MPSCompressionTests.h" />
     <ClInclude Include="QCSim\MPSKrausBoundaryTests.h" />
+    <ClInclude Include="QCSim\MPSMeasurementTests.h" />
     <ClInclude Include="QCSim\MPSPlacementTests.h" />
     <ClInclude Include="QCSim\MPSThreeSiteAuditTests.h" />
     <ClInclude Include="QCSim\MPSSimulator.h" />

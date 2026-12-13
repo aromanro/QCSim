@@ -284,6 +284,9 @@
     <ClInclude Include="QCSim\MPSKrausBoundaryTests.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="QCSim\MPSMeasurementTests.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="QCSim\MPSPlacementTests.h">
       <Filter>Header Files</Filter>
     </ClInclude>

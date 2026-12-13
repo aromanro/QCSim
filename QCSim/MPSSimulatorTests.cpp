@@ -8,6 +8,7 @@
 
 #include "MPSCompressionTests.h"
 #include "MPSKrausBoundaryTests.h"
+#include "MPSMeasurementTests.h"
 #include "MPSPlacementTests.h"
 #include "MPSSimulator.h"
 #include "MPSThreeSiteAuditTests.h"
@@ -3957,8 +3958,8 @@ bool MPSSimulatorTests()
     }
     */
 
-    return QC::MPSCompressionTests::Run() && QC::MPSKrausBoundary::Run() && QC::MPSPlacementTests::Run() &&
-           QC::MPSThreeSiteAudit::Run() && QC::ThreeQubitTensorRegression::Run(false) &&
+    return QC::MPSCompressionTests::Run() && QC::MPSKrausBoundary::Run() && QC::MPSMeasurementTests::Run() &&
+           QC::MPSPlacementTests::Run() && QC::MPSThreeSiteAudit::Run() && QC::ThreeQubitTensorRegression::Run(false) &&
            QC::ProductSwapRegression::Run(false) && ObservableAndSummaryRegressionTestMPS() &&
            KrausGaugeModeRegressionTestMPS() && NonUnitaryGateTestMPS() && RefusedRoutedOperatorTestMPS() &&
            MeetingPositionFallbackTestMPS() && SwapRelabelTestMPS() && WideBasisInitializationTestMPS() &&

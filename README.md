@@ -126,8 +126,9 @@ solution, select `Release | x64`.
 For CPU MPS and MPO evolution, CMake uses double-precision LAPACKE divide-and-conquer
 SVD for larger bond splits when it finds the header and links `LAPACKE_zgesdd`,
 `LAPACKE_zheevd`, `LAPACKE_zgeqrf` and `LAPACKE_zungqr`. MPS uses the QR routines
-for larger transfers. For sweeps at a saturated fixed cap of at least 16,
-`zheevd` can compute the leading right singular subspace from the Gram matrix.
+for larger transfers. At a saturated fixed cap of at least 16, LAPACKE's
+`zheevd` or Eigen's self-adjoint eigensolver can compute the leading right
+singular subspace from the Gram matrix.
 The direct SVD handles weak or closely spaced weights at the cut, user thresholds,
 and unrestricted evolution.
 The default `QCSIM_USE_LAPACKE=AUTO` falls back to Eigen. Set it to `ON` to require
@@ -247,7 +248,11 @@ After an MPS cut, the next split uses the weights of the surviving state.
 Consecutive steps along the chain reuse the preceding split. A disjoint update
 can require QR or SVD transfers across the gap, without applying the user's
 truncation policy to the intervening bonds. This also applies to routing swaps,
-`Trim()` and wide gates. `setThreeQubitEnvironmentRefresh(true)` additionally
+`Trim()` and wide gates. For long jumps between saturated bonds, MPS can
+instead contract the intervening tensors into cached left and right environments.
+The cost still depends on the distance between cuts. The simulator preserves
+the requested gate order because changing the order of truncations can affect
+the state. `setThreeQubitEnvironmentRefresh(true)` additionally
 requests orthonormal exteriors and persistent environments after a three-site
 cut. Trajectories and three-site filters use explicit environments as needed.
 Extreme finite three-site gate scales are handled with power-of-two rescaling.
@@ -259,6 +264,13 @@ materializes 2^N complex doubles in logical order and rejects N >= 32.
 `MeasureNoCollapse(qubits)` returns only the requested logical keys. It draws
 through the last requested physical site, so moving a frequently sampled subset
 toward the beginning can shorten each draw.
+
+`MeasureQubits` visits sites in physical order. On a canonical chain it
+propagates each projection to the next requested site and finishes the sweep
+at the last measurement. A threshold applies to the splits the batch performs.
+Once a split discards Schmidt values, subsequent measurements use both
+environments. With compression enabled, separate `MeasureQubit` calls can
+make additional intermediate cuts and give different conditional probabilities.
 
 If routing or contraction fails during a non-unitary three-site MPS operation, the
 tensors, cached environments, and logical qubit mapping are restored. Routing

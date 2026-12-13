@@ -46,6 +46,10 @@ inline void CheckDisjointCuts()
 
 inline void CheckLongChain()
 {
+    TensorNetworks::MPSSimulatorImpl empty(1);
+    empty.setState(std::make_shared<TensorNetworks::MPSSimulatorBaseState>());
+    Close(empty.SquaredNorm(), 0., "Empty MPS snapshot has nonzero norm");
+
     // A diagnostic must reveal an off-norm tensor even if its cached spectrum
     // still describes the original state. It must leave the tensor untouched.
     TensorNetworks::MPSSimulatorImpl probe(2);
@@ -138,6 +142,48 @@ inline void CheckSaturatedCuts()
     }
 }
 
+inline void CheckDistantCuts()
+{
+    // The reference moves the center on every jump, with a zero threshold
+    // forcing the full SVD. Compare before any snapshot can repair the state.
+    TensorNetworks::MPSSimulatorImpl jumping(24), reference(24);
+    for (auto *chain : {&jumping, &reference})
+    {
+        chain->SetMultithreading(false);
+        chain->setLimitBondDimension(16);
+    }
+    reference.setLimitEntanglement(0.);
+    unsigned seed = 3911;
+    const auto apply = [&](int bond) {
+        const Gate gate(Unitary(4, seed++), bond, bond + 1);
+        jumping.ApplyGate(gate);
+        reference.ApplyGate(gate);
+    };
+    for (int layer = 0; layer < 6; ++layer)
+        for (int q = 0; q < 23; ++q)
+            apply(q);
+
+    Close(jumping.GetProbability(12), reference.GetProbability(12), "MPS read before a distant jump disagrees");
+    for (int q : {5, 17, 7, 18, 12, 4, 15, 14, 5})
+    {
+        apply(q);
+        Close(jumping.SquaredNorm(), 1., "Distant MPS cut changed the contracted norm");
+        Require(jumping.InGaugeMode(), "Distant MPS cuts did not reuse environments");
+        for (int site : {0, q, q + 1, 23})
+            Close(jumping.GetProbability(site), reference.GetProbability(site),
+                  "Distant MPS cut disagrees with a full SVD");
+    }
+    jumping.setLimitEntanglement(1E-8);
+    reference.setLimitEntanglement(1E-8);
+    apply(16);
+    Close(jumping.SquaredNorm(), 1., "MPS threshold after a jump changed the contracted norm");
+    const auto saved = jumping.getState();
+    jumping.setState(saved);
+    apply(9);
+    for (int q = 0; q < 24; ++q)
+        Close(jumping.GetProbability(q), reference.GetProbability(q), "Snapshot after distant MPS cuts lost weights");
+}
+
 inline void CheckCappedCircuit()
 {
     MPSSimulator mps(7);
@@ -221,6 +267,7 @@ inline bool Run()
         CheckLongChain();
         CheckBulkCollapse();
         CheckSaturatedCuts();
+        CheckDistantCuts();
         return true;
     }
     catch (const std::exception &error)
