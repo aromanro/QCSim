@@ -432,6 +432,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         if (lambdas.empty())
         {
             canonicalFormExact = true;
+            weakBranchThreshold = 0.;
             return;
         }
 
@@ -464,6 +465,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         // The last pass changed no dimension, so it discarded nothing: every lambda is the Schmidt spectrum of its
         // bond and every tensor to the right of a bond is orthonormal.
         canonicalFormExact = true;
+        weakBranchThreshold = 0.;
     }
 
     // false if measured 0, true if measured 1
@@ -480,15 +482,10 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             return ApplyKrausOperator({zeroProjection.getRawOperatorMatrix(), oneProjection.getRawOperatorMatrix()},
                                       rndVal, qubit) == 1;
 
-        // The probability is taken from the environments of the site when the canonical form is approximate (see
-        // GetProbability); the collapse and what follows it stay on the canonical path.
-        const double prob0 = ValidMeasurementProbability(GetProbability(qubit));
-        if (gaugeForReads)
-            LeaveGaugeMode();
-        const bool zeroMeasured = PickZeroMeasurement(rndVal, prob0);
-
-        MatrixClass projMat = zeroMeasured ? zeroProjection.getRawOperatorMatrix() * 1. / sqrt(prob0)
-                                           : oneProjection.getRawOperatorMatrix() * 1. / sqrt(1. - prob0);
+        const auto [zeroMeasured, probability] = DrawCanonicalMeasurement(qubit, rndVal);
+        const auto &projection =
+            zeroMeasured ? zeroProjection.getRawOperatorMatrix() : oneProjection.getRawOperatorMatrix();
+        MatrixClass projMat = projection / std::sqrt(probability);
         const QC::Gates::SingleQubitGate projOp(std::move(projMat));
 
         ApplySingleQubitGate(projOp, qubit);
@@ -545,15 +542,13 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             const auto nextQubit = *it;
 
             const double rndVal = 1. - uniformZeroOne(rng);
-            const double prob0 = ValidMeasurementProbability(GetProbability(qubit));
-            if (gaugeForReads)
-                LeaveGaugeMode();
-            const bool zeroMeasured = PickZeroMeasurement(rndVal, prob0);
+            const auto [zeroMeasured, probability] = DrawCanonicalMeasurement(qubit, rndVal);
 
             res[qubit] = !zeroMeasured;
 
-            MatrixClass projMat = zeroMeasured ? zeroProjection.getRawOperatorMatrix() * 1. / sqrt(prob0)
-                                               : oneProjection.getRawOperatorMatrix() * 1. / sqrt(1. - prob0);
+            const auto &projection =
+                zeroMeasured ? zeroProjection.getRawOperatorMatrix() : oneProjection.getRawOperatorMatrix();
+            MatrixClass projMat = projection / std::sqrt(probability);
             const QC::Gates::SingleQubitGate projOp(std::move(projMat));
 
             ApplySingleQubitGate(projOp, qubit);
@@ -647,7 +642,16 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         if (qubit < 0 || qubit >= static_cast<IndexType>(gammas.size()))
             throw std::invalid_argument("Qubit index out of bounds");
         if (!gaugeMode && canonicalFormExact)
-            return MPSSimulatorBase::GetProbability(qubit, zeroVal);
+        {
+            const double p = MPSSimulatorBase::GetProbability(qubit, zeroVal);
+            if (!WeakPopulation(p))
+                return p;
+            const IndexType bit = zeroVal ? 0 : 1;
+            double resolved;
+            RunMaybeSingleThreaded(enableMultithreading,
+                                   [&]() { resolved = DensityFromTensors(qubit)(bit, bit).real(); });
+            return ClampProbability(resolved);
+        }
 
         MPSSimulatorImpl *const self = const_cast<MPSSimulatorImpl *>(this);
         Eigen::Matrix2cd rho;
@@ -727,6 +731,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         RunMaybeSingleThreaded(enableMultithreading, [&]() {
             EnvironmentsForRead(qubit);
             rho = SiteDensity(qubit);
+            if (!gaugeMode && (WeakPopulation(rho(0, 0).real()) || WeakPopulation(rho(1, 1).real())))
+                rho = DensityFromTensors(qubit);
         });
         return rho;
     }
@@ -753,8 +759,9 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
 
         size_t chosen = 0;
         RunMaybeSingleThreaded(enableMultithreading, [&]() {
-            // The canonical form gives the environments of the site only while it is exact (see LocalDensityMatrix).
-            if (!gaugeMode && !canonicalFormExact)
+            // A projector can amplify a numerical cut even when its weight is well resolved
+            // relative to its reach. Establish the full Grams before the first draw.
+            if (!gaugeMode && !CanReuseCanonicalGrams())
                 EnterGaugeModeNormalized(qubit);
             const Eigen::Matrix2cd rho = SiteDensity(qubit);
             // Stack storage for the usual few operators: the weight of each, and its reach when it is in doubt.
@@ -1650,6 +1657,30 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         std::cerr << message.str() << std::endl;
     }
 
+    // A draw needs absolute accuracy for the decision, but division by the selected
+    // amplitude needs relative accuracy. Reuse the same random number if that branch
+    // is weak. There is no need to contract a tiny probability for an outcome we skip.
+    std::pair<bool, double> DrawCanonicalMeasurement(IndexType site, double draw)
+    {
+        const bool local = !gaugeMode && canonicalFormExact;
+        const double p0 =
+            ValidMeasurementProbability(local ? MPSSimulatorBase::GetProbability(site) : GetProbability(site));
+        if (gaugeForReads)
+            LeaveGaugeMode();
+        const bool zero = PickZeroMeasurement(draw, p0);
+        const double probability = zero ? p0 : 1. - p0;
+        // For a selected one, subtraction can hide a tiny population in the rounding of p0.
+        if (!local || weakBranchThreshold == 0. ||
+            (probability >= weakBranchThreshold && (zero || probability > DensityRounding)))
+            return {zero, probability};
+
+        Eigen::Matrix2cd rho;
+        RunMaybeSingleThreaded(enableMultithreading, [&]() { rho = DensityFromTensors(site); });
+        const bool resolvedZero =
+            rho(1, 1).real() <= 0. || PickZeroMeasurement(draw, ValidMeasurementProbability(rho(0, 0).real()));
+        return {resolvedZero, resolvedZero ? rho(0, 0).real() : rho(1, 1).real()};
+    }
+
     static bool PickZeroMeasurement(double rndVal, double prob0)
     {
         if (prob0 <= 0.)
@@ -1918,6 +1949,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         const auto previousLeftValid = leftValid, previousRightValid = rightValid;
         const bool previousGauge = gaugeMode, previousReads = gaugeForReads;
         const bool previousCanonical = canonicalFormExact, previousDiscarded = schmidtValuesDiscarded;
+        const double previousWeakThreshold = weakBranchThreshold;
         activeRollback.tensors = &saved;
         try
         {
@@ -1936,6 +1968,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             gaugeForReads = previousReads;
             canonicalFormExact = previousCanonical;
             schmidtValuesDiscarded = previousDiscarded;
+            weakBranchThreshold = previousWeakThreshold;
             bondDimensions.Refresh(lambdas);
             throw;
         }
@@ -1966,7 +1999,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         // environments from there on. A chain that already keeps them (after a Kraus
         // operator) always takes that path, and so do filters: normalizing a very
         // rare outcome must not amplify the left B tensor by inverse tiny weights.
-        const bool canonicalWeights = !gaugeMode && unitary && (canonicalFormExact || !refreshThreeSiteEnvironments);
+        const bool canonicalWeights =
+            !gaugeMode && unitary && (CanReuseCanonicalGrams() || !refreshThreeSiteEnvironments);
         RunMaybeSingleThreaded(enableMultithreading, [&]() {
             if (!canonicalWeights)
             {
@@ -2044,9 +2078,12 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                                  (canonicalWeights && canonicalFormExact &&
                                   NeedsExteriorRefresh(first, first + 2, lastRequired + leftRequired));
             if (left.truncated || last.truncated)
+            {
                 schmidtValuesDiscarded = true;
-            if (refresh || !unitary)
                 canonicalFormExact = false;
+            }
+            else if (canonicalWeights && refresh)
+                RecordNumericalCut(lastRequired + leftRequired);
             // With canonical weights the chain stays on its canonical path, exact or (after a
             // cut) approximate like after a two-qubit gate, unless a cut is to be followed by
             // explicit environments: the form was exact until this update then.
@@ -2188,8 +2225,13 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         leftValid = rightValid = 0;
     }
 
-    // Start with empty matrices. In exact canonical form all the implicit Grams are valid. After truncation
-    // neither side is certified and the sweeps below build dense Grams on demand.
+    // Implicit Grams carried into a trajectory need relative accuracy even in weak directions.
+    // A numerical cut can therefore require explicit blocks here while plain reads stay local.
+    bool CanReuseCanonicalGrams() const
+    {
+        return canonicalFormExact && weakBranchThreshold == 0.;
+    }
+
     void EnterGaugeMode()
     {
         if (gaugeMode)
@@ -2197,8 +2239,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         const IndexType bonds = static_cast<IndexType>(lambdas.size());
         leftEnv.resize(bonds);
         rightEnv.resize(bonds);
-        leftValid = canonicalFormExact ? bonds : 0;
-        rightValid = canonicalFormExact ? 0 : bonds;
+        leftValid = CanReuseCanonicalGrams() ? bonds : 0;
+        rightValid = CanReuseCanonicalGrams() ? 0 : bonds;
         gaugeMode = true;
     }
 
@@ -2216,7 +2258,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     }
 
     // G(r', r) = <L_r'|L_r> for the block of the sites up to `bond`: G_j = sum_s M_s^dagger G_(j-1) M_s.
-    MatrixClass ComputeLeftGram(IndexType b) const
+    MatrixClass ComputeLeftGram(IndexType b, const MatrixClass *previous = nullptr) const
     {
         const GammaType &gamma = gammas[b];
         const IndexType R = gamma.dimension(2);
@@ -2229,10 +2271,11 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             else
             {
                 MatrixClass weighted;
-                if (leftEnv[b - 1].size() == 0)
+                const MatrixClass &left = previous ? *previous : leftEnv[b - 1];
+                if (left.size() == 0)
                     weighted = lambdas[b - 1].cwiseAbs2().asDiagonal() * m;
                 else
-                    weighted.noalias() = leftEnv[b - 1] * m;
+                    weighted.noalias() = left * m;
                 env.noalias() += m.adjoint() * weighted;
             }
         }
@@ -2240,20 +2283,22 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     }
 
     // H(l', l) = <R_l'|R_l> for the block of the sites after `bond`: H_(j-1) = sum_s conj(M_s) H_j M_s^T.
-    MatrixClass ComputeRightGram(IndexType b) const
+    MatrixClass ComputeRightGram(IndexType b, const MatrixClass *next = nullptr) const
     {
         const IndexType bonds = static_cast<IndexType>(lambdas.size());
+        if (!next && b + 1 < bonds)
+            next = &rightEnv[b + 1];
         const GammaType &gamma = gammas[b + 1];
         const IndexType L = gamma.dimension(0);
         MatrixClass env = MatrixClass::Zero(L, L);
         for (IndexType s = 0; s < 2; ++s)
         {
             const SliceMap m = Slice(gamma, s);
-            if (b + 1 == bonds || rightEnv[b + 1].size() == 0)
+            if (!next || next->size() == 0)
                 env.noalias() += m.conjugate() * m.transpose();
             else
             {
-                const MatrixClass weighted = m.conjugate() * rightEnv[b + 1];
+                const MatrixClass weighted = m.conjugate() * (*next);
                 env.noalias() += weighted * m.transpose();
             }
         }
@@ -2340,13 +2385,34 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         return rightEnv[bond].size() ? &rightEnv[bond] : nullptr;
     }
 
-    // rho(s, s') = sum conj(M_s'(l', r')) (G M_s H^T)(l', r'), with G and H the environments of the site.
+    // A rare positive population needs relative accuracy. Contract the two blocks into scratch
+    // matrices so this one query neither changes the tensors nor makes later reads use a cache.
+    Eigen::Matrix2cd DensityFromTensors(IndexType site) const
+    {
+        MatrixClass left, right;
+        for (IndexType b = 0; b < site; ++b)
+            left = ComputeLeftGram(b, &left);
+        for (IndexType b = static_cast<IndexType>(lambdas.size()) - 1; b >= site; --b)
+            right = ComputeRightGram(b, &right);
+        Eigen::Matrix2cd rho = ContractSiteDensity(site, &left, right.size() ? &right : nullptr);
+        const double norm = rho.trace().real();
+        if (norm > 0. && std::isfinite(norm))
+            rho /= norm;
+        return rho;
+    }
+
     Eigen::Matrix2cd SiteDensity(IndexType site)
     {
-        const GammaType &gamma = gammas[site];
         const IndexType bonds = static_cast<IndexType>(lambdas.size());
         const auto *left = gaugeMode && site > 0 ? DenseLeftEnvironment(site - 1) : nullptr;
         const auto *right = gaugeMode && site < bonds ? DenseRightEnvironment(site) : nullptr;
+        return ContractSiteDensity(site, left, right);
+    }
+
+    // rho(s, s') = sum conj(M_s'(l', r')) (G M_s H^T)(l', r'), with G and H the environments of the site.
+    Eigen::Matrix2cd ContractSiteDensity(IndexType site, const MatrixClass *left, const MatrixClass *right) const
+    {
+        const GammaType &gamma = gammas[site];
         Eigen::Matrix2cd rho;
         MatrixClass weighted, product;
         for (IndexType s = 0; s < 2; ++s)
@@ -2380,6 +2446,19 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             return 0.;
         const double scale = 1. / std::sqrt(std::numeric_limits<double>::epsilon());
         return (values.tail(values.size() - kept) * scale).squaredNorm();
+    }
+
+    // RequiredExteriorWeight is the discarded squared mass divided by epsilon. Accumulate
+    // the population below which that mass could exceed the relative accuracy of a density
+    // read. This is a threshold for recomputation only. No small outcome is rejected.
+    void RecordNumericalCut(double required)
+    {
+        weakBranchThreshold += required * (std::numeric_limits<double>::epsilon() / DensityRounding);
+    }
+
+    bool WeakPopulation(double p) const
+    {
+        return p > 0. && p < weakBranchThreshold;
     }
 
     // The smallest eigenvalue of G^(1/2) H^T G^(1/2) is at least the product of the
@@ -2799,8 +2878,12 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             if (applyUserCompression)
                 schmidtValuesDiscarded = true;
         }
-        else if (canonicalFormExact && NeedsExteriorRefresh(qubit1, qubit2, RequiredExteriorWeight(SvaluesFull, sz)))
-            canonicalFormExact = false;
+        else if (canonicalFormExact)
+        {
+            const double required = RequiredExteriorWeight(SvaluesFull, sz);
+            if (NeedsExteriorRefresh(qubit1, qubit2, required))
+                RecordNumericalCut(required);
+        }
 
         // Build the new lambda and both B tensors first, then commit them together (noexcept moves),
         // so an allocation failure cannot leave the lambda paired with the old tensors.
@@ -3044,13 +3127,15 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             zero.noalias() = left * slice(site, false);
             return ValidMeasurementProbability(weight(site, zero));
         };
-        // In gauge mode normalize the one branch by its own weight even when the Gram is implicit.
+        // A numerical cut can affect a weak branch. Use the row we already computed
+        // to normalize it directly, avoiding cancellation in 1 - prob0.
+        const bool weighOne = gaugeMode || weakBranchThreshold > 0.;
         const auto normalize = [&](size_t site, bool bit, double prob0, const Row &left, Row &next) {
             double probability = prob0;
             if (bit)
             {
                 next.noalias() = left * slice(site, true);
-                probability = gaugeMode && site < lambdas.size() ? weight(site, next) : 1. - prob0;
+                probability = weighOne && site < lambdas.size() ? weight(site, next) : 1. - prob0;
                 if (!(probability > 0.))
                     probability = 1. - prob0;
             }

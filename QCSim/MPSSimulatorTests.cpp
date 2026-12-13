@@ -2237,10 +2237,23 @@ static bool KrausGaugeModeRegressionTestMPS()
             if (persistent)
                 chain.ApplyKrausOperator({identity2}, .5, 0);
             chain.ApplyGate(gate);
+            Impl direct = chain;
+            direct.ApplyKrausOperator({one}, .5, site);
+            Close(direct.getRegisterStorage().squaredNorm(), 1., "MPS postselection needed a preliminary read");
+
             chain.PrepareSampling();
+            if (!persistent)
+            {
+                Close(chain.GetProbability(site), 1., "Wrong dominant population after a numerical MPS cut");
+                Close(chain.ExpectationValues({"IZIII"})[0], 1., "Wrong expectation after a numerical MPS cut");
+                Require(!chain.InGaugeMode(), "Roundoff alone made ordinary MPS reads build dense environments");
+            }
             const double p = std::norm(chain.getRegisterStorage()[6]);
             Require(p > 0. && std::abs(chain.GetProbability(site, false) / p - 1.) < 1E-12,
                     "A numerical rank cut left the wrong Gram on a weak MPS branch");
+            Require(std::abs(chain.LocalDensityMatrix(site)(1, 1).real() / p - 1.) < 1E-12,
+                    "A weak MPS population was lost in the local density");
+            Require(persistent || !chain.InGaugeMode(), "A rare MPS read switched subsequent sampling to dense blocks");
             chain.ApplyKrausOperator({one}, .5, site);
             Close(chain.getRegisterStorage().squaredNorm(), 1., "Postselection used a stale MPS Gram");
         };
@@ -2255,6 +2268,37 @@ static bool KrausGaugeModeRegressionTestMPS()
             checkWeakBranch(Gate(triple, 3, 2, 4), 1, false);
             checkWeakBranch(Gate(triple, 4, 2, 3), 1, false);
             checkWeakBranch(Gate(triple, 0, 1, 2), 2, true);
+
+            // No user limits. Preserve the weak-branch guard through live and saved clones,
+            // including a persistent step on a different site before the rare projection.
+            QC::TensorNetworks::MPSSimulator mps(5);
+            mps.ApplyGate(Gate(turn(1E-15), 1));
+            mps.ApplyGate(Gate(cnot, 2, 1));
+            mps.ApplyGate(Gate(controlled, 3, 2));
+            const double p = std::norm(mps.getRegisterStorage()[6]);
+            mps.SaveState();
+            auto copy = mps.Clone();
+            copy->ApplyGate(Gate(one, 1));
+            Close(copy->getRegisterStorage().squaredNorm(), 1., "Cloning lost the MPS filter guard");
+            copy->RestoreStateDestructive();
+            copy->ApplyKrausOperator({identity2}, .5, 4);
+            copy->ApplyKrausOperator({one}, .5, 1);
+            Close(copy->getRegisterStorage().squaredNorm(), 1., "Saved clone seeded stale MPS environments");
+            mps.Clear();
+            mps.RestoreState();
+            Require(p > 0. && std::abs(mps.GetProbability(1, false) / p - 1.) < 1E-12,
+                    "Restoring a weak MPS branch lost its relative accuracy");
+
+            // An actual user cut must still take precedence over a previous numerical cut.
+            Impl limited(5);
+            limited.ApplyGate(Gate(turn(1E-15), 1));
+            limited.ApplyGate(Gate(cnot, 2, 1));
+            limited.ApplyGate(Gate(controlled, 3, 2));
+            limited.setLimitBondDimension(1);
+            limited.ApplyGate(Gate(turn(.4), 3));
+            limited.ApplyGate(Gate(cnot, 4, 3));
+            (void)limited.GetProbability(2);
+            Require(limited.InGaugeMode(), "A numerical MPS cut masked a later bond limit");
         }
         {
             Impl chain(4);
