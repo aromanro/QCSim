@@ -374,6 +374,10 @@
     <ClInclude Include="QCSim\MPOSimulatorImpl.h" />
     <ClInclude Include="QCSim\MPOSimulatorInterface.h" />
     <ClInclude Include="QCSim\MPOSimulatorRegressionTests.h" />
+    <ClInclude Include="QCSim\MPSCompressionTests.h" />
+    <ClInclude Include="QCSim\MPSKrausBoundaryTests.h" />
+    <ClInclude Include="QCSim\MPSMeasurementTests.h" />
+    <ClInclude Include="QCSim\MPSPlacementTests.h" />
     <ClInclude Include="QCSim\MPSThreeSiteAuditTests.h" />
     <ClInclude Include="QCSim\MPSSimulator.h" />
     <ClInclude Include="QCSim\MPSSimulatorBase.h" />
@@ -459,7 +463,7 @@
     <PropertyGroup Condition="'$(_QCSimLapackFound)'=='true'">
       <_QCSimProbe>&quot;$(VC_ExecutablePath_x64_x64)\link.exe&quot; /nologo /machine:x64 /dll /noentry /noimplib /ignore:4001 /out:&quot;$(IntDir)qcsim-lapacke-probe.dll&quot; @(_QCSimLapackLibraries->'&quot;%(Identity)&quot;', ' ')</_QCSimProbe>
     </PropertyGroup>
-    <Exec Condition="'$(_QCSimLapackFound)'=='true'" Command="$(_QCSimProbe) /include:LAPACKE_zgesdd" IgnoreExitCode="true" IgnoreStandardErrorWarningFormat="true" StandardOutputImportance="low">
+    <Exec Condition="'$(_QCSimLapackFound)'=='true'" Command="$(_QCSimProbe) /include:LAPACKE_zgesdd /include:LAPACKE_zheevd /include:LAPACKE_zgeqrf /include:LAPACKE_zungqr" IgnoreExitCode="true" IgnoreStandardErrorWarningFormat="true" StandardOutputImportance="low">
       <Output TaskParameter="ExitCode" PropertyName="_QCSimSvdProbe" />
     </Exec>
     <PropertyGroup Condition="'$(_QCSimSvdProbe)'=='0'">
@@ -479,7 +483,7 @@
       </ClCompile>
       <Library Include="@(_QCSimLapackLibraries)" />
     </ItemGroup>
-    <Error Condition="'$(QCSIM_USE_LAPACKE)'=='ON' and '$(_QCSimLapackEnabled)'!='true'" Text="Cannot link LAPACKE_zgesdd. Set QCSIM_LAPACKE_ROOT, or QCSIM_LAPACKE_INCLUDE_DIR, QCSIM_LAPACKE_LIBRARY and any required QCSIM_LAPACK_LIBRARIES." />
+    <Error Condition="'$(QCSIM_USE_LAPACKE)'=='ON' and '$(_QCSimLapackEnabled)'!='true'" Text="Cannot link LAPACKE_zgesdd, LAPACKE_zheevd, LAPACKE_zgeqrf and LAPACKE_zungqr. Set QCSIM_LAPACKE_ROOT, or QCSIM_LAPACKE_INCLUDE_DIR, QCSIM_LAPACKE_LIBRARY and any required QCSIM_LAPACK_LIBRARIES." />
     <Message Importance="high" Condition="'$(_QCSimLapackEnabled)'=='true'" Text="QCSim tensor SVD: LAPACKE available ($(QCSIM_LAPACKE_LIBRARY)) with runtime selection by matrix size and threading." />
     <Message Importance="high" Condition="'$(_QCSimLapackEnabled)'!='true'" Text="QCSim tensor SVD uses Eigen." />
   </Target>

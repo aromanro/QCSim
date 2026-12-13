@@ -8,6 +8,8 @@
 #include "TensorSampling.h"
 #include "ThreeSiteTensor.h"
 
+#include <Eigen/Eigenvalues>
+
 #include <array>
 #include <iomanip>
 #include <memory>
@@ -126,8 +128,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         const IndexType first = chain.first, last = first + static_cast<IndexType>(chain.sites.size()) - 1;
         if (chain.sites.empty() || first < 0 || last >= static_cast<IndexType>(gammas.size()))
             throw std::invalid_argument("Qubit index out of bounds");
-        // The sweeps below work on the canonical path: explicit environments end here.
-        EnsureCanonical();
+        PrepareInterval(first, last);
         weakReads.Clear();
         for (IndexType site = first; site <= last; ++site)
         {
@@ -222,8 +223,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         if (u.isIdentity(0.))
             return;
 
-        // The sweeps below work on the canonical path: explicit environments end here.
-        EnsureCanonical();
+        PrepareInterval(first, last);
         weakReads.Clear();
         const MatrixClass difference = u - MatrixClass::Identity(2, 2);
         for (IndexType site = first; site <= last; ++site)
@@ -279,28 +279,13 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     }
 
     // A one- or two-qubit operator that is not unitary, as the one operator of a channel. One that leaves nothing of
-    // the state throws std::domain_error, and nothing was applied: the chain holds the state it held. The step may
-    // by then have started to keep environments for an operator the chain does not hold; the chain goes back to how
-    // it kept them, so that the gates after a refused filter go the way they went before it. (Copying the chain to
-    // restore it, as the three-qubit filters do, would cost every filter what a sweep costs.)
+    // the state throws std::domain_error and leaves the chain as it was, just like a refused channel.
     void ApplyFilter(const MatrixClass &matrix, size_t gateQubits, IndexType qubit, IndexType controllingQubit1)
     {
-        const bool wasGauge = gaugeMode, wasForReads = gaugeForReads;
-        try
-        {
-            if (gateQubits == 1)
-                ApplyKrausOperator({matrix}, 0., qubit);
-            else
-                ApplyKrausOperator({matrix}, 0., qubit, controllingQubit1);
-        }
-        catch (...)
-        {
-            if (gaugeMode && !wasGauge)
-                LeaveGaugeMode(); // entered for the operator: the tensors are those of the canonical path
-            else if (gaugeMode && wasForReads)
-                gaugeForReads = true; // the environments it had for reads are still those of its tensors
-            throw;
-        }
+        if (gateQubits == 1)
+            ApplyKrausOperator({matrix}, 0., qubit);
+        else
+            ApplyKrausOperator({matrix}, 0., qubit, controllingQubit1);
     }
 
     // Two- and three-qubit gates need to act on consecutive sites.
@@ -379,13 +364,9 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             ApplyGate(gate);
     }
 
-    // How a unitary three-qubit gate treats a chain whose canonical form earlier cuts have left
-    // approximate. By default it does what a two-qubit gate does: it weighs its two cuts by the lambda
-    // to its left and stays on the canonical path. With `enable` it first brings the environments of
-    // its three sites up to date by QR sweeps and keeps explicit environments afterwards: the cuts are
-    // then the optimal ones for the state as it is, at the price of those sweeps and of slower updates
-    // from there on. On an exact canonical form, and on a chain that already keeps environments, the
-    // two are the same.
+    // Both paths use the represented state's weights. By default the gate brings just its
+    // exteriors into canonical form. With refresh enabled it uses orthonormal exteriors
+    // and keeps explicit environments after a cut, as it does on a trajectory.
     void setThreeQubitEnvironmentRefresh(bool enable)
     {
         refreshThreeSiteEnvironments = enable;
@@ -407,18 +388,12 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             return; // nothing to trim against
         EnsureCanonical();
 
+        // Use the same contraction and split as an identity gate. A different
+        // summation order can break a Schmidt tie in the opposite direction.
+        const Gates::TwoQubitsGate<MatrixClass> identity(MatrixClass::Identity(4, 4));
         for (IndexType qubit1 = 0; qubit1 < static_cast<IndexType>(lambdas.size()); ++qubit1)
-        {
-            if (lambdas[qubit1].size() <= chi)
-                continue;
-
-            weakReads.Clear();
-            // contract the two neighbour sites (no gate is applied), then re-split with a truncated SVD
-            const Eigen::Tensor<std::complex<double>, 4> theta = ContractTwoQubits(qubit1);
-            const MatrixClass thetaMatrix = ReshapeTheta(theta);
-
-            DecomposeAndSetGammas(thetaMatrix, qubit1, qubit1 + 1);
-        }
+            if (lambdas[qubit1].size() > chi)
+                ApplyTwoQubitGate(identity, qubit1, qubit1 + 1, true);
     }
 
     void ReCanonicalize() override
@@ -481,13 +456,86 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             throw std::invalid_argument("Qubit index out of bounds");
 
         const double rndVal = 1. - uniformZeroOne(rng);
-        // On a chain that holds Kraus operators a measurement is one more of them: the channel of the two
-        // projectors, with the same rule for the draw (0 when the number drawn is below its probability). The site
-        // is split again where the projector left it (see RegaugeSite); nothing sweeps the chain.
-        if (gaugeMode && !gaugeForReads)
-            return ApplyKrausOperator({zeroProjection.getRawOperatorMatrix(), oneProjection.getRawOperatorMatrix()},
-                                      rndVal, qubit) == 1;
+        // After a cut or a Kraus step, use both exteriors for the draw and update
+        // the projected site locally. Further measurements reuse these environments.
+        if (!canonicalFormExact || (gaugeMode && !gaugeForReads))
+            return ApplyOneSiteChannel({zeroProjection.getRawOperatorMatrix(), oneProjection.getRawOperatorMatrix()},
+                                       rndVal, qubit) == 1;
 
+        return MeasureCanonicalQubit(qubit, rndVal, static_cast<IndexType>(lambdas.size()));
+    }
+
+    std::unordered_map<IndexType, bool> MeasureQubits(const std::set<IndexType> &qubits) override
+    {
+        if (qubits.empty())
+            return {};
+        if (*qubits.begin() < 0 || *qubits.rbegin() >= static_cast<IndexType>(gammas.size()))
+            throw std::invalid_argument("Qubit index out of bounds");
+
+        std::unordered_map<IndexType, bool> res;
+        auto it = qubits.begin();
+        // A cap lowered after preparation can affect even the skipped bonds.
+        // For a partial measurement also respect a threshold which already
+        // cuts a stored spectrum. A full measurement leaves no such bonds.
+        const auto wouldCut = [&](const LambdaType &spectrum) {
+            return ComputeCompressedRank(spectrum, spectrum.size(), truncationMode, singularValueThreshold) <
+                   spectrum.size();
+        };
+        if (qubits.size() > 1 && canonicalFormExact && !gaugeMode && (!limitSize || getMaxBondDimension() <= chi) &&
+            (qubits.size() == gammas.size() || !limitEntanglement || singularValueThreshold == 0. ||
+             std::none_of(lambdas.begin(), lambdas.end(), wouldCut)))
+        {
+            if (qubits.size() == gammas.size() && weakBranchThreshold == 0.)
+                return MeasureCanonicalRegister();
+            const auto last = --qubits.end();
+            while (it != last && canonicalFormExact)
+            {
+                const IndexType q = *it++;
+                res[q] = MeasureCanonicalQubit(q, 1. - uniformZeroOne(rng), *it);
+            }
+        }
+        // The last measurement restores all remaining weights. An earlier cut
+        // switches all subsequent draws to the same channel as a single call.
+        for (; it != qubits.end(); ++it)
+            res[*it] = MeasureQubit(*it);
+        return res;
+    }
+
+  private:
+    // A fully measured prefix has rank one. Contract its row into the next
+    // site and weigh both outcomes directly against the orthonormal suffix.
+    // Only the final scalar phase survives in the projected product state.
+    std::unordered_map<IndexType, bool> MeasureCanonicalRegister()
+    {
+        std::unordered_map<IndexType, bool> result;
+        result.reserve(gammas.size());
+        std::vector<bool> bits(gammas.size());
+        Eigen::RowVectorXcd prefix = Eigen::RowVectorXcd::Ones(1), branches;
+        for (IndexType q = 0; q < static_cast<IndexType>(gammas.size()); ++q)
+        {
+            const auto &site = gammas[q];
+            const IndexType rank = site.dimension(2);
+            branches.noalias() = prefix * Eigen::Map<const MatrixClass>(site.data(), site.dimension(0), 2 * rank);
+            // Columns interleave the physical index with the outgoing bond.
+            const Eigen::Map<const MatrixClass> pair(branches.data(), 2, rank);
+            const double zero = pair.row(0).squaredNorm(), one = pair.row(1).squaredNorm();
+            const double total = zero + one;
+            if (!(total > 0.) || !std::isfinite(total))
+                throw std::domain_error("MPS measurement has no finite nonzero norm");
+            const bool bit = !PickZeroMeasurement(1. - uniformZeroOne(rng), zero / total);
+            bits[q] = bit;
+            result.emplace(q, bit);
+            prefix = pair.row(bit) / std::sqrt(bit ? one : zero);
+        }
+        const bool discarded = schmidtValuesDiscarded;
+        setToBasisState(bits);
+        schmidtValuesDiscarded = discarded;
+        gammas.back()(0, bits.back(), 0) = prefix[0];
+        return result;
+    }
+
+    bool MeasureCanonicalQubit(IndexType qubit, double rndVal, IndexType next)
+    {
         const auto [zeroMeasured, probability] = DrawCanonicalMeasurement(qubit, rndVal);
         const auto &projection =
             zeroMeasured ? zeroProjection.getRawOperatorMatrix() : oneProjection.getRawOperatorMatrix();
@@ -497,10 +545,9 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         weakReads.Clear();
         ApplySingleQubitGate(projOp, qubit);
 
-        // propagate to the other qubits to the right and left until the end or there is no entanglement with the next
-        // one
-
-        for (IndexType q = qubit; q < static_cast<IndexType>(lambdas.size()); ++q)
+        // Propagate to the next requested site. If a split actually discards
+        // Schmidt values, finish the single-site sweep before changing paths.
+        for (IndexType q = qubit; q < static_cast<IndexType>(lambdas.size()) && (q < next || !canonicalFormExact); ++q)
         {
             if (lambdas[q].size() == 1)
                 break;
@@ -518,82 +565,12 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         return !zeroMeasured;
     }
 
-    std::unordered_map<IndexType, bool> MeasureQubits(const std::set<IndexType> &qubits) override
-    {
-        if (qubits.empty())
-            return {};
-
-        std::unordered_map<IndexType, bool> res;
-        if (qubits.size() == 1)
-        {
-            const IndexType qubit = *qubits.begin();
-            res[qubit] = MeasureQubit(qubit);
-            return res;
-        }
-        if (*qubits.cbegin() < 0 || *qubits.crbegin() >= static_cast<IndexType>(gammas.size()))
-            throw std::invalid_argument("Qubit index out of bounds");
-        // On a chain that holds Kraus operators, one by one, each as the channel of its projectors (see MeasureQubit).
-        if (gaugeMode && !gaugeForReads)
-        {
-            for (const auto qubit : qubits)
-                res[qubit] = MeasureQubit(qubit);
-            return res;
-        }
-
-        const auto lastIt = --qubits.end();
-
-        for (auto it = qubits.begin(); it != lastIt;)
-        {
-            const auto qubit = *it;
-            ++it;
-            const auto nextQubit = *it;
-
-            const double rndVal = 1. - uniformZeroOne(rng);
-            const auto [zeroMeasured, probability] = DrawCanonicalMeasurement(qubit, rndVal);
-
-            res[qubit] = !zeroMeasured;
-
-            const auto &projection =
-                zeroMeasured ? zeroProjection.getRawOperatorMatrix() : oneProjection.getRawOperatorMatrix();
-            MatrixClass projMat = projection / std::sqrt(probability);
-            const QC::Gates::SingleQubitGate projOp(std::move(projMat));
-
-            weakReads.Clear();
-            ApplySingleQubitGate(projOp, qubit);
-
-            for (IndexType q = qubit; q < nextQubit; ++q)
-            {
-                if (lambdas[q].size() == 1)
-                    break;
-                ApplyTwoQubitGate(projOp, q, q + 1, true);
-            }
-
-            for (IndexType q = qubit; q > 0; --q)
-            {
-                const IndexType q1 = q - 1;
-                if (lambdas[q1].size() == 1)
-                    break;
-                ApplyTwoQubitGate(projOp, q1, q, true);
-            }
-        }
-
-        const auto lastQubit = *lastIt;
-        res[lastQubit] = MeasureQubit(lastQubit);
-
-        return res;
-    }
-
+  public:
     // One-site operator products may be non-Hermitian, so the result is complex.
     // Only the affected physical interval is contracted.
     std::complex<double> ExpectationValue(const std::vector<Gates::AppliedGate<MatrixClass>> &gates) override
     {
-        if (gates.empty())
-            return 1.;
-        // The environments it needs, when the canonical form does not give them, are set up where the interval of
-        // the operators is known (see ExpectationValueImpl).
-        std::complex<double> result;
-        RunMaybeSingleThreaded(enableMultithreading, [&]() { result = ExpectationValueImpl(gates); });
-        return result;
+        return ExpectationValueImpl(gates, nullptr);
     }
 
     std::vector<std::complex<double>> ExpectationValues(const std::vector<std::string> &paulis) const
@@ -611,8 +588,13 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     {
         if (gammas.empty())
             return {};
-        const size_t nrQubits = gammas.size();
-        return MeasureNoCollapse(static_cast<IndexType>(nrQubits - 1));
+        std::unordered_map<IndexType, bool> result;
+        ForEachSampleUpTo(gammas.size(), 1, [&](const auto &bits) {
+            result.reserve(bits.size());
+            for (size_t q = 0; q < bits.size(); ++q)
+                result.emplace(static_cast<IndexType>(q), bits[q] != 0);
+        });
+        return result;
     }
 
     // Brings every right environment up to date, where the chain keeps or needs them, inside the threading guard:
@@ -635,11 +617,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
 
     std::unordered_map<IndexType, bool> MeasureNoCollapse(const std::set<IndexType> &qubits) override
     {
-        if (qubits.empty())
-            return {};
-        if (*qubits.cbegin() < 0 || *qubits.crbegin() >= static_cast<IndexType>(gammas.size()))
-            throw std::invalid_argument("Qubit index out of bounds");
-        return MeasureNoCollapse(*qubits.crbegin());
+        return SampleSubset(qubits, nullptr);
     }
 
     // The base class answers from the canonical form: the squared lambdas to the left of the site, orthonormal
@@ -745,6 +723,12 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         return rho;
     }
 
+    static void RequireKrausDraw(double random)
+    {
+        if (!(random >= 0. && random < 1.))
+            throw std::invalid_argument("A Kraus draw must be in [0, 1)");
+    }
+
     // One step of a trajectory through the channel rho -> sum_k E_k rho E_k^dagger on one site: applies one of the
     // 2x2 operators, chosen with the probability the state gives it, and renormalizes. `random` is uniform in
     // [0, 1). Trace preservation is not checked: the weights are taken relative to their sum. Returns the index of
@@ -757,6 +741,32 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     // weight found and the bound it fell below. This refuses, too, a branch that small which is exact.
     size_t ApplyKrausOperator(const std::vector<MatrixClass> &kraus, double random, IndexType qubit)
     {
+        RequireKrausDraw(random);
+        return ApplyOneSiteChannel(kraus, random, qubit);
+    }
+
+  private:
+    // Drawing can start an environment cache. Discard it on refusal so the next gate takes
+    // the original path. Existing read caches become persistent only after a successful draw.
+    // Only the rare recheck on a recanonicalized chain needs a tensor backup.
+    template <class Operation> void RunKrausStep(Operation &&operation)
+    {
+        const bool hadEnvironments = gaugeMode;
+        try
+        {
+            RunMaybeSingleThreaded(enableMultithreading, operation);
+        }
+        catch (...)
+        {
+            if (!hadEnvironments && gaugeMode)
+                LeaveGaugeMode();
+            throw;
+        }
+    }
+
+    // MeasureQubit draws 1 - uniformZeroOne(rng), so its internal draw may equal one.
+    size_t ApplyOneSiteChannel(const std::vector<MatrixClass> &kraus, double random, IndexType qubit)
+    {
         if (qubit < 0 || qubit >= static_cast<IndexType>(gammas.size()))
             throw std::invalid_argument("Qubit index out of bounds");
         if (kraus.empty())
@@ -766,11 +776,13 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                 throw std::invalid_argument("Matrix product state Kraus operators must be finite 2x2 matrices");
 
         size_t chosen = 0;
-        RunMaybeSingleThreaded(enableMultithreading, [&]() {
+        RunKrausStep([&]() {
             // A projector can amplify a numerical cut even when its weight is well resolved
-            // relative to its reach. Establish the full Grams before the first draw.
+            // relative to its reach. Establish the full Grams before the first draw. Use the
+            // unscaled weights: dividing the chosen operator by sqrt(weight) normalizes the
+            // resulting state and avoids rescaling a site before the draw can be refused.
             if (!gaugeMode && !CanReuseCanonicalGrams())
-                EnterGaugeModeNormalized(qubit);
+                EnterGaugeMode();
             const Eigen::Matrix2cd rho = SiteDensity(qubit);
             // Stack storage for the usual few operators: the weight of each, and its reach when it is in doubt.
             double fewWeights[16], fewReaches[16];
@@ -813,25 +825,27 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                 // sums of squares of the tensor of the site (see CanonicalSiteWeight); they are all read there
                 // before anything is drawn, so that a weight that is there is found whatever the rounding made of
                 // it, and one that is not there is not drawn.
-                RestoreCanonicalForm(false);
-                total = 0.;
-                double largest = 0., cutoffOfLargest = 0.;
-                for (size_t k = 0; k < kraus.size(); ++k)
-                {
-                    double reach = 0.;
-                    const double weight = CanonicalSiteWeight(qubit, kraus[k], reach);
-                    const double cutoff = AmplitudeRounding * AmplitudeRounding * reach;
-                    if (weight > largest)
+                WithRollback([&]() {
+                    RestoreCanonicalForm(false);
+                    total = 0.;
+                    double largest = 0., cutoffOfLargest = 0.;
+                    for (size_t k = 0; k < kraus.size(); ++k)
                     {
-                        largest = weight;
-                        cutoffOfLargest = cutoff;
+                        double reach = 0.;
+                        const double weight = CanonicalSiteWeight(qubit, kraus[k], reach);
+                        const double cutoff = AmplitudeRounding * AmplitudeRounding * reach;
+                        if (weight > largest)
+                        {
+                            largest = weight;
+                            cutoffOfLargest = cutoff;
+                        }
+                        weights[k] = weight >= cutoff ? weight : 0.;
+                        total += weights[k];
                     }
-                    weights[k] = weight >= cutoff ? weight : 0.;
-                    total += weights[k];
-                }
-                if (!std::isfinite(total) || total <= 0.)
-                    ThrowNoProbability(largest, cutoffOfLargest);
-                DrawOperator(weights, kraus.size(), total, 0., random, chosen);
+                    if (!std::isfinite(total) || total <= 0.)
+                        ThrowNoProbability(largest, cutoffOfLargest);
+                    DrawOperator(weights, kraus.size(), total, 0., random, chosen);
+                });
                 canonical = true;
             }
 
@@ -871,6 +885,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         return chosen;
     }
 
+  public:
     // The operators of a two-qubit channel: at least one, each a finite 4x4 matrix. The wrapper asks before it brings
     // the two qubits together, so that operators refused for what they are leave the chain as it was.
     static void RequireTwoQubitKrausOperators(const std::vector<MatrixClass> &kraus)
@@ -922,6 +937,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             throw std::invalid_argument("Qubit index out of bounds");
         if (std::abs(qubit - controllingQubit1) != 1)
             throw std::invalid_argument("Two-qubit Kraus operators need to act on adjacent qubits");
+        RequireKrausDraw(random);
         RequireTwoQubitKrausOperators(kraus);
 
         const IndexType qubit1 = std::min(qubit, controllingQubit1), qubit2 = qubit1 + 1;
@@ -930,11 +946,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         size_t chosen = 0;
         double weight = 0.;
         bool decomposed = false, projects = false;
-        RunMaybeSingleThreaded(enableMultithreading, [&]() {
-            // The environments are taken from the canonical form the first time, before the sites change. Those
-            // kept for reads serve as well: from here on the chain holds a Kraus operator.
+        RunKrausStep([&]() {
             EnterGaugeMode();
-            gaugeForReads = false;
             const IndexType bonds = static_cast<IndexType>(lambdas.size());
             // theta(j * szl + l, k * szr + r), with j and k the states of the left and of the right site
             const MatrixClass theta = ReshapeTheta(ContractTwoQubits(qubit1));
@@ -1009,67 +1022,69 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                 // restored and every weight read there, as a sum of squares of what the operator leaves of the
                 // two-site tensor, before anything is drawn. The operator drawn is applied as it is, and the
                 // canonical decomposition normalizes by the singular values of what it left.
-                RestoreCanonicalForm(false);
-                const MatrixClass exact = ReshapeTheta(ContractTwoQubits(qubit1));
-                const IndexType exactL = exact.rows() / 2, exactR = exact.cols() / 2;
-                const auto exactRow = [&](int index) { return (reversed ? index % 2 : index / 2) * exactL; };
-                const auto exactCol = [&](int index) { return (reversed ? index / 2 : index % 2) * exactR; };
-                // The squared norm of a matrix of the shape of theta, its rows weighed by the left lambdas.
-                const auto squaredNorm = [&](const MatrixClass &matrix) {
-                    double sum = 0.;
-                    for (IndexType j = 0; j < 2; ++j)
-                        for (IndexType l = 0; l < exactL; ++l)
-                        {
-                            const double lambda = qubit1 == 0 ? 1. : lambdas[qubit1 - 1][l];
-                            sum += lambda * lambda * matrix.row(j * exactL + l).squaredNorm();
-                        }
-                    return sum;
-                };
-                const auto applyTo = [&](const Eigen::Matrix4cd &op) {
-                    MatrixClass applied = MatrixClass::Zero(exact.rows(), exact.cols());
+                WithRollback([&]() {
+                    RestoreCanonicalForm(false);
+                    const MatrixClass exact = ReshapeTheta(ContractTwoQubits(qubit1));
+                    const IndexType exactL = exact.rows() / 2, exactR = exact.cols() / 2;
+                    const auto exactRow = [&](int index) { return (reversed ? index % 2 : index / 2) * exactL; };
+                    const auto exactCol = [&](int index) { return (reversed ? index / 2 : index % 2) * exactR; };
+                    // The squared norm of a matrix of the shape of theta, its rows weighed by the left lambdas.
+                    const auto squaredNorm = [&](const MatrixClass &matrix) {
+                        double sum = 0.;
+                        for (IndexType j = 0; j < 2; ++j)
+                            for (IndexType l = 0; l < exactL; ++l)
+                            {
+                                const double lambda = qubit1 == 0 ? 1. : lambdas[qubit1 - 1][l];
+                                sum += lambda * lambda * matrix.row(j * exactL + l).squaredNorm();
+                            }
+                        return sum;
+                    };
+                    const auto applyTo = [&](const Eigen::Matrix4cd &op) {
+                        MatrixClass applied = MatrixClass::Zero(exact.rows(), exact.cols());
+                        for (int a = 0; a < 4; ++a)
+                            for (int b = 0; b < 4; ++b)
+                                if (op(a, b) != std::complex<double>{})
+                                    applied.block(exactRow(a), exactCol(a), exactL, exactR) +=
+                                        op(a, b) * exact.block(exactRow(b), exactCol(b), exactL, exactR);
+                        return applied;
+                    };
+                    double populations[4];
                     for (int a = 0; a < 4; ++a)
-                        for (int b = 0; b < 4; ++b)
-                            if (op(a, b) != std::complex<double>{})
-                                applied.block(exactRow(a), exactCol(a), exactL, exactR) +=
-                                    op(a, b) * exact.block(exactRow(b), exactCol(b), exactL, exactR);
-                    return applied;
-                };
-                double populations[4];
-                for (int a = 0; a < 4; ++a)
-                {
-                    MatrixClass part = MatrixClass::Zero(exact.rows(), exact.cols());
-                    part.block(exactRow(a), exactCol(a), exactL, exactR) =
-                        exact.block(exactRow(a), exactCol(a), exactL, exactR);
-                    populations[a] = squaredNorm(part);
-                }
-                total = 0.;
-                double largest = 0., cutoffOfLargest = 0.;
-                for (size_t k = 0; k < kraus.size(); ++k)
-                {
-                    const Eigen::Matrix4cd e = kraus[k];
-                    double reach = 0.;
-                    for (int a = 0; a < 4; ++a)
-                        reach += e.col(a).squaredNorm() * populations[a];
-                    reach *= 4.;
-                    const double w = squaredNorm(applyTo(e));
-                    const double cutoff = AmplitudeRounding * AmplitudeRounding * reach;
-                    if (w > largest)
                     {
-                        largest = w;
-                        cutoffOfLargest = cutoff;
+                        MatrixClass part = MatrixClass::Zero(exact.rows(), exact.cols());
+                        part.block(exactRow(a), exactCol(a), exactL, exactR) =
+                            exact.block(exactRow(a), exactCol(a), exactL, exactR);
+                        populations[a] = squaredNorm(part);
                     }
-                    weights[k] = w >= cutoff ? w : 0.;
-                    total += weights[k];
-                }
-                if (!std::isfinite(total) || total <= 0.)
-                    ThrowNoProbability(largest, cutoffOfLargest);
-                DrawOperator(weights.data(), kraus.size(), total, 0., random, chosen);
-                const Eigen::Matrix4cd drawn = kraus[chosen] / std::sqrt(weights[chosen]);
-                DecomposeAndSetGammasImpl(applyTo(drawn), qubit1, qubit2, true);
-                // What was a small part of the state may now be most of it, and the lambdas knew it only to the
-                // rounding of the largest: the form is rebuilt once more, which normalizes from the tensors.
-                RestoreCanonicalForm(false);
-                decomposed = true;
+                    total = 0.;
+                    double largest = 0., cutoffOfLargest = 0.;
+                    for (size_t k = 0; k < kraus.size(); ++k)
+                    {
+                        const Eigen::Matrix4cd e = kraus[k];
+                        double reach = 0.;
+                        for (int a = 0; a < 4; ++a)
+                            reach += e.col(a).squaredNorm() * populations[a];
+                        reach *= 4.;
+                        const double w = squaredNorm(applyTo(e));
+                        const double cutoff = AmplitudeRounding * AmplitudeRounding * reach;
+                        if (w > largest)
+                        {
+                            largest = w;
+                            cutoffOfLargest = cutoff;
+                        }
+                        weights[k] = w >= cutoff ? w : 0.;
+                        total += weights[k];
+                    }
+                    if (!std::isfinite(total) || total <= 0.)
+                        ThrowNoProbability(largest, cutoffOfLargest);
+                    DrawOperator(weights.data(), kraus.size(), total, 0., random, chosen);
+                    const Eigen::Matrix4cd drawn = kraus[chosen] / std::sqrt(weights[chosen]);
+                    DecomposeAndSetGammasImpl(applyTo(drawn), qubit1, qubit2, true);
+                    // What was a small part of the state may now be most of it, and the lambdas knew it only to the
+                    // rounding of the largest: the form is rebuilt once more, which normalizes from the tensors.
+                    RestoreCanonicalForm(false);
+                    decomposed = true;
+                });
                 return;
             }
             weight = weights[chosen];
@@ -1081,6 +1096,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                     if (op(a, b) != std::complex<double>{})
                         applied.block(row(a), col(a), szl, szr) += op(a, b) * theta.block(row(b), col(b), szl, szr);
             decomposed = DecomposeWithEnvironments(applied, qubit1, qubit2, (op.adjoint() * op).isIdentity(1e-10));
+            gaugeForReads = false;
             projects = ProjectionLike(Eigen::Matrix4cd(kraus[chosen]));
         });
         if (!decomposed)
@@ -1100,6 +1116,20 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     bool InGaugeMode() const
     {
         return gaugeMode;
+    }
+
+    // Contract the actual tensors, including any scale error. This diagnostic
+    // neither trusts nor updates environments and needs only one running Gram.
+    double SquaredNorm() const
+    {
+        if (gammas.empty())
+            return 0.; // Matches the amplitude and ProjectOnZero for an empty snapshot.
+        MatrixClass gram;
+        RunMaybeSingleThreaded(enableMultithreading, [&]() {
+            for (IndexType site = 0; site < static_cast<IndexType>(gammas.size()); ++site)
+                gram = ComputeLeftGram(site, &gram);
+        });
+        return gram(0, 0).real();
     }
 
     // Computes <0|Psi> by contracting the current MPS chain with the zero state
@@ -1177,31 +1207,44 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         return ApplyTwoQubitGate(gate, first, second);
     }
 
-    std::complex<double> ExpectationValueImpl(const std::vector<Gates::AppliedGate<MatrixClass>> &gates)
+    // Translate indices in place while finding the interval, without copying every operator matrix.
+    std::complex<double> ExpectationValueImpl(const std::vector<Gates::AppliedGate<MatrixClass>> &gates,
+                                              const std::vector<IndexType> *placement)
     {
         if (gates.empty())
             return 1.;
+        const auto site = [&](size_t q) { return placement ? (*placement)[q] : static_cast<IndexType>(q); };
         IndexType first = static_cast<IndexType>(gammas.size()), last = 0;
         for (const auto &gate : gates)
         {
-            const IndexType q = gate.getQubit1();
-            if (q < 0 || q >= static_cast<IndexType>(gammas.size()))
+            if (gate.getQubit1() >= gammas.size())
                 throw std::invalid_argument("Qubit index out of bounds");
+            if (!gate.hasOperatorMatrix())
+                throw std::invalid_argument("MPS expectations require dense one-qubit operators");
+            const auto &matrix = gate.getRawOperatorMatrix();
+            RequireGateMatrixSize(matrix, 1);
+            if (!matrix.allFinite())
+                throw std::invalid_argument("Observable matrix contains a non-finite value");
+            const IndexType q = site(gate.getQubit1());
             first = std::min(first, q);
             last = std::max(last, q);
         }
-        EnvironmentsForRead(first);
-        std::vector<Eigen::Matrix2cd> operators(last - first + 1, Eigen::Matrix2cd::Identity());
-        // Repeated operators at a site retain the caller's application order.
-        for (const auto &gate : gates)
-        {
-            auto &op = operators[gate.getQubit1() - first];
-            op = gate.getRawOperatorMatrix() * op;
-        }
-        ExpectationWorkspace workspace;
-        for (IndexType q = first; q < last; ++q)
-            ContractExpectationSite(q, operators[q - first], q == first, false, workspace);
-        return ContractExpectationSite(last, operators[last - first], last == first, true, workspace);
+        std::complex<double> result;
+        RunMaybeSingleThreaded(enableMultithreading, [&]() {
+            EnvironmentsForRead(first);
+            std::vector<Eigen::Matrix2cd> operators(last - first + 1, Eigen::Matrix2cd::Identity());
+            // Repeated operators at a site retain the caller's application order.
+            for (const auto &gate : gates)
+            {
+                auto &op = operators[site(gate.getQubit1()) - first];
+                op = gate.getRawOperatorMatrix() * op;
+            }
+            ExpectationWorkspace workspace;
+            for (IndexType q = first; q < last; ++q)
+                ContractExpectationSite(q, operators[q - first], q == first, false, workspace);
+            result = ContractExpectationSite(last, operators[last - first], last == first, true, workspace);
+        });
+        return result;
     }
 
     std::vector<std::complex<double>> ExpectationValuesImpl(const std::vector<std::string> &paulis) const
@@ -1573,14 +1616,33 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     // The two physical slices occupy consecutive groups of rows. If one is absent, factor only the
     // other and embed Q back into its original rows. A full QR can introduce rounding noise or complete
     // a rank-deficient basis in the absent slice. Clearing that part of Q afterwards would lose orthogonality.
-    template <class Derived>
-    static MatrixClass SiteQR(const Eigen::MatrixBase<Derived> &matrix, MatrixClass &triangular)
+    template <class Derived> MatrixClass SiteQR(const Eigen::MatrixBase<Derived> &matrix, MatrixClass &triangular) const
     {
         const IndexType half = matrix.rows() / 2;
         const bool zero = EmptyPhysicalSlice(matrix.topRows(half)), one = EmptyPhysicalSlice(matrix.bottomRows(half));
         const IndexType rows = zero != one ? half : matrix.rows();
         const IndexType start = zero && !one ? half : 0;
         const IndexType rank = std::min(matrix.cols(), rows);
+#ifdef QCSIM_USE_LAPACKE
+        // The usual transfer is tall and needs all its columns. Reuse the
+        // factorization buffer for Q and the same worker policy as the SVD.
+        // Leave exact support handling and wide matrices to the thin QR below.
+        if (rank >= 16 && rank == matrix.cols() && rows == matrix.rows() &&
+            rows <= std::numeric_limits<lapack_int>::max() && TensorBondSVD::UseLapack(matrix, enableMultithreading))
+        {
+            MatrixClass Q = matrix;
+            Eigen::VectorXcd tau(rank);
+            const auto m = static_cast<lapack_int>(rows), n = static_cast<lapack_int>(rank);
+            auto *data = reinterpret_cast<lapack_complex_double *>(Q.data());
+            auto *factors = reinterpret_cast<lapack_complex_double *>(tau.data());
+            if (LAPACKE_zgeqrf(LAPACK_COL_MAJOR, m, n, data, m, factors) == 0)
+            {
+                triangular = Q.topRows(rank).template triangularView<Eigen::Upper>();
+                if (LAPACKE_zungqr(LAPACK_COL_MAJOR, m, n, n, data, m, factors) == 0)
+                    return Q;
+            }
+        }
+#endif
         Eigen::HouseholderQR<MatrixClass> qr(matrix.middleRows(start, rows));
         triangular = qr.matrixQR().topRows(rank).template triangularView<Eigen::Upper>();
         if (rows == matrix.rows())
@@ -1609,9 +1671,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         const GammaType &previous = gammas[site - 1];
         const IndexType previousL = previous.dimension(0);
         const Eigen::Map<const MatrixClass> previousMatrix(previous.data(), 2 * previousL, L);
-        const MatrixClass left = previousMatrix * triangular.adjoint();
         GammaType newLeft(previousL, 2, rank);
-        std::copy(left.data(), left.data() + left.size(), newLeft.data());
+        Eigen::Map<MatrixClass>(newLeft.data(), 2 * previousL, rank).noalias() = previousMatrix * triangular.adjoint();
         GammaType newRight(rank, 2, R);
         for (IndexType physical = 0; physical < 2; ++physical)
             for (IndexType r = 0; r < R; ++r)
@@ -1635,9 +1696,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         return ClampProbability(std::clamp(probability, 0., 1.));
     }
 
-    // Only what is already known goes into the message: the probability, the truncation settings, the bond
-    // dimensions and whether anything was truncated. The canonical form is exact when a probability is taken (see
-    // EnsureCanonical), so a value out of range means that the state itself is off its norm.
+    // Report the probability and active limits without triggering another contraction.
     void ReportInvalidProbability(double probability) const
     {
         std::ostringstream message;
@@ -1647,9 +1706,6 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             message << " (above 1 by " << probability - 1. << "). ";
         else
             message << " (below 0 by " << -probability << "). ";
-        // A truncation alone no longer gives this: the form is rebuilt, and the state normalized, before a read that
-        // follows one. What was truncated is still said, as it tells how approximate the state is.
-        message << "The state is off its norm, as after a gate that is not unitary. Truncation is not the cause: ";
         if (schmidtValuesDiscarded)
         {
             message << "Schmidt values have been discarded (";
@@ -1659,7 +1715,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                 message << "singular value threshold " << singularValueThreshold
                         << (truncationMode == TruncationMode::RelativeToMax ? " relative to the largest, "
                                                                             : " of discarded weight, ");
-            message << "largest bond " << getMaxBondDimension() << "), but the canonical form was rebuilt after that.";
+            message << "largest bond " << getMaxBondDimension() << ").";
         }
         else
             message << "no Schmidt value has been discarded (largest bond " << getMaxBondDimension() << ").";
@@ -1707,52 +1763,47 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         return rndVal < prob0;
     }
 
-    static void SwapTheta(Eigen::Tensor<std::complex<double>, 4> &theta)
+    // Contract the two B tensors as a single (2L x M) (M x 2R) product. Each
+    // pair of physical bits selects an L x R block. Pack the output directly
+    // for the Hastings split, copying blocks for permutations such as SWAP and CNOT.
+    MatrixClass ConstructTheta(const GateClass &gate, IndexType first, bool skip, bool swap, bool reversed) const
     {
-        for (IndexType j = 0; j < theta.dimension(3); ++j)
-            for (IndexType i = 0; i < theta.dimension(0); ++i)
-                std::swap(theta(i, 0, 1, j), theta(i, 1, 0, j));
-    }
-
-    MatrixClass ConstructTheta(const GateClass &gate, IndexType qubit1, bool dontApplyGate, bool isSwapGate,
-                               bool reversed)
-    {
-        MatrixClass thetaMatrix;
-
-        // TODO: optimize for some gates? The most important would be the swap gate, as it's applied a lot to move
-        // qubits near each other before applying other two qubit gates something like:
-        if (dontApplyGate || isSwapGate)
+        const auto &a = gammas[first], &b = gammas[first + 1];
+        const IndexType L = a.dimension(0), M = a.dimension(2), R = b.dimension(2);
+        const MatrixClass pair =
+            Eigen::Map<const MatrixClass>(a.data(), 2 * L, M) * Eigen::Map<const MatrixClass>(b.data(), M, 2 * R);
+        MatrixClass theta(2 * L, 2 * R);
+        const auto &op = gate.getRawOperatorMatrix();
+        const auto index = [&](int bits) { return reversed ? ((bits & 1) << 1) + (bits >> 1) : bits; };
+        for (int out = 0; out < 4; ++out)
         {
-            Eigen::Tensor<std::complex<double>, 4> theta = ContractTwoQubits(qubit1);
-            // eiter apply the swap gate, optimized
-            // or this case is for dealing with entanglement with the qubits entangled with a measured one
-            // see 'Measure' function for details
-
-            // NOTE: with proper data structures this could be way more optimized
-            // instead of those generic eigen tensors for example, a more optimized tensor for this would hold Eigen
-            // matrices inside and the physical indices would select among them that way swapping will reduce to
-            // swapping pointers, it would be very fast but I'm lazy so I use the generic implementation
-
-            // qiskit aer does it, though
-
-            // it's less important than it appears, because usually SVD will take the most time (unless severely limited
-            // or having some particularly easy circuits)
-
-            if (isSwapGate)
-                SwapTheta(theta);
-
-            thetaMatrix = ReshapeTheta(theta);
+            auto block = theta.block((out >> 1) * L, (out & 1) * R, L, R);
+            const auto input = [&](int bits) {
+                return SliceMap(pair.data() + (bits >> 1) * L + (bits & 1) * 2 * L, L, R, Eigen::OuterStride<>(4 * L));
+            };
+            if (skip || swap)
+            {
+                block = input(swap ? (out >> 1) + ((out & 1) << 1) : out);
+                continue;
+            }
+            bool empty = true;
+            for (int in = 0; in < 4; ++in)
+            {
+                const auto value = op(index(out), index(in));
+                if (value == std::complex<double>{})
+                    continue;
+                if (!empty)
+                    block += value * input(in);
+                else if (value == 1.)
+                    block = input(in);
+                else
+                    block = value * input(in);
+                empty = false;
+            }
+            if (empty)
+                block.setZero();
         }
-        else
-        {
-            const Eigen::TensorFixedSize<std::complex<double>, Eigen::Sizes<2, 2, 2, 2>> U =
-                GetTwoQubitsGateTensor(gate, reversed);
-            const Eigen::Tensor<std::complex<double>, 4> thetabar = ConstructThetaBar(qubit1, U);
-
-            thetaMatrix = ReshapeThetaBar(thetabar);
-        }
-
-        return thetaMatrix;
+        return theta;
     }
 
     // The solver owns the spectrum and usually V until the next split. Only an exactly absent
@@ -1796,7 +1847,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         };
         const IndexType second = interleaved ? 1 : R;
         const bool absent0 = EmptyPhysicalSlice(slice(theta, 0)), absent1 = EmptyPhysicalSlice(slice(theta, second));
-        if (absent0 == absent1) // Both present, or a zero block carried through a route until refusal.
+        if (absent0 == absent1)
             return ComputeSplitSVD(weighted);
 
         const IndexType start = absent0 ? second : 0;
@@ -1840,9 +1891,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             weighted = ThreeSite::Weighted(*unweighted, leftLambda, leftDimension);
         MatrixClass expandedV;
         const auto [V, values, rank] = SplitWithSupport(theta, leftLambda ? weighted : *unweighted, expandedV, true);
-        IndexType kept =
-            limitEntanglement ? ComputeCompressedRank(values, rank, truncationMode, singularValueThreshold) : rank;
-        kept = std::max<IndexType>(1, limitSize ? std::min(chi, kept) : kept);
+        const IndexType kept = KeptBondDimension(values, rank, true);
         ThreeSite::Split result;
         result.lambda = values.head(kept);
         const double norm = result.lambda.stableNorm();
@@ -1868,15 +1917,109 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         const auto &next = gammas[site + 1];
         const IndexType nextR = next.dimension(2);
         const Eigen::Map<const MatrixClass> nextMatrix(next.data(), R, 2 * nextR);
-        const MatrixClass right = transfer * nextMatrix;
         GammaType newLeft(L, 2, rank), newRight(rank, 2, nextR);
         std::copy(Q.data(), Q.data() + Q.size(), newLeft.data());
-        std::copy(right.data(), right.data() + right.size(), newRight.data());
+        Eigen::Map<MatrixClass>(newRight.data(), rank, 2 * nextR).noalias() = transfer * nextMatrix;
         LambdaType placeholder = LambdaType::Ones(rank);
         gammas[site] = std::move(newLeft);
         gammas[site + 1] = std::move(newRight);
         lambdas[site] = std::move(placeholder);
         bondDimensions.Update(site, rank);
+    }
+
+    // Advance a diagonal left Gram across a skipped site without splitting the next bond
+    // under user limits. If diag(lambda) B = U S V*, store B V and pass V* to the next
+    // site. The new Gram is S^2. Keep the entire thin basis, including weak directions.
+    void AdvanceLeftSpectrum(IndexType site)
+    {
+        const auto &gamma = gammas[site];
+        const IndexType L = gamma.dimension(0), R = gamma.dimension(2);
+        const Eigen::Map<const MatrixClass> B(gamma.data(), 2 * L, R);
+        MatrixClass weighted(2 * L, R);
+        const auto &scale = lambdas[site - 1];
+        for (IndexType s = 0; s < 2; ++s)
+            weighted.middleRows(s * L, L) = scale.asDiagonal() * B.middleRows(s * L, L);
+        const auto factors = ComputeSplitSVD(weighted);
+        const auto &V = factors.V;
+        const auto &values = factors.values;
+        const IndexType kept = values.size();
+        const auto &next = gammas[site + 1];
+        const IndexType nextR = next.dimension(2);
+        GammaType left(L, 2, kept), right(kept, 2, nextR);
+        Eigen::Map<MatrixClass>(left.data(), 2 * L, kept).noalias() = B * V;
+        Eigen::Map<MatrixClass>(right.data(), kept, 2 * nextR).noalias() =
+            V.adjoint() * Eigen::Map<const MatrixClass>(next.data(), R, 2 * nextR);
+        gammas[site] = std::move(left);
+        gammas[site + 1] = std::move(right);
+        lambdas[site] = values;
+        bondDimensions.Update(site, kept);
+    }
+
+    // At the last split, with an isometry to its left, B already has orthogonal
+    // columns of lengths lambda. The QR transfer is diagonal. Use it directly
+    // only when the inverse scale is bounded by 100. Weak directions always
+    // take the Householder path, which never divides by a small Schmidt value.
+    bool TransferCenter(IndexType site)
+    {
+        auto &scale = lambdas[site];
+        const IndexType rank = scale.size();
+        if (rank < 16 || !(scale.minCoeff() >= .01))
+            return false;
+        auto &a = gammas[site], &b = gammas[site + 1];
+        Eigen::Map<MatrixClass> left(a.data(), 2 * a.dimension(0), rank);
+        Eigen::Map<MatrixClass> right(b.data(), rank, 2 * b.dimension(2));
+        for (IndexType j = 0; j < rank; ++j)
+            left.col(j) *= 1. / scale[j];
+        right.array().colwise() *= scale.array();
+        scale.setOnes();
+        return true;
+    }
+
+    // After a cut, left Grams through canonicalBond are diagonal with the stored
+    // weights, and right blocks starting after it are isometries. Adjacent steps in
+    // either direction already have both exteriors. Move only across skipped sites,
+    // before constructing theta since the virtual bases at its edges can change.
+    bool PrepareInterval(IndexType first, IndexType last)
+    {
+        EnsureCanonical();
+        if (canonicalFormExact || (canonicalBond + 1 >= first && canonicalBond <= last))
+            return false;
+        if (activeRollback.tensors)
+            activeRollback.tensors->SaveRest(*this);
+        RunMaybeSingleThreaded(enableMultithreading, [&]() {
+            // QR is cheaper than an SVD when the preceding left block is
+            // already orthonormal. Look back at most as far as the gap, so
+            // a local update never triggers a sweep from a distant edge.
+            if (canonicalBond + 1 < first)
+            {
+                IndexType start = canonicalBond + 1;
+                const IndexType stop = std::max<IndexType>(0, canonicalBond - (first - canonicalBond - 1));
+                while (start > stop && !lambdas[start - 1].isOnes(0.))
+                    --start;
+                if (start == 0 || lambdas[start - 1].isOnes(0.))
+                {
+                    for (IndexType site = start; site < first; ++site)
+                    {
+                        if (gammas[site].dimension(0) == 1 && gammas[site].dimension(2) == 1)
+                            lambdas[site][0] = 1.;
+                        else if (site != canonicalBond || !TransferCenter(site))
+                            LeftCanonicalizeSite(site);
+                    }
+                    canonicalBond = first - 1;
+                }
+            }
+            while (canonicalBond + 1 < first)
+            {
+                AdvanceLeftSpectrum(canonicalBond + 1);
+                ++canonicalBond;
+            }
+            while (canonicalBond > last)
+            {
+                RightCanonicalizeSite(canonicalBond);
+                --canonicalBond;
+            }
+        });
+        return true;
     }
 
     template <class T> struct SavedRange
@@ -1965,6 +2108,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         const auto previousLeftValid = leftValid, previousRightValid = rightValid;
         const bool previousGauge = gaugeMode, previousReads = gaugeForReads;
         const bool previousCanonical = canonicalFormExact, previousDiscarded = schmidtValuesDiscarded;
+        const auto previousCenter = canonicalBond;
         const double previousWeakThreshold = weakBranchThreshold;
         activeRollback.tensors = &saved;
         try
@@ -1984,6 +2128,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             gaugeMode = previousGauge;
             gaugeForReads = previousReads;
             canonicalFormExact = previousCanonical;
+            canonicalBond = previousCenter;
             schmidtValuesDiscarded = previousDiscarded;
             weakBranchThreshold = previousWeakThreshold;
             bondDimensions.Refresh(lambdas);
@@ -2009,16 +2154,12 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         // unless this update is asked to refresh its own (see below).
         if (gaugeForReads && unitary && !refreshThreeSiteEnvironments)
             LeaveGaugeMode();
-        // A unitary gate on a chain that is on its canonical path weighs the cuts by
-        // the left lambda, as a two-qubit gate does. After earlier truncations those
-        // weights are approximate; refreshThreeSiteEnvironments then asks for current
-        // environments instead: QR transfers their weight into this interval without
-        // inverse Schmidt values or global SVDs, and the chain keeps explicit
-        // environments from there on. A chain that already keeps them (after a Kraus
-        // operator) always takes that path, and so do filters: normalizing a very
-        // rare outcome must not amplify the left B tensor by inverse tiny weights.
+        // A trajectory or filter needs orthonormal exteriors. For ordinary gates it
+        // suffices to restore the left spectrum and the right isometry at this block.
         const bool canonicalWeights =
             !gaugeMode && unitary && (CanReuseCanonicalGrams() || !refreshThreeSiteEnvironments);
+        if (canonicalWeights)
+            PrepareInterval(first, first + 2);
         RunMaybeSingleThreaded(enableMultithreading, [&]() {
             if (!canonicalWeights)
             {
@@ -2102,9 +2243,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             }
             else if (canonicalWeights && refresh)
                 RecordNumericalCut(lastRequired + leftRequired);
-            // With canonical weights the chain stays on its canonical path, exact or (after a
-            // cut) approximate like after a two-qubit gate, unless a cut is to be followed by
-            // explicit environments: the form was exact until this update then.
+            if (canonicalWeights && !canonicalFormExact)
+                canonicalBond = first;
             if (!canonicalWeights || (refresh && refreshThreeSiteEnvironments))
             {
                 // On first entry both unchanged exteriors already have implicit canonical Grams.
@@ -2151,19 +2291,42 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
 
         weakReads.Clear();
         const bool isSwapGate = gate.isSwapGate();
+        // For long jumps to saturated bonds, transfer Grams across the gap
+        // without changing the basis of every skipped site. The distance is
+        // a cost heuristic only. Short moves and runs of routing swaps can
+        // reuse the center, and layer boundaries usually have tapered bonds.
+        constexpr IndexType jumpDistance = 8;
+        if (!gaugeMode && !dontApplyGate && !isSwapGate && std::abs(qubit1 - canonicalBond) >= jumpDistance &&
+            SaturatedCut(qubit1))
+        {
+            EnterGaugeMode();
+            if (weakBranchThreshold == 0.)
+            {
+                leftValid = canonicalBond + 1;
+                rightValid = canonicalBond;
+            }
+        }
+        const bool moved = !gaugeMode && !canonicalFormExact && PrepareInterval(qubit1, qubit2);
         if (!gaugeMode && !dontApplyGate && isSwapGate && TrySwapProductSites(qubit1))
-            return false;
-
-        // the size is (2 * left bond dim) x (2 * right bond dim)
-        const MatrixClass thetaMatrix = ConstructTheta(gate, qubit1, dontApplyGate, isSwapGate, reversed);
-
+        {
+            canonicalBond = qubit1;
+            return moved;
+        }
+        // Both the contraction and the decomposition may start Eigen workers.
+        const auto split = [&]() {
+            DecomposeAndSetGammasImpl(ConstructTheta(gate, qubit1, dontApplyGate, isSwapGate, reversed), qubit1, qubit2,
+                                      true);
+        };
         if (gaugeMode)
         {
             const auto &op = gate.getRawOperatorMatrix();
-            const bool unitary = dontApplyGate || isSwapGate || (op.adjoint() * op).isIdentity(1e-10);
+            const bool unitary = dontApplyGate || isSwapGate ||
+                                 (op.adjoint() * op).isIdentity(32. * std::numeric_limits<double>::epsilon());
             bool decomposed = false;
             RunMaybeSingleThreaded(enableMultithreading, [&]() {
-                decomposed = DecomposeWithEnvironments(thetaMatrix, qubit1, qubit2, unitary);
+                const MatrixClass thetaMatrix = ConstructTheta(gate, qubit1, dontApplyGate, isSwapGate, reversed);
+                decomposed = DecomposeWithEnvironments(thetaMatrix, qubit1, qubit2, unitary,
+                                                       unitary && !dontApplyGate && SaturatedCut(qubit1));
             });
             if (decomposed)
                 return false;
@@ -2173,15 +2336,15 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             // it still describes the left blocks up to the bond of the update and the right blocks from it on.
             // The others, which contain the two sites, are recomputed.
             RestoreCanonicalForm(false);
-            DecomposeAndSetGammas(ConstructTheta(gate, qubit1, dontApplyGate, isSwapGate, reversed), qubit1, qubit2);
+            RunMaybeSingleThreaded(enableMultithreading, split);
             EnterGaugeMode();
             leftValid = qubit1 + 1;
             rightValid = qubit1;
             return true;
         }
 
-        DecomposeAndSetGammas(thetaMatrix, qubit1, qubit2);
-        return false;
+        RunMaybeSingleThreaded(enableMultithreading, split);
+        return moved;
     }
 
     // ---- gauge mode (see ApplyKrausOperator) ----
@@ -2229,7 +2392,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     {
         if (gaugeMode || canonicalFormExact)
             return;
-        EnterGaugeModeNormalized(site);
+        EnterReadEnvironments(site);
         gaugeForReads = true;
     }
 
@@ -2265,17 +2428,17 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         gaugeMode = true;
     }
 
-    // Enters the gauge mode before a read of `site` on a chain whose canonical form is not exact. Such a chain is
-    // not exactly normalized either: each truncation normalized it by lambdas that the next one left approximate.
-    // The environments of the site, computed from the tensors, give the norm, and it is put into the tensor of the
-    // site, which none of the environments computed so far contains. The gauge mode then starts, as it does from an
-    // exact form, on a state of unit norm.
-    void EnterGaugeModeNormalized(IndexType site)
+    // A read must not rescale an arbitrary site within the certified exteriors.
+    // The split already normalized the state. Check its weight when building the cache.
+    void EnterReadEnvironments(IndexType site)
     {
         EnterGaugeMode();
         const double norm = SiteDensity(site).trace().real();
-        if (norm > 0. && std::isfinite(norm))
-            Eigen::Map<Eigen::ArrayXcd>(gammas[site].data(), gammas[site].size()) /= std::sqrt(norm);
+        if (!(norm > 0.) || !std::isfinite(norm))
+        {
+            LeaveGaugeMode();
+            throw std::domain_error("MPS state has no finite nonzero norm");
+        }
     }
 
     // G(r', r) = <L_r'|L_r> for the block of the sites up to `bond`: G_j = sum_s M_s^dagger G_(j-1) M_s.
@@ -2558,7 +2721,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                                  (last < static_cast<IndexType>(lambdas.size()) && !ExteriorResolved(last, required)));
     }
 
-    // DecomposeAndSetGammas for a chain in gauge mode: theta is weighed by factors of both environments instead of
+    // DecomposeAndSetGammasImpl for a chain in gauge mode: theta is weighed by factors of both environments instead of
     // the left lambda. With G = A^dagger A to the left and H = D^dagger D to the right, the norm of the state is the
     // Frobenius norm of theta' = (1 (x) A) theta (1 (x) D)^T, so the singular values of theta' are the Schmidt
     // values of the middle bond and cutting them is the optimal truncation. With theta' = U S W^dagger, the new
@@ -2585,7 +2748,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     //
     // `unitary` says that theta holds a unitary gate (or none): without truncation the other environments then keep
     // their values.
-    bool DecomposeWithEnvironments(const MatrixClass &thetaMatrix, IndexType qubit1, IndexType qubit2, bool unitary)
+    bool DecomposeWithEnvironments(const MatrixClass &thetaMatrix, IndexType qubit1, IndexType qubit2, bool unitary,
+                                   bool tryCapped = false)
     {
         const IndexType bonds = static_cast<IndexType>(lambdas.size());
         const IndexType szl = thetaMatrix.rows() / 2, szr = thetaMatrix.cols() / 2;
@@ -2676,19 +2840,20 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         }
 
         MatrixClass expandedV;
-        const auto [VmatrixFull, SvaluesFull, numericalRank] = SplitWithSupport(thetaMatrix, weighted, expandedV);
-        // The same cuts as in the canonical form: these are the Schmidt values of the bond.
-        IndexType szm = limitEntanglement
-                            ? ComputeCompressedRank(SvaluesFull, numericalRank, truncationMode, singularValueThreshold)
-                            : numericalRank;
-        if (szm == 0)
-            szm = 1;
-        const IndexType sz = limitSize ? std::min<IndexType>(chi, szm) : szm;
+        LambdaType retained;
+        const bool capped = tryCapped && TryCappedSpectrum(weighted, expandedV, retained);
+        // The capped solver returns only the retained vectors, and succeeds
+        // only if it also found a resolved discarded direction.
+        const auto [VmatrixFull, SvaluesFull, numericalRank] = capped
+                                                                   ? SplitFactors{expandedV, retained, retained.size()}
+                                                                   : SplitWithSupport(thetaMatrix, weighted, expandedV);
+        const IndexType sz = KeptBondDimension(SvaluesFull, numericalRank, true);
 
         LambdaType newLambda = SvaluesFull.head(sz);
         const double norm = newLambda.norm();
-        if (norm > 0)
-            newLambda /= norm;
+        if (!(norm > 0.) || !std::isfinite(norm))
+            throw std::domain_error("MPS split has no finite nonzero norm");
+        newLambda /= norm;
 
         // mixed = (1 (x) D)^T W and rows = W^dagger (1 (x) D)^-T
         MatrixClass mixed = VmatrixFull.leftCols(sz);
@@ -2729,9 +2894,10 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         // In the new basis of the middle bond the two environments are those of the canonical form.
         leftEnv[qubit1].resize(0, 0);
         rightEnv[qubit1].resize(0, 0);
-        if (sz < numericalRank)
+        const bool discarded = capped || sz < numericalRank;
+        if (discarded)
             schmidtValuesDiscarded = true;
-        if (unitary && sz >= numericalRank)
+        if (unitary && !discarded)
         {
             // A later postselection can amplify a numerical cut on a weak exterior direction.
             const double required = RequiredExteriorWeight(SvaluesFull, sz);
@@ -2868,6 +3034,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         gammas[first + 1](0, occupied, 0) = 1.;
         gammas[first + 1](0, 1 - occupied, 0) = 0.;
         lambdas[first][0] = 1.;
+        canonicalBond = first;
         return true;
     }
 
@@ -2881,14 +3048,6 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     // left bond, so the singular values are the Schmidt values of the middle bond. Then the new right B is V^dagger and
     // the new left B is theta * V (which is lambda_left^-1 * U * S, but computed without dividing). U is not needed at
     // all.
-    void DecomposeAndSetGammas(const MatrixClass &thetaMatrix, IndexType qubit1, IndexType qubit2,
-                               bool applyUserCompression = true)
-    {
-        // the SVD and the matrix product for the new left B are the parts Eigen parallelizes
-        RunMaybeSingleThreaded(enableMultithreading,
-                               [&]() { DecomposeAndSetGammasImpl(thetaMatrix, qubit1, qubit2, applyUserCompression); });
-    }
-
     void DecomposeAndSetGammasImpl(const MatrixClass &thetaMatrix, IndexType qubit1, IndexType qubit2,
                                    bool applyUserCompression,
                                    IndexType maxBondDimension = std::numeric_limits<IndexType>::max())
@@ -2917,20 +3076,21 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                 }
         }
         MatrixClass expandedV;
+        // Only a saturated, fixed-cap sweep needs just the leading subspace. Exact
+        // evolution, thresholds, gauge repair and Kraus splits retain the full SVD.
+        if (applyUserCompression && maxBondDimension == std::numeric_limits<IndexType>::max() && SaturatedCut(qubit1))
+        {
+            LambdaType kept;
+            if (TryCappedSpectrum(weightedTheta, expandedV, kept))
+            {
+                CommitSplit(thetaMatrix, expandedV, std::move(kept), qubit1, qubit2);
+                schmidtValuesDiscarded = true;
+                return;
+            }
+        }
         const auto [VmatrixFull, SvaluesFull, numericalRank] =
             SplitWithSupport(thetaMatrix, qubit1 == 0 ? thetaMatrix : weightedTheta, expandedV);
-        // If user-requested compression is enabled, further reduce the rank according to
-        // the configured truncation mode, applied on the (still descending-sorted) singular values.
-        IndexType szm = (applyUserCompression && limitEntanglement)
-                            ? ComputeCompressedRank(SvaluesFull, numericalRank, truncationMode, singularValueThreshold)
-                            : numericalRank;
-
-        if (szm == 0)
-            szm = 1; // Shouldn't happen (unless some big limit was put on 'zero')!
-
-        // A gauge-only update must not grow the incoming bond through roundoff.
-        const IndexType sz =
-            std::min(maxBondDimension, (applyUserCompression && limitSize) ? std::min<IndexType>(chi, szm) : szm);
+        const IndexType sz = KeptBondDimension(SvaluesFull, numericalRank, applyUserCompression, maxBondDimension);
 
         assert(sz <= VmatrixFull.cols());
         assert(2 * szr == VmatrixFull.rows());
@@ -2950,30 +3110,103 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                 RecordNumericalCut(required);
         }
 
-        // Build the new lambda and both B tensors first, then commit them together (noexcept moves),
-        // so an allocation failure cannot leave the lambda paired with the old tensors.
-        LambdaType newLambda = SvaluesFull.head(sz);
-        // Earlier cuts can leave zero weight on this block during routing. Carry it through the split
-        // so the Kraus or filter step can reject the state and roll back its route.
-        assert(newLambda[0] != 0. || (activeRollback.tensors && !canonicalFormExact));
+        CommitSplit(thetaMatrix, VmatrixFull, SvaluesFull.head(sz), qubit1, qubit2);
+    }
 
+    bool SaturatedCut(IndexType bond) const
+    {
+        return limitSize && !limitEntanglement && !canonicalFormExact && chi >= 16 && bond > 0 &&
+               bond + 1 < static_cast<IndexType>(lambdas.size()) && lambdas[bond - 1].size() == chi &&
+               lambdas[bond].size() == chi && lambdas[bond + 1].size() == chi;
+    }
+
+    // The leading right singular vectors are eigenvectors of C^dagger C. Forming
+    // this Gram squares the condition number, so never use its tail for a numerical
+    // rank decision. Require a resolved discarded direction and a gap at the
+    // cut. Weak, tied or effectively rank-deficient cuts go to the direct SVD.
+    bool TryCappedSpectrum(const MatrixClass &weighted, MatrixClass &vectors, LambdaType &kept) const
+    {
+        const IndexType n = weighted.cols(), cap = n / 2;
+        if (EmptyPhysicalSlice(weighted.leftCols(cap)) || EmptyPhysicalSlice(weighted.rightCols(cap)))
+            return false;
+#ifdef QCSIM_USE_LAPACKE
+        if (n <= std::numeric_limits<lapack_int>::max() && TensorBondSVD::UseLapack(weighted, enableMultithreading))
+        {
+            MatrixClass gram = MatrixClass::Zero(n, n);
+            gram.selfadjointView<Eigen::Upper>().rankUpdate(weighted.adjoint());
+            LambdaType weights(n);
+            const auto size = static_cast<lapack_int>(n);
+            if (LAPACKE_zheevd(LAPACK_COL_MAJOR, 'V', 'U', size, reinterpret_cast<lapack_complex_double *>(gram.data()),
+                               size, weights.data()) != 0)
+                return false;
+            return KeepResolvedSubspace(gram, weights, vectors, kept);
+        }
+#endif
+        // Eigen's self-adjoint solver loses its speed advantage over the
+        // divide-and-conquer SVD for large matrices.
+        if (n > 256)
+            return false;
+        MatrixClass gram = MatrixClass::Zero(n, n);
+        gram.selfadjointView<Eigen::Lower>().rankUpdate(weighted.adjoint());
+        const Eigen::SelfAdjointEigenSolver<MatrixClass> solver(gram);
+        return solver.info() == Eigen::Success &&
+               KeepResolvedSubspace(solver.eigenvectors(), solver.eigenvalues(), vectors, kept);
+    }
+
+    static bool KeepResolvedSubspace(const MatrixClass &basis, const LambdaType &weights, MatrixClass &vectors,
+                                     LambdaType &kept)
+    {
+        if (!weights.allFinite())
+            return false;
+        const IndexType n = weights.size(), cap = n / 2;
+        // Eigenvalues are ascending. A resolved first discarded weight proves
+        // the cap binds. Scale the gap by the singular value at the cut since
+        // it multiplies the subspace error in the reconstructed state. This
+        // requires a singular-value gap of at least 5e-5 times sigma_max.
+        const double largest = weights[n - 1];
+        if (!(largest > 0.) || weights[cap - 1] < 1E-8 * largest ||
+            weights[cap] - weights[cap - 1] < 1E-4 * std::sqrt(weights[cap] * largest))
+            return false;
+        kept = weights.tail(cap).reverse().cwiseSqrt();
+        vectors = basis.rightCols(cap).rowwise().reverse();
+        return true;
+    }
+
+    // Build both tensors before replacing the old representation.
+    void CommitSplit(const MatrixClass &thetaMatrix, const MatrixClass &VmatrixFull, LambdaType newLambda,
+                     IndexType qubit1, IndexType qubit2)
+    {
         // the norm of the kept singular values is the norm of the state after truncation
         // the lambdas are normalized, and the left B has to be scaled the same way to keep the state normalized
         const double norm = newLambda.norm();
-        if (norm > 0)
-            newLambda /= norm;
+        if (!(norm > 0.) || !std::isfinite(norm))
+            throw std::domain_error("MPS split has no finite nonzero norm");
+        newLambda /= norm;
 
         GammaType newLeft, newRight;
-        SetNewGammas(thetaMatrix, VmatrixFull, norm > 0 ? 1. / norm : 1., szl, sz, szr, newLeft, newRight);
+        SetNewGammas(thetaMatrix, VmatrixFull, 1. / norm, thetaMatrix.rows() / 2, newLambda.size(),
+                     thetaMatrix.cols() / 2, newLeft, newRight);
         lambdas[qubit1] = std::move(newLambda);
         bondDimensions.Update(qubit1, lambdas[qubit1].size());
         gammas[qubit1] = std::move(newLeft);
         gammas[qubit2] = std::move(newRight);
+        canonicalBond = qubit1;
     }
 
-    // Given the (descending-sorted, already limited to the numerical rank) singular values and a
-    // user-requested compression threshold, returns how many of them to keep according to
-    // the selected truncation mode. Always keeps at least the largest singular value.
+    // Apply the threshold to the entire numerical spectrum before imposing a cap.
+    // A gauge-only sweep disables user cuts but can still bound the dimension by
+    // the incoming bond to prevent growth through roundoff.
+    IndexType KeptBondDimension(const LambdaType &values, IndexType rank, bool applyUserCompression,
+                                IndexType maxBondDimension = std::numeric_limits<IndexType>::max()) const
+    {
+        if (applyUserCompression && limitEntanglement)
+            rank = ComputeCompressedRank(values, rank, truncationMode, singularValueThreshold);
+        if (applyUserCompression && limitSize)
+            maxBondDimension = std::min(maxBondDimension, chi);
+        return std::min(maxBondDimension, std::max<IndexType>(1, rank));
+    }
+
+    // Both thresholds keep ties. The singular values are sorted in descending order.
     static IndexType ComputeCompressedRank(const LambdaType &sortedDescendingSVs, IndexType rank, TruncationMode mode,
                                            double threshold)
     {
@@ -2982,23 +3215,16 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
 
         if (mode == TruncationMode::RelativeToMax)
         {
-            // Reproduces Eigen::SVDBase::rank() exactly: a singular value is kept iff it is
-            // strictly greater than threshold * sigma_max (with the same guard against a
-            // zero sigma_max that Eigen's own premultiplied threshold uses). This is this
-            // simulator's original (pre-mode-switch) truncation behavior.
             const double premultipliedThreshold =
                 std::max(threshold * sortedDescendingSVs[0], std::numeric_limits<double>::min());
             IndexType i = rank - 1;
-            while (i >= 0 && sortedDescendingSVs[i] < premultipliedThreshold)
+            while (i > 0 && sortedDescendingSVs[i] < premultipliedThreshold)
                 --i;
             return i + 1;
         }
 
         // DiscardedWeight: discard the smallest singular values while the cumulative sum of
-        // their squares, normalized by the sum of squares of all of them (at this bond),
-        // stays below the threshold. Matches Qiskit Aer's reduce_zeros (see
-        // build/qiskit-aer/src/simulators/matrix_product_state/svd.cpp in the maestro repo)
-        // and ITensor's default 'cutoff'. Never discards the largest singular value.
+        // their squares, normalized by the sum of squares at this bond, stays strictly below the threshold.
         const double total = sortedDescendingSVs.head(rank).squaredNorm();
         if (total <= 0.)
             return rank;
@@ -3016,40 +3242,6 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         }
 
         return keep;
-    }
-
-    static TwoQubitsGateTensor GetTwoQubitsGateTensor(const GateClass &gate, bool reversed)
-    {
-        TwoQubitsGateTensor result;
-
-        const auto &gateMat = gate.getRawOperatorMatrix();
-
-        if (reversed)
-            for (int q0l = 0; q0l < 2; ++q0l)
-            {
-                const int l0 = q0l << 1;
-                for (int q0c = 0; q0c < 2; ++q0c)
-                {
-                    const int c0 = q0c << 1;
-                    for (int q1l = 0; q1l < 2; ++q1l)
-                        for (int q1c = 0; q1c < 2; ++q1c)
-                            result(q1l, q0l, q1c, q0c) = gateMat(l0 | q1l, c0 | q1c);
-                }
-            }
-        else
-            for (int q0l = 0; q0l < 2; ++q0l) // ctrl qubit
-            {
-                const int l0 = q0l << 1;
-                for (int q0c = 0; q0c < 2; ++q0c) // ctrl qubit
-                {
-                    const int c0 = q0c << 1;
-                    for (int q1l = 0; q1l < 2; ++q1l)
-                        for (int q1c = 0; q1c < 2; ++q1c)
-                            result(q0l, q1l, q0c, q1c) = gateMat(l0 | q1l, c0 | q1c);
-                }
-            }
-
-        return result;
     }
 
     // the left B is (theta * V) * scale, the right B is V^dagger
@@ -3077,7 +3269,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     }
 
     // the B tensors already contain the lambdas: the middle one is in the left B, the right one in the right B
-    // the left lambda is not included, it's needed only for the SVD (see DecomposeAndSetGammas)
+    // the left lambda is not included, it's needed only for the SVD (see DecomposeAndSetGammasImpl)
     Eigen::Tensor<std::complex<double>, 4> ContractTwoQubits(IndexType qubit1) const
     {
         const IndexType qubit2 = qubit1 + 1;
@@ -3090,56 +3282,6 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         // the resulting tensor has four legs, 1 and 2 are the physical ones
 
         return gammas[qubit1].contract(gammas[qubit2], product_dims_int);
-    }
-
-    // for the two qubit gate - U is the gate tensor
-    Eigen::Tensor<std::complex<double>, 4> ConstructThetaBar(IndexType qubit1, const TwoQubitsGateTensor &U)
-    {
-        const Eigen::Tensor<std::complex<double>, 4> theta = ContractTwoQubits(qubit1);
-
-        // apply evolution/gate operator
-        using DimPair = Eigen::Tensor<std::complex<double>, 4>::DimensionPair;
-
-        // from theta the physical indexes are contracted out
-        // the last two become the physical indexes
-
-        static const Eigen::array<DimPair, 2> product_dim{DimPair(1, 2), DimPair(2, 3)};
-
-        // this applies the time evolution/gate operator U
-        return theta.contract(U, product_dim);
-    }
-
-    MatrixClass ReshapeThetaBar(const Eigen::Tensor<std::complex<double>, 4> &theta)
-    {
-        // get it into a matrix for SVD - use JacobiSVD
-        IndexType sz0 = theta.dimension(0);
-        IndexType sz1 = theta.dimension(1);
-
-        assert(sz0 > 0);
-        assert(sz1 > 0);
-
-        assert(2 == theta.dimension(2));
-        assert(2 == theta.dimension(3));
-
-        MatrixClass thetaMatrix(2 * sz0, 2 * sz1);
-
-        for (IndexType l = 0; l < 2; ++l)
-        {
-            const IndexType lsz1 = l * sz1;
-            for (IndexType k = 0; k < 2; ++k)
-            {
-                const IndexType ksz0 = k * sz0;
-                for (IndexType j = 0; j < sz1; ++j)
-                {
-                    const IndexType lsz1j = lsz1 + j;
-                    for (IndexType i = 0; i < sz0; ++i)
-                        // 2, 0, 3, 1 - k & l from theta are the physical indexes
-                        thetaMatrix(ksz0 + i, lsz1j) = theta(i, j, k, l);
-                }
-            }
-        }
-
-        return thetaMatrix;
     }
 
     static MatrixClass ReshapeTheta(const Eigen::Tensor<std::complex<double>, 4> &theta)
@@ -3207,18 +3349,28 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             next /= std::sqrt(probability);
         };
         ForEachTensorSample<Row>(
-            sites, shots, [&](size_t site) { return size_t(gammas[site].dimension(2)); }, branches, normalize,
-            rng, [&](auto &engine) { return 1. - uniformZeroOne(engine); },
+            sites, shots, [&](size_t site) { return size_t(gammas[site].dimension(2)); }, branches, normalize, rng,
+            [&](auto &engine) { return 1. - uniformZeroOne(engine); },
             [&](double sample, double prob0) { return !PickZeroMeasurement(sample, prob0); }, emit);
     }
 
-    std::unordered_map<IndexType, bool> MeasureNoCollapse(IndexType limit)
+    // Draw the same physical prefix as a full prefix measurement, but only allocate the requested map entries.
+    std::unordered_map<IndexType, bool> SampleSubset(const std::set<IndexType> &qubits,
+                                                     const std::vector<IndexType> *placement)
     {
+        if (qubits.empty())
+            return {};
+        if (*qubits.begin() < 0 || *qubits.rbegin() >= static_cast<IndexType>(gammas.size()))
+            throw std::invalid_argument("Qubit index out of bounds");
+        const auto site = [&](IndexType q) { return placement ? (*placement)[q] : q; };
+        IndexType last = 0;
+        for (const IndexType q : qubits)
+            last = std::max(last, site(q));
         std::unordered_map<IndexType, bool> result;
-        ForEachSampleUpTo(static_cast<size_t>(limit) + 1, 1, [&](const auto &bits) {
-            result.reserve(bits.size());
-            for (size_t q = 0; q < bits.size(); ++q)
-                result.emplace(static_cast<IndexType>(q), bits[q] != 0);
+        result.reserve(qubits.size());
+        ForEachSampleUpTo(static_cast<size_t>(last) + 1, 1, [&](const auto &bits) {
+            for (const IndexType q : qubits)
+                result.emplace(q, bits[site(q)] != 0);
         });
         return result;
     }

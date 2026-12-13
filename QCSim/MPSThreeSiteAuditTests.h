@@ -49,9 +49,9 @@ inline Vector Truncate(const Vector &state, int bond, int cap, double threshold,
     int keep = rank;
     if (discardedWeight)
     {
-        const double budget = threshold * values.head(rank).squaredNorm();
+        const double total = values.head(rank).squaredNorm();
         double removed = 0.;
-        while (keep > 1 && removed + values[keep - 1] * values[keep - 1] <= budget)
+        while (keep > 1 && (removed + values[keep - 1] * values[keep - 1]) / total < threshold)
         {
             removed += values[keep - 1] * values[keep - 1];
             --keep;
@@ -74,6 +74,61 @@ inline void Prepare(Simulator &simulator)
     for (int layer = 0; layer < 3; ++layer)
         for (int site = 0; site + 1 < static_cast<int>(simulator.getNrQubits()); ++site)
             simulator.ApplyGate(Gate(Unitary(4, 73 + layer * 11 + site)), site, site + 1);
+}
+
+inline void CheckThresholdTies()
+{
+    // Both Bell singular values come from the same Hadamard coefficient.
+    // A one-ULP increase past the tie must drop precisely one of them.
+    Vector bell = Vector::Zero(4);
+    bell[0] = bell[3] = 1. / std::sqrt(2.);
+    using Mode = Simulator::TruncationMode;
+    enum class Path
+    {
+        Canonical,
+        AfterRead,
+        Kraus,
+        ThreeSite
+    };
+    for (Mode mode : {Mode::RelativeToMax, Mode::DiscardedWeight})
+    {
+        const double tie = mode == Mode::RelativeToMax ? 1. : 0.5;
+        for (double threshold : {std::nextafter(tie, 0.), tie, std::nextafter(tie, 2.)})
+        {
+            const int expected = threshold > tie ? 1 : 2;
+            const Vector reference = Truncate(bell, 0, 2, threshold, mode == Mode::DiscardedWeight);
+            Close(std::norm(bell.dot(reference)), expected * 0.5, "Incorrect reference truncation at a Bell tie");
+            for (Path path : {Path::Canonical, Path::AfterRead, Path::Kraus, Path::ThreeSite})
+            {
+                Simulator simulator(4);
+                simulator.SetMultithreading(false);
+                if (path == Path::AfterRead)
+                {
+                    // Populate the read cache after truncating an independent pair.
+                    simulator.setLimitBondDimension(1);
+                    simulator.ApplyGate(Gates::RyGate<>(0.5), 2);
+                    simulator.ApplyGate(Gates::CNOTGate<>(), 3, 2);
+                    simulator.dontLimitBondDimension();
+                    (void)simulator.GetProbability(0);
+                }
+                if (path == Path::Kraus)
+                    simulator.ApplyKrausOperator({Matrix::Identity(2, 2)}, 0.5, 0);
+                simulator.setTruncationMode(mode);
+                simulator.setLimitEntanglement(threshold);
+                const int bond = path == Path::ThreeSite ? 1 : 0;
+                simulator.ApplyGate(Gates::HadamardGate<>(), bond);
+                if (path == Path::ThreeSite)
+                {
+                    simulator.ApplyGate(Gates::PauliXGate<>(), 0);
+                    simulator.ApplyGate(Gates::ToffoliGate<>(), 2, 1, 0);
+                }
+                else
+                    simulator.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+                Require(simulator.getBondDimension(bond) == expected, "Incorrect MPS rank at a Bell tie");
+                Close(simulator.getRegisterStorage().squaredNorm(), 1., "MPS Bell truncation changed the norm");
+            }
+        }
+    }
 }
 
 inline void CheckTruncation()
@@ -140,8 +195,8 @@ inline void CheckTruncation()
             }
 }
 
-// Without the environment refresh a unitary three-qubit gate treats a truncated chain as a
-// two-qubit gate does: it weighs its cuts by the left lambda and stays on the canonical path.
+// Both paths use the represented state's weights. The default does local
+// transfers, while refresh keeps explicit environments for subsequent gates.
 inline void CheckCanonicalWeights()
 {
     const Matrix gate = Unitary(8, 197);
@@ -195,8 +250,7 @@ inline void CheckCanonicalWeights()
                   "MPS three-site cut left stale probability environments");
         }
         fidelity[refresh] = std::norm(exact.dot(state));
-        // With the limits lifted, what follows is exact for the state the chain holds:
-        // approximate weights only ever chose what a cut discards.
+        // With the limits lifted, further evolution preserves the retained state.
         simulator.dontLimitBondDimension();
         state = simulator.getRegisterStorage();
         simulator.ApplyGate(Gates::CNOTGate<>(), 3, 4);
@@ -212,9 +266,7 @@ inline void CheckCanonicalWeights()
         state.normalize();
         Close(simulator.getRegisterStorage(), state, "MPS measurement after three-site cuts mismatch");
     }
-    // The lambda weights are those of a two-qubit update: a little below the optimal cut.
-    Require(fidelity[0] > 0. && fidelity[0] > fidelity[1] - 0.05,
-            "MPS three-site cuts by canonical weights lost far more than the refreshed ones");
+    Close(fidelity[0], fidelity[1], "MPS three-site cuts depend on the environment refresh setting");
 
     // The setting follows a copy of the simulator.
     TensorNetworks::MPSSimulator routed(5);
@@ -424,6 +476,7 @@ inline bool Run()
 {
     try
     {
+        CheckThresholdTies();
         CheckTruncation();
         CheckCanonicalWeights();
         CheckExtremeFilters();

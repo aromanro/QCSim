@@ -6,6 +6,10 @@
 
 #include "Tests.h"
 
+#include "MPSCompressionTests.h"
+#include "MPSKrausBoundaryTests.h"
+#include "MPSMeasurementTests.h"
+#include "MPSPlacementTests.h"
 #include "MPSSimulator.h"
 #include "MPSThreeSiteAuditTests.h"
 #include "ProductSwapRegressionTests.h"
@@ -922,10 +926,8 @@ bool checkExpectationValuesMPS()
     return true;
 }
 
-bool TrimTestMPS()
+static bool CheckTrimCircuits(std::mt19937 &engine)
 {
-    std::cout << "\nMPS simulator Trim test" << std::endl;
-
     std::vector<std::shared_ptr<QC::Gates::QuantumGateWithOp<>>> gates;
     FillOneQubitGates(gates);
     FillTwoQubitGates(gates);
@@ -946,15 +948,15 @@ bool TrimTestMPS()
         {
             // build a random circuit so it can be replayed identically on several simulators
             std::vector<QC::Gates::AppliedGate<>> circuit;
-            const int lim = nrGatesDistr(gen);
+            const int lim = nrGatesDistr(engine);
             for (int i = 0; i < lim; ++i)
             {
-                const int gate = gateDistr(gen);
+                const int gate = gateDistr(engine);
                 const bool twoQubitsGate = gates[gate]->getQubitsNumber() == 2;
-                int qubit1 = twoQubitsGate ? qubitDistr2(gen) : qubitDistr(gen);
+                int qubit1 = twoQubitsGate ? qubitDistr2(engine) : qubitDistr(engine);
                 int qubit2 = twoQubitsGate ? qubit1 + 1 : qubit1;
 
-                if (twoQubitsGate && dist_bool(gen))
+                if (twoQubitsGate && dist_bool(engine))
                     std::swap(qubit1, qubit2);
 
                 circuit.emplace_back(gates[gate]->getRawOperatorMatrix(), qubit1, qubit2);
@@ -1017,8 +1019,17 @@ bool TrimTestMPS()
         }
     }
 
-    std::cout << "\nSuccess" << std::endl;
+    return true;
+}
 
+bool TrimTestMPS()
+{
+    std::cout << "\nMPS simulator Trim test" << std::endl;
+    // This seed exposed inconsistent contraction order at a five-site tie on MSVC.
+    std::mt19937 tied(3);
+    if (!CheckTrimCircuits(tied) || !CheckTrimCircuits(gen))
+        return false;
+    std::cout << "\nSuccess" << std::endl;
     return true;
 }
 
@@ -2535,10 +2546,9 @@ static bool KrausGaugeModeRegressionTestMPS()
                 Require(std::abs(double(measuredOnes) / trials - p) < 5. * std::sqrt(p * (1. - p) / trials) + 1E-3,
                         "Measurements of a truncated MPS do not follow its state");
             }
-            // Reads leave the state as it was (up to its norm, which the first read puts right), and the gates
-            // that follow give what they give on a chain that was never read.
+            // Reads preserve the raw norm, amplitudes and subsequent cuts.
             Impl read = chain, unread = chain, densityFirst = chain;
-            const Eigen::VectorXcd normalized = psi / psi.norm();
+            Close(psi.squaredNorm(), 1., "MPS compression left the norm off before a read");
             read.GetProbability(3, false);
             read.ExpectationValues({std::string(qubits, 'Z')});
             read.MeasureNoCollapse();
@@ -2549,7 +2559,7 @@ static bool KrausGaugeModeRegressionTestMPS()
             const auto apart = [](const Eigen::VectorXcd &a, const Eigen::VectorXcd &b) {
                 return (a / a.norm() - b / b.norm()).cwiseAbs().maxCoeff();
             };
-            Require(apart(read.getRegisterStorage(), normalized) < 1E-12 &&
+            Require((read.getRegisterStorage() - psi).norm() < 1E-12 &&
                         std::abs(read.getRegisterStorage().squaredNorm() - 1.) < 1E-12,
                     "Reading a truncated MPS changed its state");
             for (int layer = 0; layer < 2; ++layer)
@@ -3044,8 +3054,8 @@ static bool NonUnitaryGateTestMPS()
         flip(0, 1) = flip(1, 0) = 1.;
 
         const int qubits = 6;
-        // A read after truncation normalizes one tensor. Start both paths there, then drop the reference's
-        // read cache by saving its state. Its first pair split must agree with the one after repeated reads.
+        // Drop the reference's read cache by saving its state. Its first pair
+        // split must agree with the one after repeated reads.
         {
             using Impl = QC::TensorNetworks::MPSSimulatorImpl;
             Impl chain(qubits);
@@ -3948,7 +3958,8 @@ bool MPSSimulatorTests()
     }
     */
 
-    return QC::MPSThreeSiteAudit::Run() && QC::ThreeQubitTensorRegression::Run(false) &&
+    return QC::MPSCompressionTests::Run() && QC::MPSKrausBoundary::Run() && QC::MPSMeasurementTests::Run() &&
+           QC::MPSPlacementTests::Run() && QC::MPSThreeSiteAudit::Run() && QC::ThreeQubitTensorRegression::Run(false) &&
            QC::ProductSwapRegression::Run(false) && ObservableAndSummaryRegressionTestMPS() &&
            KrausGaugeModeRegressionTestMPS() && NonUnitaryGateTestMPS() && RefusedRoutedOperatorTestMPS() &&
            MeetingPositionFallbackTestMPS() && SwapRelabelTestMPS() && WideBasisInitializationTestMPS() &&

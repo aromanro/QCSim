@@ -36,6 +36,7 @@ class MPSSimulatorBaseState : public MPSSimulatorStateInterface
     std::vector<MPSSimulatorInterface::GammaType> gammas;
     // See the corresponding MPSSimulatorBase members.
     bool canonicalFormExact = true;
+    MPSSimulatorInterface::IndexType canonicalBond = 0;
     bool schmidtValuesDiscarded = false;
     double weakBranchThreshold = 0.;
 };
@@ -144,33 +145,17 @@ class MPSSimulatorBase : public MPSSimulatorInterface
 
     void setToQubitState(IndexType q) override
     {
-        Clear();
         if (q < 0 || q >= static_cast<IndexType>(gammas.size()))
-            return;
+            throw std::invalid_argument("Qubit index out of bounds");
 
+        Clear();
         gammas[q](0, 0, 0) = 0.;
         gammas[q](0, 1, 0) = 1.;
     }
 
     void setToBasisState(size_t State) override
     {
-        constexpr size_t stateBits = std::numeric_limits<size_t>::digits;
-        if (gammas.size() < stateBits && State >= (size_t{1} << gammas.size()))
-            return;
-
-        Clear();
-
-        size_t pos = 0;
-        while (State)
-        {
-            if (State & 1)
-            {
-                gammas[pos](0, 0, 0) = 0.;
-                gammas[pos](0, 1, 0) = 1.;
-            }
-            State >>= 1;
-            ++pos;
-        }
+        TrySetBasisState(State);
     }
 
     void setToBasisState(const std::vector<bool> &State) override
@@ -258,13 +243,12 @@ class MPSSimulatorBase : public MPSSimulatorInterface
         return enableMultithreading;
     }
 
-    // this is for 'compatibility' with the statevector simulator (QubitRegister)
-    // it's not stored as this and it's costly to compute, it will throw an exception for more than 32 qubits
-    // but don't call it for such a large number of qubits
+    // Materializing the full vector for comparison with QubitRegister requires 2^N complex doubles
+    // plus contraction workspace. The largest dispatch is N = 31, with a lower limit on 32-bit hosts.
     VectorClass getRegisterStorage() const override
     {
         const size_t sz = gammas.size();
-        if (sz > sizeof(size_t) * 4)
+        if (sz >= 32 || sz > sizeof(size_t) * 4)
             throw std::runtime_error("Too many qubits to compute the state vector");
 
         if (sz < 8)
@@ -273,10 +257,7 @@ class MPSSimulatorBase : public MPSSimulatorInterface
             return getRegisterStorage16(sz);
         else if (sz < 24)
             return getRegisterStorage24(sz);
-        else if (sz < 32)
-            return getRegisterStorage32(sz);
-
-        return {};
+        return getRegisterStorage32(sz);
     }
 
     std::complex<double> getBasisStateAmplitude(size_t State) const override
@@ -329,6 +310,7 @@ class MPSSimulatorBase : public MPSSimulatorInterface
         state->lambdas = lambdas;
         state->gammas = gammas;
         state->canonicalFormExact = canonicalFormExact;
+        state->canonicalBond = canonicalBond;
         state->schmidtValuesDiscarded = schmidtValuesDiscarded;
         state->weakBranchThreshold = weakBranchThreshold;
 
@@ -345,6 +327,7 @@ class MPSSimulatorBase : public MPSSimulatorInterface
         bondDimensions.Refresh(lambdas);
         gammas = stateRef->gammas;
         canonicalFormExact = stateRef->canonicalFormExact;
+        canonicalBond = stateRef->canonicalBond;
         schmidtValuesDiscarded = stateRef->schmidtValuesDiscarded;
         weakBranchThreshold = stateRef->weakBranchThreshold;
     }
@@ -359,6 +342,7 @@ class MPSSimulatorBase : public MPSSimulatorInterface
         bondDimensions.Refresh(lambdas);
         gammas.swap(stateRef->gammas);
         canonicalFormExact = stateRef->canonicalFormExact;
+        canonicalBond = stateRef->canonicalBond;
         schmidtValuesDiscarded = stateRef->schmidtValuesDiscarded;
         weakBranchThreshold = stateRef->weakBranchThreshold;
     }
@@ -414,6 +398,26 @@ class MPSSimulatorBase : public MPSSimulatorInterface
     }
 
   protected:
+    // The scalar overload has historically ignored out-of-range values. The wrapper must
+    // only reset its logical placement when this call actually replaces the physical state.
+    bool TrySetBasisState(size_t State)
+    {
+        constexpr size_t stateBits = std::numeric_limits<size_t>::digits;
+        if (gammas.size() < stateBits && State >= (size_t{1} << gammas.size()))
+            return false;
+
+        Clear();
+        for (size_t pos = 0; State; State >>= 1, ++pos)
+        {
+            if (State & 1)
+            {
+                gammas[pos](0, 0, 0) = 0.;
+                gammas[pos](0, 1, 0) = 1.;
+            }
+        }
+        return true;
+    }
+
     static double ClampProbability(double probability)
     {
         constexpr double tolerance = 1E-12;
@@ -686,6 +690,9 @@ class MPSSimulatorBase : public MPSSimulatorInterface
     // from the tensors (ReCanonicalize) or the chain is reset; the gauge mode of MPSSimulatorImpl computes its
     // environments from the tensors instead of taking them from the form while this is false.
     bool canonicalFormExact = true;
+    // When only part of the chain is canonical, the last split certifies the
+    // left spectra through this bond and the right isometries beyond it.
+    IndexType canonicalBond = 0;
     // Numerical rank cuts can affect the relative accuracy of a tiny population even when
     // ordinary reads are accurate. Below this population, check the tensors before reporting
     // the value. A nonzero threshold also prevents seeding persistent Grams from the spectra.

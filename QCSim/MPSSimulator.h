@@ -96,8 +96,8 @@ class MPSSimulator : public MPSSimulatorInterface,
 
     void setToBasisState(size_t State) override
     {
-        impl.setToBasisState(State);
-        InitQubitsMap();
+        if (impl.TrySetBasisState(State))
+            InitQubitsMap();
     }
 
     void setToBasisState(const std::vector<bool> &State) override
@@ -108,13 +108,23 @@ class MPSSimulator : public MPSSimulatorInterface,
 
     void SetInitialQubitsMap(const std::vector<long long int> &initialMap)
     {
-        assert(initialMap.size() == impl.getNrQubits());
+        const size_t nrQubits = getNrQubits();
+        if (initialMap.size() != nrQubits)
+            throw std::invalid_argument("Initial qubit-map size must match the number of qubits");
 
-        for (size_t i = 0; i < initialMap.size(); ++i)
+        std::vector<IndexType> inverse(nrQubits, -1);
+        for (size_t logical = 0; logical < nrQubits; ++logical)
         {
-            qubitsMap[i] = initialMap[i];
-            qubitsMapInv[initialMap[i]] = i;
+            const auto physical = initialMap[logical];
+            if (physical < 0 || static_cast<unsigned long long>(physical) >= nrQubits ||
+                inverse[static_cast<size_t>(physical)] != -1)
+                throw std::invalid_argument("Initial qubit map must be a permutation");
+            inverse[static_cast<size_t>(physical)] = static_cast<IndexType>(logical);
         }
+
+        std::vector<IndexType> forward(initialMap.begin(), initialMap.end());
+        qubitsMap.swap(forward);
+        qubitsMapInv.swap(inverse);
     }
 
     void setLimitBondDimension(IndexType chival) override
@@ -176,6 +186,12 @@ class MPSSimulator : public MPSSimulatorInterface,
     void ReCanonicalize() override
     {
         impl.ReCanonicalize();
+    }
+
+    // The logical placement does not affect the norm. No state vector is materialized.
+    double SquaredNorm() const
+    {
+        return impl.SquaredNorm();
     }
 
     VectorClass getRegisterStorage() const override
@@ -393,6 +409,7 @@ class MPSSimulator : public MPSSimulatorInterface,
         size_t chosen = 0;
         if (abs(qubitsMap[qubit] - qubitsMap[controllingQubit1]) > 1)
         {
+            MPSSimulatorImpl::RequireKrausDraw(random);
             MPSSimulatorImpl::RequireTwoQubitKrausOperators(kraus);
             const auto routed = [&]() {
                 BringTwoQubitsTogether(qubit, controllingQubit1);
@@ -534,6 +551,7 @@ class MPSSimulator : public MPSSimulatorInterface,
         state->gammas.swap(baseState->gammas);
         state->lambdas.swap(baseState->lambdas);
         state->canonicalFormExact = baseState->canonicalFormExact;
+        state->canonicalBond = baseState->canonicalBond;
         state->schmidtValuesDiscarded = baseState->schmidtValuesDiscarded;
         state->weakBranchThreshold = baseState->weakBranchThreshold;
         state->qubitsMap = qubitsMap;
@@ -606,6 +624,7 @@ class MPSSimulator : public MPSSimulatorInterface,
         sim->impl.lambdas = impl.lambdas;
         sim->impl.gammas = impl.gammas;
         sim->impl.canonicalFormExact = impl.canonicalFormExact;
+        sim->impl.canonicalBond = impl.canonicalBond;
         sim->impl.schmidtValuesDiscarded = impl.schmidtValuesDiscarded;
         sim->impl.weakBranchThreshold = impl.weakBranchThreshold;
         // Implicit Grams use the clone's own lambdas. Leave invalid entries empty instead of copying stale data.
@@ -636,6 +655,7 @@ class MPSSimulator : public MPSSimulatorInterface,
             clonedSavedState->gammas = simState->gammas;
             clonedSavedState->lambdas = simState->lambdas;
             clonedSavedState->canonicalFormExact = simState->canonicalFormExact;
+            clonedSavedState->canonicalBond = simState->canonicalBond;
             clonedSavedState->schmidtValuesDiscarded = simState->schmidtValuesDiscarded;
             clonedSavedState->weakBranchThreshold = simState->weakBranchThreshold;
             clonedSavedState->qubitsMap = simState->qubitsMap;
@@ -761,27 +781,7 @@ class MPSSimulator : public MPSSimulatorInterface,
 
     std::complex<double> ExpectationValue(const std::vector<Gates::AppliedGate<MatrixClass>> &gates) override
     {
-        if (gates.empty())
-            return 1.;
-
-        std::vector<Gates::AppliedGate<MatrixClass>> translatedOps;
-        translatedOps.reserve(gates.size());
-
-        for (const auto &gate : gates)
-        {
-            if (gate.getQubitsNumber() > 1)
-                throw std::invalid_argument(
-                    "Expectation value for ops applied on more than one qubit not supported yet");
-            if (gate.getQubit1() >= getNrQubits())
-                throw std::invalid_argument("Qubit index out of bounds");
-
-            Gates::AppliedGate<MatrixClass> translated(gate);
-            translated.setQubit1(qubitsMap[gate.getQubit1()]);
-
-            translatedOps.push_back(std::move(translated));
-        }
-
-        return impl.ExpectationValue(translatedOps);
+        return impl.ExpectationValueImpl(gates, &qubitsMap);
     }
 
     std::complex<double> ProjectOnZero() const override
@@ -789,25 +789,10 @@ class MPSSimulator : public MPSSimulatorInterface,
         return impl.ProjectOnZero();
     }
 
-    // needs calling MoveAtBeginningOfChain before this (with the same qubits, of course), otherwise it will give wrong
-    // results
+    // Moving the requested qubits toward the beginning is optional and can shorten the sampled prefix.
     std::unordered_map<IndexType, bool> MeasureNoCollapse(const std::set<IndexType> &qubits) override
     {
-        if (qubits.empty())
-            return {};
-        ValidateQubitSet(qubits);
-
-        std::set<IndexType> mappedQubits;
-        for (const auto qubit : qubits)
-            mappedQubits.insert(qubitsMap[qubit]);
-
-        const auto measuredQubits = impl.MeasureNoCollapse(mappedQubits);
-
-        std::unordered_map<IndexType, bool> res;
-        for (const auto &[qubit, val] : measuredQubits)
-            res[qubitsMapInv[qubit]] = val;
-
-        return res;
+        return impl.SampleSubset(qubits, &qubitsMap);
     }
 
   private:

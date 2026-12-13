@@ -38,20 +38,26 @@ namespace TensorNetworks
 class TensorBondSVD
 {
   public:
-    void compute(const Eigen::MatrixXcd &matrix, bool allowThreads)
+    template <class Derived> static bool UseLapack(const Eigen::MatrixBase<Derived> &matrix, bool allowThreads)
     {
         // A library can run its own worker pool outside the OpenMP guard. Never change
         // its process-wide thread count while other simulators may be executing.
-        useLapack = allowThreads;
 #ifdef QCSIM_LAPACKE_SINGLE_THREADED
-        useLapack = true;
+        return true;
 #elif defined(QCSIM_LAPACKE_OPENBLAS)
         const int workers = openblas_get_num_threads();
         // OpenBLAS starts parallel work even on modest splits. A large pool can
         // cost more than the decomposition on both Windows and Linux.
         const bool smallSplit = std::max(matrix.rows(), matrix.cols()) <= 32;
-        useLapack = workers == 1 || (allowThreads && (workers <= 4 || smallSplit));
+        return workers == 1 || (allowThreads && (workers <= 4 || smallSplit));
+#else
+        return allowThreads;
 #endif
+    }
+
+    void compute(const Eigen::MatrixXcd &matrix, bool allowThreads)
+    {
+        useLapack = UseLapack(matrix, allowThreads);
         if (!useLapack)
         {
             eigen.compute(matrix);
