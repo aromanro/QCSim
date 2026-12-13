@@ -28,6 +28,25 @@ inline bool Run()
         chain.SetMultithreading(false);
         for (int q = 0; q < 7; ++q)
             chain.ApplyGate(Gate(Unitary(4, 1024 + q), q, q + 1));
+        // Check the complex phase of the surviving amplitude as well as the
+        // projected bits. Hadamards make subsequent draws sensitive to the RNG.
+        for (auto seed : {5, 37, 291})
+        {
+            auto batch = chain;
+            batch.SetSeed(seed);
+            auto individual = batch;
+            const auto outcome = batch.MeasureQubits({0, 1, 2, 3, 4, 5, 6, 7});
+            for (int q = 0; q < 8; ++q)
+                Require(outcome.at(q) == individual.MeasureQubit(q), "Full MPS measurement changed a bit");
+            Close(batch.getRegisterStorage(), individual.getRegisterStorage(), "Full MPS measurement lost the phase");
+            Require(batch.getMaxBondDimension() == 1, "Full MPS collapse left an entangled bond");
+            for (int q = 0; q < 8; ++q)
+            {
+                batch.ApplyGate(Gates::HadamardGate<>(), q);
+                individual.ApplyGate(Gates::HadamardGate<>(), q);
+            }
+            Require(batch.MeasureNoCollapse() == individual.MeasureNoCollapse(), "Full MPS readout changed the RNG");
+        }
         for (Mode mode : {Mode::DiscardedWeight, Mode::RelativeToMax})
         {
             chain.setTruncationMode(mode);

@@ -265,7 +265,9 @@ materializes 2^N complex doubles in logical order and rejects N >= 32.
 through the last requested physical site, so moving a frequently sampled subset
 toward the beginning can shorten each draw.
 
-`MeasureQubits` visits sites in physical order. On a canonical chain it
+`MeasureQubits` visits sites in physical order. Full readout of an exact
+canonical chain can propagate a single row of amplitudes and keep the phase
+of the measured string without any bond decompositions. Partial readout
 propagates each projection to the next requested site and finishes the sweep
 at the last measurement. A threshold applies to the splits the batch performs.
 Once a split discards Schmidt values, subsequent measurements use both

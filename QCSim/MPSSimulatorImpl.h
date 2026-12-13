@@ -485,6 +485,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             (qubits.size() == gammas.size() || !limitEntanglement || singularValueThreshold == 0. ||
              std::none_of(lambdas.begin(), lambdas.end(), wouldCut)))
         {
+            if (qubits.size() == gammas.size() && weakBranchThreshold == 0.)
+                return MeasureCanonicalRegister();
             const auto last = --qubits.end();
             while (it != last && canonicalFormExact)
             {
@@ -500,6 +502,38 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     }
 
   private:
+    // A fully measured prefix has rank one. Contract its row into the next
+    // site and weigh both outcomes directly against the orthonormal suffix.
+    // Only the final scalar phase survives in the projected product state.
+    std::unordered_map<IndexType, bool> MeasureCanonicalRegister()
+    {
+        std::unordered_map<IndexType, bool> result;
+        result.reserve(gammas.size());
+        std::vector<bool> bits(gammas.size());
+        Eigen::RowVectorXcd prefix = Eigen::RowVectorXcd::Ones(1), branches;
+        for (IndexType q = 0; q < static_cast<IndexType>(gammas.size()); ++q)
+        {
+            const auto &site = gammas[q];
+            const IndexType rank = site.dimension(2);
+            branches.noalias() = prefix * Eigen::Map<const MatrixClass>(site.data(), site.dimension(0), 2 * rank);
+            // Columns interleave the physical index with the outgoing bond.
+            const Eigen::Map<const MatrixClass> pair(branches.data(), 2, rank);
+            const double zero = pair.row(0).squaredNorm(), one = pair.row(1).squaredNorm();
+            const double total = zero + one;
+            if (!(total > 0.) || !std::isfinite(total))
+                throw std::domain_error("MPS measurement has no finite nonzero norm");
+            const bool bit = !PickZeroMeasurement(1. - uniformZeroOne(rng), zero / total);
+            bits[q] = bit;
+            result.emplace(q, bit);
+            prefix = pair.row(bit) / std::sqrt(bit ? one : zero);
+        }
+        const bool discarded = schmidtValuesDiscarded;
+        setToBasisState(bits);
+        schmidtValuesDiscarded = discarded;
+        gammas.back()(0, bits.back(), 0) = prefix[0];
+        return result;
+    }
+
     bool MeasureCanonicalQubit(IndexType qubit, double rndVal, IndexType next)
     {
         const auto [zeroMeasured, probability] = DrawCanonicalMeasurement(qubit, rndVal);
