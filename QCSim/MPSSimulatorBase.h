@@ -34,9 +34,10 @@ class MPSSimulatorBaseState : public MPSSimulatorStateInterface
 
     std::vector<MPSSimulatorInterface::LambdaType> lambdas;
     std::vector<MPSSimulatorInterface::GammaType> gammas;
-    // see MPSSimulatorBase::canonicalFormExact and schmidtValuesDiscarded
+    // See the corresponding MPSSimulatorBase members.
     bool canonicalFormExact = true;
     bool schmidtValuesDiscarded = false;
+    double weakBranchThreshold = 0.;
 };
 
 // this is separated from the actual simulator to reduce the class complexity
@@ -116,6 +117,7 @@ class MPSSimulatorBase : public MPSSimulatorInterface
         gammas[szm1](0, 1, 0) = 0.;
         canonicalFormExact = true;
         schmidtValuesDiscarded = false;
+        weakBranchThreshold = 0.;
     }
 
     void InitOnesState() override
@@ -137,6 +139,7 @@ class MPSSimulatorBase : public MPSSimulatorInterface
         gammas[szm1](0, 1, 0) = 1.;
         canonicalFormExact = true;
         schmidtValuesDiscarded = false;
+        weakBranchThreshold = 0.;
     }
 
     void setToQubitState(IndexType q) override
@@ -327,6 +330,7 @@ class MPSSimulatorBase : public MPSSimulatorInterface
         state->gammas = gammas;
         state->canonicalFormExact = canonicalFormExact;
         state->schmidtValuesDiscarded = schmidtValuesDiscarded;
+        state->weakBranchThreshold = weakBranchThreshold;
 
         return state;
     }
@@ -342,6 +346,7 @@ class MPSSimulatorBase : public MPSSimulatorInterface
         gammas = stateRef->gammas;
         canonicalFormExact = stateRef->canonicalFormExact;
         schmidtValuesDiscarded = stateRef->schmidtValuesDiscarded;
+        weakBranchThreshold = stateRef->weakBranchThreshold;
     }
 
     void setStateDestructive(std::shared_ptr<MPSSimulatorStateInterface> &state) override
@@ -355,6 +360,7 @@ class MPSSimulatorBase : public MPSSimulatorInterface
         gammas.swap(stateRef->gammas);
         canonicalFormExact = stateRef->canonicalFormExact;
         schmidtValuesDiscarded = stateRef->schmidtValuesDiscarded;
+        weakBranchThreshold = stateRef->weakBranchThreshold;
     }
 
     void print() const override
@@ -673,13 +679,17 @@ class MPSSimulatorBase : public MPSSimulatorInterface
     // if false, the SVDs (and the matrix products) are done single threaded, see SetMultithreading
     bool enableMultithreading = true;
 
-    // The right canonical form is exact as long as no gate discards Schmidt values. A truncation at one bond leaves
+    // The right canonical form is accurate to roundoff until a user cut. A truncation at one bond leaves
     // the stored lambdas of the other bonds, and the orthonormality of the tensors to its left, approximate: whatever
     // reads the environments of a site from them (the probabilities of a measurement, of a Kraus operator) is then
     // off by an amount of the order of the weight discarded. False from such a truncation until the form is rebuilt
     // from the tensors (ReCanonicalize) or the chain is reset; the gauge mode of MPSSimulatorImpl computes its
     // environments from the tensors instead of taking them from the form while this is false.
     bool canonicalFormExact = true;
+    // Numerical rank cuts can affect the relative accuracy of a tiny population even when
+    // ordinary reads are accurate. Below this population, check the tensors before reporting
+    // the value. A nonzero threshold also prevents seeding persistent Grams from the spectra.
+    double weakBranchThreshold = 0.;
     // Whether a bond or entanglement limit has discarded Schmidt values since the last reset. Diagnostics
     // and routing rollback use this history even after the caller lifts the limit.
     bool schmidtValuesDiscarded = false;

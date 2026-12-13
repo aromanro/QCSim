@@ -535,6 +535,7 @@ class MPSSimulator : public MPSSimulatorInterface,
         state->lambdas.swap(baseState->lambdas);
         state->canonicalFormExact = baseState->canonicalFormExact;
         state->schmidtValuesDiscarded = baseState->schmidtValuesDiscarded;
+        state->weakBranchThreshold = baseState->weakBranchThreshold;
         state->qubitsMap = qubitsMap;
         state->qubitsMapInv = qubitsMapInv;
         return state;
@@ -606,15 +607,20 @@ class MPSSimulator : public MPSSimulatorInterface,
         sim->impl.gammas = impl.gammas;
         sim->impl.canonicalFormExact = impl.canonicalFormExact;
         sim->impl.schmidtValuesDiscarded = impl.schmidtValuesDiscarded;
-        // A chain that keeps explicit environments (after a Kraus step) is only described with them.
+        sim->impl.weakBranchThreshold = impl.weakBranchThreshold;
+        // Implicit Grams use the clone's own lambdas. Leave invalid entries empty instead of copying stale data.
         sim->impl.gaugeMode = impl.gaugeMode;
         sim->impl.gaugeForReads = impl.gaugeForReads;
-        sim->impl.leftEnv = impl.leftEnv;
-        sim->impl.rightEnv = impl.rightEnv;
         sim->impl.leftValid = impl.leftValid;
         sim->impl.rightValid = impl.rightValid;
-        sim->impl.leftCanonical = impl.leftCanonical;
-        sim->impl.rightCanonical = impl.rightCanonical;
+        if (impl.gaugeMode)
+        {
+            sim->impl.leftEnv.resize(impl.leftEnv.size());
+            sim->impl.rightEnv.resize(impl.rightEnv.size());
+            std::copy_n(impl.leftEnv.begin(), impl.leftValid, sim->impl.leftEnv.begin());
+            std::copy(impl.rightEnv.begin() + impl.rightValid, impl.rightEnv.end(),
+                      sim->impl.rightEnv.begin() + impl.rightValid);
+        }
 
         sim->useOptimalMeetingPosition = useOptimalMeetingPosition;
         sim->meetingPositionCallback = meetingPositionCallback;
@@ -631,6 +637,7 @@ class MPSSimulator : public MPSSimulatorInterface,
             clonedSavedState->lambdas = simState->lambdas;
             clonedSavedState->canonicalFormExact = simState->canonicalFormExact;
             clonedSavedState->schmidtValuesDiscarded = simState->schmidtValuesDiscarded;
+            clonedSavedState->weakBranchThreshold = simState->weakBranchThreshold;
             clonedSavedState->qubitsMap = simState->qubitsMap;
             clonedSavedState->qubitsMapInv = simState->qubitsMapInv;
 
@@ -841,9 +848,9 @@ class MPSSimulator : public MPSSimulatorInterface,
     {
         // The lower bound on operator weight assumes the routed state still has a nonzero norm. Cuts can
         // discard its last component, and callbacks can change the state or its limits while routing.
-        return impl.limitSize || impl.limitEntanglement || impl.schmidtValuesDiscarded || !impl.canonicalFormExact ||
-               meetingPositionCallback || bondDimensionCallback || bondDimensionSummaryCallback ||
-               MPSSimulatorImpl::MayLeaveNothing(operators, count);
+        return impl.limitSize || impl.limitEntanglement || impl.schmidtValuesDiscarded ||
+               !impl.CanReuseCanonicalGrams() || meetingPositionCallback || bondDimensionCallback ||
+               bondDimensionSummaryCallback || MPSSimulatorImpl::MayLeaveNothing(operators, count);
     }
 
     // A refused operation must hide its tentative swaps and cuts from observers. Queue their historical
