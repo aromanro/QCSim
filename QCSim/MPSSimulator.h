@@ -522,16 +522,10 @@ class MPSSimulator : public MPSSimulatorInterface,
                 }
                 return true;
             }
-        if (!detail::ExactLocalProduct(matrix, local))
-        {
-            // A common positive gain cancels when normalizing this gate.
-            // Retain its phase and require the factors to reconstruct exactly.
-            MatrixClass unit;
-            double gain;
-            if (!detail::NormalizeLocalProduct(matrix, 1 << n, gain, unit, true) || !gain ||
-                !detail::ExactLocalProduct(unit, local))
-                return false;
-        }
+        // A common positive gain cancels when normalizing this gate.
+        double gain;
+        if (!detail::ScaledLocalProduct(matrix, local, gain))
+            return false;
         for (int i = 0; i < n; ++i)
             impl.ApplySingleQubitUnitary(qubitsMap[sites[i]], local[i]);
         return true;

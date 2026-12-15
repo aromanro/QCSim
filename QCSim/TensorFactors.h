@@ -156,17 +156,6 @@ inline bool NormalizeLocalProduct(const Eigen::MatrixXcd &matrix, int dim, doubl
 {
     if (matrix.rows() != dim || matrix.cols() != dim)
         return false;
-    if (skipUnitGain)
-    {
-        // A common scalar cannot remove entanglement in the first
-        // column. Reject a clear nonzero minor before normalizing an
-        // already tested, usually dense, two- or three-site gate.
-        const auto x = matrix(0, 0) * matrix(3, 0), y = matrix(1, 0) * matrix(2, 0);
-        const double scale = std::max(std::norm(x), std::norm(y));
-        constexpr double tolerance = 64. * std::numeric_limits<double>::epsilon();
-        if (scale >= std::numeric_limits<double>::min() && std::norm(x - y) > tolerance * tolerance * scale)
-            return false;
-    }
     if (!matrix.allFinite())
         return false;
     double peak = 0.;
@@ -191,6 +180,24 @@ inline bool NormalizeLocalProduct(const Eigen::MatrixXcd &matrix, int dim, doubl
             return false;
     }
     return true;
+}
+
+// For a product gate the first column is separable with or without a
+// common gain. A clear nonzero minor rules out both attempts. Acceptance
+// still requires exact reconstruction, including the phase.
+inline bool ScaledLocalProduct(const Eigen::MatrixXcd &matrix, Eigen::MatrixXcd local[3], double &gain)
+{
+    const auto x = matrix(0, 0) * matrix(3, 0), y = matrix(1, 0) * matrix(2, 0);
+    const double scale = std::max(std::norm(x), std::norm(y));
+    constexpr double tolerance = 64. * std::numeric_limits<double>::epsilon();
+    if (scale >= std::numeric_limits<double>::min() && std::norm(x - y) > tolerance * tolerance * scale)
+        return false;
+    gain = 1.;
+    if (ExactLocalProduct(matrix, local))
+        return true;
+    Eigen::MatrixXcd unit;
+    return NormalizeLocalProduct(matrix, static_cast<int>(matrix.rows()), gain, unit, true) && gain &&
+           ExactLocalProduct(unit, local);
 }
 
 inline bool NormalizePair(const Eigen::MatrixXcd &matrix, double &gain, Eigen::MatrixXcd &unit)

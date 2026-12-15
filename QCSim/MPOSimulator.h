@@ -1546,14 +1546,9 @@ class MPOSimulator : public MPOSimulatorInterface,
                 }
 
             MatrixClass local[3];
-            double gain = 1.;
-            if (!detail::ExactLocalProduct(matrix, local))
-            {
-                MatrixClass unit;
-                if (!detail::NormalizeLocalProduct(matrix, 1 << n, gain, unit, true) || !gain ||
-                    !detail::ExactLocalProduct(unit, local))
-                    return false;
-            }
+            double gain;
+            if (!detail::ScaledLocalProduct(matrix, local, gain))
+                return false;
             const auto apply = [&] {
                 // Keep the common squared gain outside the local unitaries.
                 // Postselection must also include it in the rollback scope.
