@@ -1181,6 +1181,58 @@ inline void ComplexSliceContractions()
     }
 }
 
+inline void ScalarPermutationChannels()
+{
+    const Matrix id = Matrix::Identity(4, 4), swap = Gates::SwapGate<>().getRawOperatorMatrix();
+    Simulator sim(4);
+    sim.ApplyGate(Gates::HadamardGate<>(), 0);
+    sim.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+    const auto before = sim.getUnnormalizedDensityMatrix();
+    const auto bonds = sim.getBondDimensions();
+    sim.setLimitBondDimension(1);
+    int cuts = 0, notifications = 0, routes = 0;
+    sim.setCutObserver([&](const auto &) { ++cuts; });
+    sim.SetBondDimensionCallback([&](const auto &) { ++notifications; });
+    sim.SetMeetingPositionCallback([&](const auto &) {
+        ++routes;
+        return 0;
+    });
+    sim.setKrausCompletenessCheck(Interface::KrausCompletenessCheck::Strict);
+    sim.ApplyKrausOperators(std::vector<Matrix>{id}, 0, 1);
+    sim.ApplyKrausOperators(std::vector<Matrix>{std::complex<double>(0., 1.) * id}, 3, 0);
+    Close(sim.getUnnormalizedDensityMatrix(), before, "Identity channel spent the lowered cap");
+    Throws<std::invalid_argument>([&] { sim.ApplyKrausOperators(std::vector<Matrix>{.5 * swap}, 0, 3); },
+                                  "Scalar SWAP bypassed strict completeness");
+    sim.ApplyKrausOperators(std::vector<Gates::AppliedGate<>>{Gates::AppliedGate<>(swap, 3, 0)});
+    Close(sim.getUnnormalizedDensityMatrix(), DenseApply(before, swap, 3, 0), "Remote Kraus SWAP lost the map");
+    sim.setKrausCompletenessCheck(Interface::KrausCompletenessCheck::Ignore);
+    sim.ApplyKrausOperators(std::vector<Matrix>{std::complex<double>(.3, .4) * swap}, 0, 3);
+    Close(sim.getUnnormalizedDensityMatrix(), Matrix(.25 * before), "Scalar SWAP lost its raw gain");
+    for (int e : {600, -600})
+        sim.ApplyKrausOperators(std::vector<Matrix>{std::ldexp(1., e) * id}, 0, 1);
+    Close(sim.getUnnormalizedDensityMatrix(), Matrix(.25 * before), "Extreme scalar channel lost its binary scale");
+    Require(sim.getBondDimensions() == bonds && cuts == 0 && routes == 0 && notifications == 6,
+            "Scalar permutation channels changed bonds, routed or misreported an update");
+    sim.ApplyKrausOperators(std::vector<Matrix>{Matrix::Zero(4, 4)}, 0, 3);
+    Close(sim.Trace(), 0., "Zero Kraus operator acted as identity");
+
+    Implementation direct(2);
+    direct.ApplyGate(Gates::HadamardGate<>(), 0);
+    direct.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+    const auto bell = direct.getUnnormalizedDensityMatrix();
+    direct.setLimitBondDimension(1);
+    direct.ApplyKrausOperators(std::vector<Matrix>{id}, 0, 1);
+    Close(direct.getUnnormalizedDensityMatrix(), bell, "Physical identity channel spent the lowered cap");
+
+    Simulator almostIdentity(2);
+    Matrix perturbed = id;
+    perturbed(3, 0) = 1E-5;
+    const auto expected = DenseApply(almostIdentity.getUnnormalizedDensityMatrix(), perturbed, 0, 1);
+    almostIdentity.ApplyKrausOperators(std::vector<Matrix>{perturbed}, 0, 1);
+    Close(almostIdentity.getUnnormalizedDensityMatrix(), expected,
+          "Almost-identity channel lost its off-diagonal entry");
+}
+
 inline void PhysicalSwaps()
 {
     Implementation prepared(5);
@@ -2132,6 +2184,7 @@ inline bool Run()
     std::cout << "\nMPO regression tests (sampling seeds 0x4D504F01 to 0x4D504F04)" << std::endl;
     const std::pair<const char *, void (*)()> tests[] = {
         {"weak operator directions", WeakOperatorDirections},
+        {"scalar permutation channels", ScalarPermutationChannels},
         {"gauge-only rank preservation", GaugeOnlyRank},
         {"three-site cut orders", ThreeSiteCutOrders},
         {"meeting-position policy", CheckMeetingPolicy},

@@ -1467,6 +1467,29 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
                 ReportTensorCut(cutObserver, cut);
     }
 
+    // Test the complete two-qubit matrix exactly. A tiny off-diagonal
+    // coefficient can be significant after subsequent postselection.
+    static bool IsScalarPermutation(const MatrixClass &matrix, bool swap)
+    {
+        const auto c = matrix(0, 0);
+        for (IndexType j = 0; j < 4; ++j)
+        {
+            const IndexType row = swap && (j == 1 || j == 2) ? 3 - j : j;
+            for (IndexType i = 0; i < 4; ++i)
+                if (matrix(i, j) != (i == row ? c : std::complex<double>{}))
+                    return false;
+        }
+        return true;
+    }
+
+    void ApplyScalarChannel(std::complex<double> c, IndexType site)
+    {
+        if (std::abs(c.real()) <= 1. && std::abs(c.imag()) <= 1. && std::norm(c) == 1.)
+            return;
+        // The local path factors the exponent before squaring extreme gains.
+        ApplyValidatedOperator(c * MatrixClass::Identity(2, 2), 1, site, 0);
+    }
+
     template <class OperatorsContainer>
     void ApplyKrausOperatorsImpl(const OperatorsContainer &ops, size_t operatorQubits, IndexType qubit,
                                  IndexType controllingQubit1)
@@ -1475,6 +1498,8 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
 
         if (operatorQubits == 1)
             ApplySingleQubitChannel(ops, qubit);
+        else if (ops.size() == 1 && IsScalarPermutation(GetOperatorMatrix(ops.front()), false))
+            ApplyScalarChannel(GetOperatorMatrix(ops.front())(0, 0), qubit);
         else
             ApplyTwoQubitChannel(ops, qubit, controllingQubit1);
     }

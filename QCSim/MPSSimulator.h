@@ -634,13 +634,7 @@ class MPSSimulator : public MPSSimulatorInterface,
 
     std::unordered_map<IndexType, bool> MeasureNoCollapse() override
     {
-        const auto measuredQubits = impl.MeasureNoCollapse();
-
-        std::unordered_map<IndexType, bool> res;
-        for (const auto &[qubit, val] : measuredQubits)
-            res[qubitsMapInv[qubit]] = val;
-
-        return res;
+        return impl.SampleAllSites(&qubitsMapInv);
     }
 
     double GetProbability(IndexType qubit, bool zeroVal = true) const override

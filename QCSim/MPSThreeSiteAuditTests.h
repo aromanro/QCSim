@@ -143,6 +143,39 @@ inline void CheckOptimizedCuts()
         }
 }
 
+inline void CheckLeftFirstCenter()
+{
+    // The second projection changes the metric seen from the first site.
+    // Query both sides of the cut and then cross the center in both directions.
+    for (bool refresh : {false, true})
+    {
+        Simulator sim(7);
+        Prepare(sim);
+        sim.setThreeQubitEnvironmentRefresh(refresh);
+        sim.setThreeQubitCutOrder(1);
+        sim.setLimitBondDimension(3);
+        const auto gate = Unitary(8, 118);
+        Vector ref = ApplyDense(sim.getRegisterStorage(), gate, {2, 4, 3});
+        ref = Truncate(Truncate(ref, 2, 3, 0., true), 3, 3, 0., true);
+        sim.ApplyGate(Gate(gate, 2, 4, 3));
+        for (int site : {2, 3, 4})
+        {
+            double p = 0.;
+            for (Eigen::Index i = 0; i < ref.size(); ++i)
+                if (!(i & (1 << site)))
+                    p += std::norm(ref(i));
+            Close(sim.GetProbability(site), p, "Left-first projection left a stale MPS environment");
+        }
+        for (int site : {1, 4, 2})
+        {
+            const auto follow = Unitary(4, 619 + site);
+            sim.ApplyGate(Gate(follow), site, site + 1);
+            ref = Truncate(ApplyDense(ref, follow, {site, site + 1}), site, 3, 0., true);
+            Close(sim.getRegisterStorage(), ref, "MPS lost the center after a left-first projection");
+        }
+    }
+}
+
 inline void CheckThresholdTies()
 {
     // Both Bell singular values come from the same Hadamard coefficient.
@@ -547,6 +580,7 @@ inline bool Run()
         CheckTruncation();
         CheckCanonicalWeights();
         CheckOptimizedCuts();
+        CheckLeftFirstCenter();
         CheckExtremeFilters();
         CheckRoutingAfterReads();
         CheckRejectedFilterRollback();

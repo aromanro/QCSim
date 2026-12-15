@@ -51,6 +51,131 @@ inline void SampleRotatedWeakBond()
     }
 }
 
+inline void SampleRareOne()
+{
+    using namespace TensorNetworkRegression;
+    // The small tail can be resolved even when subtracting it from one
+    // puts both sides of the draw at the same floating-point value.
+    constexpr size_t seed = 19819;
+    std::mt19937_64 engine(seed);
+    const double draw = 1. - std::uniform_real_distribution<double>(0., 1.)(engine);
+    for (double delta : {-2E-16, -4E-17, 4E-17, 2E-16})
+    {
+        TensorNetworks::MPSSimulator sim(2);
+        sim.ApplyGate(Gates::HadamardGate<>(), 0);
+        sim.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+        sim.ApplyGate(Gates::HadamardGate<>(), 0);
+        sim.ApplyGate(Gates::HadamardGate<>(), 1);
+        Matrix filter = Matrix::Identity(2, 2);
+        const double probability = (1. - draw) + delta;
+        filter(1, 1) = std::sqrt(probability / (1. - probability));
+        sim.ApplyKrausOperator({filter}, .5, 1);
+        const Matrix state = sim.getRegisterStorage();
+        const double p1 = (std::norm(state(1, 0)) + std::norm(state(3, 0))) / state.squaredNorm();
+        const bool expected = p1 >= 1. - draw;
+        Require(expected == (delta > 0.), "Stored rare-one population did not bracket the draw");
+        sim.SetSeed(seed);
+        const auto first = sim.MeasureNoCollapse();
+        const auto second = sim.MeasureNoCollapse();
+        Require(first.at(0) == expected && first.at(1) == expected, "Rare-one sample rounded away the smaller tail");
+        sim.SetSeed(seed);
+        auto counts = sim.SampleCounts({0, 1}, 2);
+        Require(counts[3] == size_t(expected) + size_t(second.at(0)), "Shared-prefix draw changed near the boundary");
+        Close(sim.getRegisterStorage(), state, "Near-boundary draw changed the state");
+        sim.SetSeed(seed);
+        auto scalar = sim.CloneWithRandomState();
+        Require(scalar->MeasureQubit(0) == expected, "Scalar collapse lost a rare-one draw");
+        const auto measured = sim.MeasureQubits({0, 1});
+        Require(measured == first, "Full collapse and sampling differ near a rare-one draw");
+    }
+}
+
+inline void SamplePackedOutcomes()
+{
+    using namespace TensorNetworkRegression;
+    TensorNetworks::MPSSimulator sim(12);
+    for (int q = 0; q < 12; ++q)
+        sim.ApplyGate(Gates::HadamardGate<>(), q);
+    sim.ApplyGate(Gates::SwapGate<>(), 2, 10);
+    // Both sides of the bounded histogram threshold, with repeated
+    // logical indices and a subsequent draw to check the RNG stream.
+    const std::vector<size_t> qubits{11, 3, 10, 4, 5, 6, 2, 7, 9, 8, 1, 2};
+    for (size_t shots : {1023, 1024})
+    {
+        sim.SetSeed(316);
+        auto counts = sim.SampleCounts(qubits, shots);
+        const auto next = sim.MeasureNoCollapse();
+        sim.SetSeed(316);
+        std::unordered_map<size_t, size_t> reference;
+        for (size_t i = 0; i < shots; ++i)
+        {
+            const auto bits = sim.MeasureNoCollapse();
+            size_t key = 0;
+            for (size_t j = 0; j < qubits.size(); ++j)
+                key |= size_t(bits.at(qubits[j])) << j;
+            ++reference[key];
+        }
+        Require(counts == reference && next == sim.MeasureNoCollapse(), "Packed sampling changed outcomes or draws");
+    }
+}
+
+inline void RecoverFilteredPair()
+{
+    using namespace TensorNetworkRegression;
+    for (bool positive : {false, true})
+        for (bool spectator : {false, true})
+            for (int site : {1, 2})
+                for (int exponent : {16, 52, 80})
+                {
+                    TensorNetworks::MPSSimulator sim(4);
+                    sim.setKeepNonzeroSingularValues(positive);
+                    if (spectator)
+                    {
+                        sim.ApplyGate(Gates::HadamardGate<>(), 0);
+                        sim.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+                        sim.ApplyGate(Gates::iSwapGate<>(), 1, 2);
+                        sim.ApplyGate(Gates::iSwapGate<>(), 2, 3);
+                    }
+                    sim.ApplyGate(Gates::HadamardGate<>(), 1);
+                    sim.ApplyGate(Gates::CNOTGate<>(), 2, 1);
+                    const Matrix before = sim.getRegisterStorage();
+                    sim.ApplyGate(Gates::HadamardGate<>(), 1);
+                    sim.ApplyGate(Gates::HadamardGate<>(), 2);
+                    const double eta = std::ldexp(1., -exponent);
+                    Matrix filter = Matrix::Identity(2, 2);
+                    filter(1, 1) = eta;
+                    sim.ApplyKrausOperator({filter}, .5, site);
+                    const auto attenuated = sim.getRegisterStorage();
+                    Matrix zero = Matrix::Zero(2, 2);
+                    Throws<std::domain_error>([&] { sim.ApplyKrausOperator({zero}, .5, 3 - site); },
+                                              "A zero filter on a weak bond was accepted");
+                    Close(sim.getRegisterStorage(), attenuated, "Failed filter changed the attenuated state");
+                    auto projected = sim.CloneWithRandomState();
+                    Matrix one = Matrix::Zero(2, 2);
+                    one(1, 1) = 1.;
+                    projected->ApplyKrausOperator({one}, .5, 3 - site);
+                    Matrix supported = before;
+                    for (int j = 0; j < 16; ++j)
+                        if (!(j & 2))
+                            supported(j, 0) = 0.;
+                    supported /= supported.norm();
+                    Close(projected->getRegisterStorage(), supported,
+                          "Projection on the weak component lost support or phase");
+                    filter(0, 0) = eta;
+                    filter(1, 1) = 1.;
+                    sim.ApplyKrausOperator({filter}, .5, 3 - site);
+                    Close(sim.SquaredNorm(), 1., "A strong complementary filter lost the norm");
+                    Close(sim.GetProbability(1), .5, "A strong complementary filter changed the first marginal");
+                    Close(sim.GetProbability(2), .5, "A strong complementary filter changed the second marginal");
+                    Close(sim.getRegisterStorage(), before, "A strong complementary filter changed the Bell pair");
+                    sim.ApplyGate(Gates::CNOTGate<>(), 2, 1);
+                    Matrix after(16, 1);
+                    for (int j = 0; j < 16; ++j)
+                        after(j, 0) = before(j ^ ((j & 2) << 1), 0);
+                    Close(sim.getRegisterStorage(), after, "Gate after complementary filters lost the Bell pair");
+                }
+}
+
 inline void RecoverWeakBond()
 {
     using namespace TensorNetworkRegression;
@@ -247,6 +372,9 @@ inline bool Run()
         ScaledChannels();
         RecoverWeakBond();
         SampleRotatedWeakBond();
+        SampleRareOne();
+        SamplePackedOutcomes();
+        RecoverFilteredPair();
         const Matrix id = Matrix::Identity(2, 2), pairId = Matrix::Identity(4, 4);
         Impl pair(2);
         Throws<std::domain_error>([&] { pair.ApplyKrausOperator({Matrix::Zero(4, 4)}, .5, 0, 1); },

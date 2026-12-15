@@ -1388,28 +1388,34 @@ class MPOSimulator : public MPOSimulatorInterface,
                 throw std::invalid_argument("All Kraus operators need to have the same number of qubits");
         ValidateOperatorQubits(qubitsNumber, qubit, controllingQubit1);
 
-        // Strict rejection must precede all routing SWAPs, which may compress the state.
-        if (impl.getKrausCompletenessCheck() == KrausCompletenessCheck::Strict)
-            impl.CheckKrausCompleteness(ops);
-        std::vector<MatrixClass> mappedOps;
-        mappedOps.reserve(ops.size());
-        for (const auto &op : ops)
-            mappedOps.push_back(KrausOperatorMatrix(op));
-
-        IndexType qubit1 = qubitsMap[qubit];
-        IndexType qubit2 = qubitsNumber > 1 ? qubitsMap[controllingQubit1] : qubit1;
-
-        if (qubitsNumber > 1 && std::abs(qubit1 - qubit2) > 1)
+        // Check before changing either the tensors or the logical map.
+        impl.CheckKrausCompleteness(ops);
+        if (qubitsNumber == 1)
         {
-            BringQubitsTogether(qubit, controllingQubit1);
-
-            qubit1 = qubitsMap[qubit];
-            qubit2 = qubitsMap[controllingQubit1];
-            assert(std::abs(qubit1 - qubit2) == 1);
+            impl.ApplySingleQubitChannel(ops, qubitsMap[qubit]);
+            return;
         }
-
-        impl.ApplyKrausOperators(mappedOps, qubit1, qubit2);
-        if ((bondDimensionCallback || bondDimensionSummaryCallback) && qubitsNumber > 1)
+        if (ops.size() == 1)
+        {
+            const auto &matrix = KrausOperatorMatrix(ops.front());
+            const bool swap = matrix(1, 1) != matrix(0, 0);
+            if (MPOSimulatorImpl::IsScalarPermutation(matrix, swap))
+            {
+                // K rho K† contributes only |c|² and a possible relabeling.
+                // Even an identity split could otherwise spend a lowered cap.
+                impl.ApplyScalarChannel(matrix(0, 0), qubitsMap[qubit]);
+                if (swap)
+                    ExchangeQubitPositions(qubit, controllingQubit1);
+                if (bondDimensionCallback || bondDimensionSummaryCallback)
+                    NotifyBondDimensions();
+                return;
+            }
+        }
+        if (std::abs(qubitsMap[qubit] - qubitsMap[controllingQubit1]) > 1)
+            BringQubitsTogether(qubit, controllingQubit1);
+        assert(std::abs(qubitsMap[qubit] - qubitsMap[controllingQubit1]) == 1);
+        impl.ApplyTwoQubitChannel(ops, qubitsMap[qubit], qubitsMap[controllingQubit1]);
+        if (bondDimensionCallback || bondDimensionSummaryCallback)
             NotifyBondDimensions();
     }
 
