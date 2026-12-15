@@ -1181,6 +1181,60 @@ inline void ComplexSliceContractions()
     }
 }
 
+inline void SharedBasisMixtures()
+{
+    for (int kind : {0, 1, 2})
+    {
+        std::vector<std::pair<size_t, double>> terms;
+        Matrix expected = Matrix::Zero(128, 128);
+        for (size_t i = 0; i < 32; ++i)
+        {
+            const size_t key = kind == 0 ? i : kind == 1 ? i << 2 : (53 * i + 7) % 128;
+            const double weight = i == 0 ? std::ldexp(1., -350) : double(i);
+            terms.emplace_back(key, weight);
+            terms.emplace_back(key, weight / 2.);
+            expected(key, key) = weight * 1.5;
+        }
+        expected /= expected.trace();
+        Simulator sim(7);
+        sim.ApplyGate(Gates::HadamardGate<>(), 2);
+        (void)sim.GetProbability(2);
+        sim.setLimitBondDimension(1);
+        sim.setToMixtureOfBasisStates(terms);
+        Require(sim.getMaxBondDimension() <= 8, "Shared mixture retained a full bond per term");
+        Close(sim.getUnnormalizedDensityMatrix(), expected, "Shared paths changed a diagonal mixture");
+        const auto key = terms.front().first;
+        Close(sim.getBasisStateMatrixElement(key, key) / expected(key, key), 1.,
+              "Prefix sharing lost a weak path or failed to merge a repeated mask");
+        sim.dontLimitBondDimension();
+        for (Index q : {3, 0, 5})
+        {
+            const Gates::RyGate<> rotation(.29);
+            sim.ApplyGate(rotation, q);
+            expected = DenseApply(expected, rotation.getRawOperatorMatrix(), q);
+            sim.ApplyGate(Gates::CNOTGate<>(), q + 1, q);
+            expected = DenseApply(expected, Gates::CNOTGate<>().getRawOperatorMatrix(), q + 1, q);
+        }
+        Close(sim.getUnnormalizedDensityMatrix(), expected, "Moving the mixture center changed subsequent gates");
+    }
+
+    // Bit vectors need no machine-word limit, even with repeated high bits.
+    Simulator wide(72);
+    std::vector<std::pair<std::vector<bool>, double>> states;
+    for (unsigned i = 0; i < 64; ++i)
+    {
+        std::vector<bool> bits(72);
+        for (unsigned bit = 0; bit < 6; ++bit)
+            bits[66 + bit] = ((i >> bit) & 1) != 0;
+        states.emplace_back(std::move(bits), i + 1.);
+    }
+    wide.setToMixtureOfBasisStates(states);
+    Require(wide.getMaxBondDimension() <= 8, "Shared paths grew across an inactive prefix");
+    for (const auto &[bits, weight] : states)
+        Close(wide.getBasisStateProbability(bits), weight / 2080., "High bits collided in a shared mixture");
+    Close(wide.Trace(), 1., "Shared mixture was not normalized");
+}
+
 inline void BalancedSuperoperators()
 {
     for (int dim : {4, 16})
@@ -1260,6 +1314,206 @@ inline void BalancedSuperoperators()
         Close(hidden.Trace(), 0., "Zero direct map was ignored");
         Throws<std::runtime_error>([&] { hidden.GetProbability(0); }, "Zero map allowed a probability");
     }
+}
+
+template <class Sim> void BalancedKrausChannels()
+{
+    for (int dim : {2, 4})
+        for (Index q : {0, 1})
+        {
+            Sim sim(2);
+            Matrix op = Matrix::Identity(dim, dim);
+            op(dim - 1, dim - 1) = std::ldexp(1., 700);
+            const Matrix initial = sim.getUnnormalizedDensityMatrix();
+            sim.ApplyKrausOperators(std::vector<Matrix>{op}, q, 1 - q);
+            sim.ApplyKrausOperators(std::vector<Matrix>{.6 * op, .8 * op}, q, 1 - q);
+            Close(sim.getUnnormalizedDensityMatrix(), initial, "An empty Kraus column changed the density");
+            Close(sim.Trace(), 1., "An empty Kraus column changed the trace");
+
+            // Both members share an occupied column but have distinct
+            // output bits and weights. Scale them together, in either order.
+            for (int e : {-700, 700})
+            {
+                Sim mixed(2);
+                Matrix a = Matrix::Zero(dim, dim), b = a;
+                a(0, 0) = std::ldexp(.6, e);
+                b(1, 0) = std::ldexp(.8, e);
+                a(dim - 1, dim - 1) = std::ldexp(1., -e);
+                mixed.ApplyKrausOperators(std::vector<Matrix>{a, b}, q, 1 - q);
+                Close(mixed.GetProbability(q), .36, "A scaled Kraus family changed relative branch weights");
+                mixed.ApplyOperator(Gates::SingleQubitGate<>(std::ldexp(1., -e) * Matrix::Identity(2, 2)), q);
+                Matrix expected = Matrix::Zero(4, 4);
+                expected(0, 0) = .36;
+                expected(1 << q, 1 << q) = .64;
+                Close(mixed.getUnnormalizedDensityMatrix(), expected, "Kraus scaling lost the raw branch weights");
+            }
+            sim.setKrausCompletenessCheck(Interface::KrausCompletenessCheck::Strict);
+            Throws<std::invalid_argument>([&] { sim.ApplyKrausOperators(std::vector<Matrix>{op}, q, 1 - q); },
+                                          "Occupied-column scaling bypassed strict completeness");
+            Close(sim.getUnnormalizedDensityMatrix(), initial, "A refused Kraus family changed the state");
+        }
+
+    for (int exponent : {10, 120, 300})
+    {
+        Sim sim(2);
+        const auto initial = sim.getUnnormalizedDensityMatrix();
+        for (int sign : {1, -1})
+            for (int i = 0; i < (exponent == 10 ? 60 : 5); ++i)
+                for (int q = 0; q < 2; ++q)
+                {
+                    Matrix a = Matrix::Zero(2, 2), b = a;
+                    a(0, 0) = std::ldexp(1., (q ? -sign : sign) * exponent);
+                    b(1, 1) = 1.;
+                    sim.ApplyKrausOperators(std::vector<Matrix>{a, b}, q);
+                    Close(std::ldexp(sim.Trace().real(), q ? 0 : -2 * sign * exponent), 1.,
+                          "Opposite Kraus gains overflowed a local tensor");
+                    if (q)
+                        Close(sim.GetProbability(q), 1., "Kraus balancing left a stale probability");
+                }
+        Close(sim.getUnnormalizedDensityMatrix(), initial, "Repeated reciprocal Kraus gains changed the state");
+    }
+}
+
+inline void ExactSpectators()
+{
+    // Both coefficients of the occupied input matter. If they cannot
+    // share a double exponent, refuse before publishing routing changes.
+    for (bool channel : {false, true})
+    {
+        Simulator sim(4);
+        sim.ApplyGate(Gates::HadamardGate<>(), 0);
+        sim.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+        sim.setLimitBondDimension(1);
+        const auto initial = sim.getUnnormalizedDensityMatrix();
+        const auto placement = sim.getQubitsMap();
+        int cuts = 0;
+        sim.setCutObserver([&](const auto &) { ++cuts; });
+        Matrix op = Matrix::Zero(4, 4);
+        op.row(0).setConstant(std::ldexp(1., 700));
+        op.row(3).setConstant(std::ldexp(1., -700));
+        Throws<std::runtime_error>(
+            [&] {
+                if (channel)
+                    sim.ApplyKrausOperators(std::vector<Matrix>{.6 * op, .8 * op}, 3, 0);
+                else
+                    sim.ApplyOperator(Gates::TwoQubitsGate<>(op), 3, 0);
+            },
+            "A routed MPO channel discarded a live coefficient");
+        Require(!cuts && sim.getQubitsMap() == placement, "A rejected channel published routing changes");
+        Close(sim.getUnnormalizedDensityMatrix(), initial, "A rejected channel altered the density");
+    }
+
+    const Matrix x = Gates::PauliXGate<>().getRawOperatorMatrix();
+    for (int bit : {0, 1})
+    {
+        Simulator sim(4);
+        sim.ApplyGate(Gates::HadamardGate<>(), 0);
+        sim.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+        sim.ApplyGate(Gates::HadamardGate<>(), 3);
+        sim.setLimitBondDimension(1);
+        const auto before = sim.getUnnormalizedDensityMatrix();
+        const auto placement = sim.getQubitsMap();
+        int cuts = 0, notified = 0;
+        sim.setCutObserver([&](const auto &) { ++cuts; });
+        sim.SetBondDimensionCallback([&](const auto &) { ++notified; });
+        const Index first = bit ? 0 : 3, second = bit ? 3 : 0;
+        Matrix p = Matrix::Zero(4, 4), flip = p;
+        for (int i = 0; i < 4; ++i)
+        {
+            p(i, i) = (i >> bit) & 1;
+            flip(i ^ (1 << bit), i) = 1.;
+        }
+        Matrix local = Matrix::Zero(2, 2);
+        local(1, 1) = 1.;
+        const Matrix projected = DenseApply(before, local, 3);
+        sim.ApplyOperator(Gates::TwoQubitsGate<>(p), first, second);
+        Close(sim.getUnnormalizedDensityMatrix(), projected, "A raw projector spent a spectator's bond");
+        sim.ApplyOperatorAndNormalize(Gates::TwoQubitsGate<>(p), first, second);
+        const Matrix selected = 2. * projected;
+        Close(sim.getUnnormalizedDensityMatrix(), selected, "A normalized projector spent a spectator's bond");
+
+        sim.setKrausCompletenessCheck(Interface::KrausCompletenessCheck::Strict);
+        const Matrix id = Matrix::Identity(4, 4);
+        sim.ApplyKrausOperators(
+            std::vector<Gates::AppliedGate<>>{Gates::AppliedGate<>(Matrix(.6 * id), first, second),
+                                              Gates::AppliedGate<>(Matrix(.8 * flip), first, second)});
+        const Matrix mixed = .36 * selected + .64 * DenseApply(selected, x, 3);
+        Close(sim.getUnnormalizedDensityMatrix(), mixed, "A common Kraus spectator was routed");
+        Matrix map = Matrix::Zero(16, 16);
+        for (int i = 0; i < 16; ++i)
+            map(i ^ (5 << bit), i) = std::complex<double>(0., 1.);
+        sim.ApplySuperoperator(map, first, second);
+        Close(sim.getUnnormalizedDensityMatrix(), Matrix(std::complex<double>(0., 1.) * DenseApply(mixed, x, 3)),
+              "A direct spectator changed the phase or ket/bra order");
+        Require(cuts == 0 && notified == 4 && sim.getQubitsMap() == placement,
+                "A spectator moved wires, emitted cuts or lost a notification");
+    }
+
+    Simulator mixed(2);
+    Matrix x0 = Matrix::Zero(4, 4), x1 = x0;
+    for (int i = 0; i < 4; ++i)
+    {
+        x0(i ^ 1, i) = 1.;
+        x1(i ^ 2, i) = 1.;
+    }
+    mixed.ApplyKrausOperators(std::vector<Matrix>{.6 * x0, .8 * x1}, 0, 1);
+    Close(mixed.getBasisStateMatrixElement(1, 1), .36, "Dropped a wire used by the first Kraus member");
+    Close(mixed.getBasisStateMatrixElement(2, 2), .64, "Dropped a wire used by the second Kraus member");
+    int cuts = 0;
+    mixed.setCutObserver([&](const auto &) { ++cuts; });
+    x0(3, 0) = std::ldexp(1., -100);
+    mixed.ApplyGate(Gates::TwoQubitsGate<>(x0), 0, 1);
+    Require(cuts == 1, "A nonzero spectator coupling was silently dropped");
+}
+
+inline void LogicalWireOperations()
+{
+    Simulator sim(3);
+    sim.SetInitialQubitsMap({2, 0, 1});
+    sim.ApplyGate(Gates::HadamardGate<>(), 0);
+    sim.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+    sim.ApplyGate(Gates::RyGate<>(.29), 2);
+    sim.setLimitBondDimension(1);
+    Matrix expected = sim.getUnnormalizedDensityMatrix();
+    int cuts = 0;
+    sim.setCutObserver([&](const auto &) { ++cuts; });
+    std::array<int, 3> order{0, 1, 2};
+    do
+    {
+        Matrix permutation = Matrix::Zero(8, 8);
+        for (int col = 0; col < 8; ++col)
+            permutation(((col >> order[0]) & 1) | (((col >> order[1]) & 1) << 1) | (((col >> order[2]) & 1) << 2),
+                        col) = 1.;
+        const auto saved = sim.getQubitsMap();
+        Throws<std::runtime_error>(
+            [&] { sim.ApplyOperatorAndNormalize(Gates::ThreeQubitsGate<>(1E-8 * permutation), 0, 1, 2); },
+            "A weak wire permutation passed postselection");
+        Require(sim.getQubitsMap() == saved, "A refused wire permutation committed a relabeling");
+        sim.ApplyOperator(Gates::ThreeQubitsGate<>(std::complex<double>(0., 2.) * permutation), 0, 1, 2);
+        expected = (permutation * expected * permutation.adjoint()).eval();
+        Close(sim.getUnnormalizedDensityMatrix(), Matrix(4. * expected), "A wire permutation lost its raw gain");
+        sim.ApplyOperatorAndNormalize(Gates::ThreeQubitsGate<>(permutation), 0, 1, 2);
+        expected = (permutation * expected * permutation.adjoint()).eval();
+        Close(sim.getUnnormalizedDensityMatrix(), expected, "A normalized permutation changed wire order");
+    } while (std::next_permutation(order.begin(), order.end()));
+
+    for (int mask : {1, 2, 4, 3, 5, 6, 7})
+    {
+        Matrix product = Matrix::Zero(8, 8);
+        for (int i = 0; i < 8; ++i)
+            product(i ^ mask, i) = std::complex<double>(0., 1.);
+        sim.ApplyGate(Gates::ThreeQubitsGate<>(product), 0, 1, 2);
+        expected = (product * expected * product.adjoint()).eval();
+        Close(sim.getUnnormalizedDensityMatrix(), expected, "A padded local product spent a spectator bond");
+    }
+    Matrix p = Matrix::Zero(8, 8);
+    for (int i = 4; i < 8; ++i)
+        p(i, i) = 1.;
+    sim.ApplyOperatorAndNormalize(Gates::ThreeQubitsGate<>(p), 0, 1, 2);
+    expected = (p * expected * p).eval();
+    expected /= expected.trace();
+    Close(sim.getUnnormalizedDensityMatrix(), expected, "A three-site projector lost spectator coherence");
+    Require(cuts == 0 && sim.getMaxBondDimension() == 4, "A logical operation used a physical split");
 }
 
 inline void EquivalentIdentityChannels()
@@ -2335,7 +2589,12 @@ inline bool Run()
     std::cout << "\nMPO regression tests (sampling seeds 0x4D504F01 to 0x4D504F04)" << std::endl;
     const std::pair<const char *, void (*)()> tests[] = {
         {"weak operator directions", WeakOperatorDirections},
+        {"shared basis mixtures", SharedBasisMixtures},
         {"balanced direct maps", BalancedSuperoperators},
+        {"balanced Kraus channels", BalancedKrausChannels<Simulator>},
+        {"direct balanced Kraus channels", BalancedKrausChannels<Implementation>},
+        {"exact spectators", ExactSpectators},
+        {"logical wire operations", LogicalWireOperations},
         {"equivalent identity channels", EquivalentIdentityChannels},
         {"scalar permutation channels", ScalarPermutationChannels},
         {"gauge-only rank preservation", GaugeOnlyRank},

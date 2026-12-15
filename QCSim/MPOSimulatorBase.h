@@ -256,11 +256,9 @@ class MPOSimulatorBase : public MPOSimulatorInterface
     // rho = sum_k prob_k |state_k><state_k|, with the basis states given as bit
     // vectors. The probabilities are normalized so Tr(rho) = 1.
     //
-    // A statistical mixture of basis states is a diagonal density matrix, which
-    // is represented exactly by a 'diagonal' MPO: the bond index labels the
-    // mixture term k, each site tensor is diagonal in that bond index (and has
-    // ket == bra == the basis bit of qubit i for term k), and the leftmost site
-    // carries the (normalized) probabilities. The bond lambdas are all ones.
+    // Each distinct bit string has one path of diagonal physical entries.
+    // Small lists keep a separate bond label per term. Larger lists share
+    // identical prefixes and suffixes and store the weights where they meet.
     void setToMixtureOfBasisStates(const std::vector<std::pair<std::vector<bool>, double>> &mixture) override
     {
         const size_t nrQubits = gammas.size();
@@ -316,32 +314,27 @@ class MPOSimulatorBase : public MPOSimulatorInterface
 
         // Build the complete replacement before mutating the simulator, so invalid
         // input and allocation failures leave the existing state untouched.
-        std::vector<LambdaType> newLambdas(lambdas.size(), LambdaType::Ones(nrTerms));
-        std::vector<TensorType> newGammas;
-        newGammas.reserve(nrQubits);
-
-        // each site is diagonal in the bond index k: gamma(k, bit_i(k), bit_i(k), k).
-        // the first site folds in the probabilities so the chain contraction reproduces
-        // rho = sum_k prob_k |state_k><state_k|
-        for (size_t i = 0; i < nrQubits; ++i)
+        std::vector<LambdaType> newLambdas(lambdas.size());
+        std::vector<TensorType> newGammas(nrQubits);
+        const bool shared = nrTerms >= 32;
+        IndexType center = 0;
+        if (shared)
+            center = BuildSharedMixture(states, probs, newGammas, newLambdas);
+        else
         {
-            const IndexType leftBond = (i == 0) ? 1 : nrTerms;
-            const IndexType rightBond = (i + 1 == nrQubits) ? 1 : nrTerms;
-
-            TensorType gamma(leftBond, 2, 2, rightBond);
-            gamma.setZero();
-
-            for (IndexType k = 0; k < nrTerms; ++k)
+            for (auto &bond : newLambdas)
+                bond = LambdaType::Ones(nrTerms);
+            for (size_t i = 0; i < nrQubits; ++i)
             {
-                const int bit = states[k][i] ? 1 : 0;
-                const IndexType l = (i == 0) ? 0 : k;
-                const IndexType r = (i + 1 == nrQubits) ? 0 : k;
-                const std::complex<double> val =
-                    (i == 0) ? std::complex<double>(probs[k], 0.) : std::complex<double>(1., 0.);
-                gamma(l, bit, bit, r) = val;
+                auto &gamma = newGammas[i];
+                gamma.resize(i == 0 ? 1 : nrTerms, 2, 2, i + 1 == nrQubits ? 1 : nrTerms);
+                gamma.setZero();
+                for (IndexType k = 0; k < nrTerms; ++k)
+                {
+                    const int bit = states[k][i] ? 1 : 0;
+                    gamma(i == 0 ? 0 : k, bit, bit, i + 1 == nrQubits ? 0 : k) = i == 0 ? probs[k] : 1.;
+                }
             }
-
-            newGammas.emplace_back(std::move(gamma));
         }
 
         lambdas.swap(newLambdas);
@@ -349,6 +342,8 @@ class MPOSimulatorBase : public MPOSimulatorInterface
         gammas.swap(newGammas);
         scaleExponent = 0;
         InvalidateCanonicalForm();
+        if (shared)
+            centerFirst = centerLast = center;
     }
 
     void setLimitBondDimension(IndexType chival) override
@@ -1069,6 +1064,67 @@ class MPOSimulatorBase : public MPOSimulatorInterface
     }
 
   protected:
+    // A path through either exterior is identified by its previous label
+    // and one more bit. Assign each distinct transition one new label.
+    // This gives an isometry towards the center, with no QR, SVD or cutoff.
+    IndexType BuildSharedMixture(const std::vector<std::vector<bool>> &states, const std::vector<double> &probs,
+                                 std::vector<TensorType> &sites, std::vector<LambdaType> &bonds)
+    {
+        const size_t terms = states.size();
+        if (terms > std::numeric_limits<size_t>::max() / (sites.size() + 1))
+            throw std::length_error("MPO mixture path table is too large");
+        std::vector<IndexType> paths(terms * (sites.size() + 1)), edge(2 * terms);
+        size_t first = 0, last = sites.size() - 1;
+        IndexType left = 1, right = 1;
+        while (first < last)
+        {
+            // Grow the narrower end. When only a cluster of sites varies,
+            // the weight tensor then lies inside that cluster.
+            const bool forward = left < right || (left == right && first < sites.size() - last);
+            const size_t q = forward ? first++ : last--;
+            const auto *source = paths.data() + terms * (forward ? q : q + 1);
+            auto *labels = paths.data() + terms * (forward ? q + 1 : q);
+            auto &width = forward ? left : right;
+            std::fill_n(edge.begin(), 2 * width, IndexType{-1});
+            IndexType count = 0;
+            for (size_t k = 0; k < states.size(); ++k)
+            {
+                auto &id = edge[2 * source[k] + states[k][q]];
+                if (id < 0)
+                    id = count++;
+                labels[k] = id;
+            }
+            bonds[forward ? q : q - 1] = LambdaType::Ones(count);
+            width = count;
+        }
+
+        // Allocate every changed shape before touching the old state.
+        // Consecutive imports can reuse matching tensors without depending
+        // on the allocator to retain or remap their large buffers.
+        for (size_t q = 0; q < sites.size(); ++q)
+        {
+            const IndexType L = q ? bonds[q - 1].size() : 1, R = q + 1 < sites.size() ? bonds[q].size() : 1;
+            if (gammas[q].dimension(0) != L || gammas[q].dimension(3) != R)
+                sites[q].resize(L, 2, 2, R);
+        }
+        for (size_t q = 0; q < sites.size(); ++q)
+        {
+            auto &site = sites[q];
+            if (!site.size())
+                site = std::move(gammas[q]);
+            site.setZero();
+            const auto *ids = paths.data() + q * terms;
+            for (size_t k = 0; k < terms; ++k)
+            {
+                // Shared exterior transitions must be assigned, never
+                // accumulated. Each center entry identifies one merged mask.
+                const int bit = states[k][q];
+                site(ids[k], bit, bit, ids[terms + k]) = q == first ? probs[k] : 1.;
+            }
+        }
+        return static_cast<IndexType>(first);
+    }
+
     using SiteSliceMap = Eigen::Map<const MatrixClass, 0, Eigen::OuterStride<>>;
 
     static SiteSliceMap MapSiteSlice(const TensorType &gamma, IndexType ket, IndexType bra)

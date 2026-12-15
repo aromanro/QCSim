@@ -5,6 +5,7 @@
 #include "TableTrain.h"
 #include "TensorBondSVD.h"
 #include "TensorCut.h"
+#include "TensorFactors.h"
 #include "TensorPauli.h"
 #include "TensorSampling.h"
 #include "ThreeSiteTensor.h"
@@ -1028,9 +1029,21 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         return total < 0x1p-970 || (draw == 0. && first < 0x1p-970);
     }
 
-    size_t ScaledChannelDraw(const std::vector<MatrixClass> &ops, double draw, IndexType site, bool reversed = false)
+    size_t ScaledChannelDraw(const std::vector<MatrixClass> &ops, double draw, IndexType site, bool reversed = false,
+                             bool centerPair = false)
     {
-        if (gaugeMode || !CanReuseCanonicalGrams())
+        if (centerPair)
+        {
+            // Orthogonalize the exteriors before any SVD can mix a tiny amplitude
+            // with a large one. A full boundary transfers its rows directly. The
+            // pair now carries both exterior scales and its incoming lambda is I.
+            LeaveGaugeMode();
+            for (IndexType i = 0; i < site; ++i)
+                LeftCanonicalizeSite(i, true);
+            for (IndexType i = static_cast<IndexType>(gammas.size()) - 1; i > site + 1; --i)
+                RightCanonicalizeSite(i, true);
+        }
+        else if (gaugeMode || !CanReuseCanonicalGrams())
             RestoreCanonicalForm(false);
         const IndexType dim = ops.front().rows(), left = gammas[site].dimension(0);
         const IndexType right = gammas[site + (dim == 4)].dimension(2);
@@ -1371,9 +1384,11 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             const IndexType szl = theta.rows() / 2, szr = theta.cols() / 2;
             MatrixClass weighted = theta;
             MatrixClass scratch;
+            bool explicitExterior = false;
             if (qubit1 > 0)
             {
                 const MatrixClass *left = DenseLeftEnvironment(qubit1 - 1, scratch);
+                explicitExterior = left != nullptr;
                 for (IndexType j = 0; j < 2; ++j)
                 {
                     auto rows = weighted.middleRows(j * szl, szl);
@@ -1385,6 +1400,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             }
             if (const auto *right = qubit2 < bonds ? DenseRightEnvironment(qubit2, scratch) : nullptr)
             {
+                explicitExterior = true;
                 for (IndexType k = 0; k < 2; ++k)
                 {
                     const MatrixClass block = weighted.middleCols(k * szr, szr) * right->transpose();
@@ -1432,6 +1448,25 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                 total += weights[k];
             }
 
+            // A Gram can erase an entire populated slice before computing the
+            // operator's reach. Test the original slice as well. A small draw or
+            // a low-weight family can then require all weights in one basis.
+            if (explicitExterior)
+            {
+                bool weak = false;
+                for (int a = 0; a < 4 && !weak; ++a)
+                    weak = rho(a, a).real() <= DensityRounding &&
+                           !EmptyPhysicalSlice(theta.block(row(a), col(a), szl, szr));
+                if (weak &&
+                    (random <= DensityRounding || total <= DensityRounding ||
+                     !DrawOperator(weights.data(), kraus.size(), total, DensityRounding * total, random, chosen) ||
+                     weights[chosen] <= DensityRounding * kraus[chosen].squaredNorm()))
+                {
+                    WithRollback([&]() { chosen = ScaledChannelDraw(operators, random, qubit1, reversed, true); });
+                    decomposed = true;
+                    return;
+                }
+            }
             if (NeedsScaledDraw(total, weights[0], random))
             {
                 // Merely opening the Gram cache has not changed the tensors.
@@ -1592,45 +1627,25 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     {
         Other,
         Identity,
-        Swap01,
-        Swap02,
-        Swap12
+        Swap01
     };
 
-    // Logical operations only. The physical simulator also uses an identity
-    // to split a particular bond, and a physical SWAP really moves tensors.
-    // Check every entry exactly: even a tiny coupling can be amplified later.
+    // Pair only. The physical simulator also uses an identity to split a
+    // specific bond. A logical operation must match every entry exactly.
     static ScalarAction ClassifyScalarAction(const MatrixClass &matrix)
     {
         const auto c = matrix(0, 0);
-        const IndexType dim = matrix.rows();
-        if (matrix(dim - 1, dim - 1) != c || !std::isfinite(c.real()) || !std::isfinite(c.imag()))
+        if (matrix(3, 3) != c || !std::isfinite(c.real()) || !std::isfinite(c.imag()))
             return ScalarAction::Other;
-        // Infer the putative exchange from the single-bit columns. In a
-        // triple it must act the same way for both values of the spectator.
-        IndexType a = 0, b = 0;
-        if (matrix(1, 1) != c)
+        const bool swap = matrix(1, 1) != c;
+        for (int j = 0; j < 4; ++j)
         {
-            a = 1;
-            b = dim == 4 || matrix(2, 1) == c ? 2 : 4;
-        }
-        else if (dim == 8 && matrix(2, 2) != c)
-        {
-            a = 2;
-            b = 4;
-        }
-        if (a && matrix(b, a) != c)
-            return ScalarAction::Other;
-        for (IndexType j = 0; j < dim; ++j)
-        {
-            const IndexType row = bool(j & a) != bool(j & b) ? j ^ (a | b) : j;
-            for (IndexType i = 0; i < dim; ++i)
+            const int row = swap && (j == 1 || j == 2) ? 3 - j : j;
+            for (int i = 0; i < 4; ++i)
                 if (matrix(i, j) != (i == row ? c : std::complex<double>{}))
                     return ScalarAction::Other;
         }
-        if (a == 0)
-            return ScalarAction::Identity;
-        return b == 2 ? ScalarAction::Swap01 : a == 1 ? ScalarAction::Swap02 : ScalarAction::Swap12;
+        return swap ? ScalarAction::Swap01 : ScalarAction::Identity;
     }
 
     // A one-site unitary cancels against its adjoint in every Gram containing the site. A matrix accepted
@@ -3992,7 +4007,9 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             // A logical permutation changes the placement. A weak incoming
             // bond may need a gauge repair outside its pair. Both go through
             // the serial path before staging any more independent splits.
-            if ((placement && ClassifyScalarAction(m) != ScalarAction::Other) ||
+            MatrixClass factors[3];
+            if ((placement && (ClassifyScalarAction(m) != ScalarAction::Other || detail::DropSpectator(m, 0, nullptr) ||
+                               detail::DropSpectator(m, 1, nullptr) || detail::ExactLocalProduct(m, factors))) ||
                 (first && lambdas[first - 1].tail(1)[0] < std::sqrt(std::numeric_limits<double>::epsilon())))
                 break;
             if (std::abs(a - b) != 1 || std::any_of(pairs.begin(), pairs.begin() + count,

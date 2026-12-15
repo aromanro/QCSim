@@ -357,6 +357,57 @@ inline void CheckCappedCircuit()
 
 inline void CheckLogicalPermutations()
 {
+    // Both cyclic shifts, padded single-site gates and full tensor products
+    // should preserve old entanglement even when the new cap is lower.
+    for (int kind = 0; kind < 4; ++kind)
+    {
+        MPSSimulator chain(4);
+        chain.ApplyGate(Gates::HadamardGate<>(), 0);
+        chain.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+        chain.setLimitBondDimension(1);
+        Matrix op = Matrix::Zero(8, 8);
+        for (int i = 0; i < 8; ++i)
+        {
+            const int j = kind == 0   ? ((i << 1) & 7) | (i >> 2)
+                          : kind == 1 ? (i >> 1) | ((i & 1) << 2)
+                                      : i ^ (kind == 2 ? 2 : 7);
+            op(j, i) = Complex(0., 1.);
+        }
+        const auto expected = ApplyDense(chain.getRegisterStorage(), op, {3, 0, 1});
+        int cuts = 0, updates = 0;
+        chain.setCutObserver([&](const auto &) { ++cuts; });
+        chain.SetBondDimensionSummaryCallback([&](auto) { ++updates; });
+        chain.ApplyGate(Gate(op, 3, 0, 1));
+        Close(chain.getRegisterStorage(), expected, "Logical factorization changed the phase or wire order");
+        Require(!cuts && updates == 1 && chain.getMaxBondDimension() == 2, "Unnecessary cut or notification");
+    }
+
+    for (bool positive : {false, true})
+        for (bool entangling : {false, true})
+        {
+            MPSSimulator sim(4);
+            sim.setKeepNonzeroSingularValues(positive);
+            sim.ApplyGate(Gates::HadamardGate<>(), 0);
+            sim.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+            sim.ApplyGate(Gates::HadamardGate<>(), 0);
+            sim.ApplyGate(Gates::HadamardGate<>(), 1);
+            sim.ApplyGate(Gates::HadamardGate<>(), 2);
+            const double eta = std::ldexp(1., -44);
+            Matrix a = Matrix::Identity(2, 2);
+            a(0, 0) = eta;
+            sim.ApplyKrausOperator({a}, .2, 0);
+            Matrix k = Matrix::Identity(4, 4), c = Matrix::Zero(4, 4);
+            k(1, 1) = eta;
+            k(3, 3) = entangling ? -eta : eta;
+            c(1, 1) = c(3, 3) = std::sqrt(1. - eta * eta);
+            // The first branch has mass 2 eta^2 / (1 + eta^2).
+            Require(sim.ApplyKrausOperator({k, c}, eta * eta, 1, 2) == 0, "Weak pair selected the wrong trajectory");
+            Vector target = Vector::Zero(16);
+            target[0] = target[3] = target[4] = .5;
+            target[7] = entangling ? -.5 : .5;
+            Close(sim.getRegisterStorage(), target, "Weak pair lost its conditional state");
+        }
+
     const Matrix id = Matrix::Identity(4, 4), triple = Matrix::Identity(8, 8);
     const Matrix swap = Gates::SwapGate<>().getRawOperatorMatrix(), zero = Matrix::Zero(4, 4);
     const Complex phase(0., 1.);

@@ -1238,6 +1238,7 @@ template <bool MPO, class Simulator> void CheckRoutedCutRollback()
     // selecting |1> on the last qubit leaves nothing to normalize.
     Matrix project = Matrix::Identity(8, 8);
     project.topLeftCorner(4, 4).setZero();
+    project(7, 7) = -1.; // Keep the other two wires active in the routed test.
     Throws<Refusal>([&] { filter(Gate(project, 0, 1, 2)); }, "Accepted an empty adjacent three-site branch");
     Require(bonds.empty() && sim.getQubitsMap() == placement, "Refused adjacent filter published tentative cuts");
     Close(Storage<MPO>(sim), before, "Refused adjacent filter changed the state");
@@ -1252,6 +1253,7 @@ template <bool MPO, class Simulator> void CheckRoutedCutRollback()
     });
     project = Matrix::Identity(4, 4);
     project.topLeftCorner(2, 2).setZero();
+    project(3, 3) = -1.;
     Throws<Refusal>([&] { filter(Gate(project, 0, 3)); }, "Accepted an empty two-site branch");
     Require(bonds.empty() && sim.getQubitsMap() == placement, "Refused two-site route published tentative cuts");
     Close(Storage<MPO>(sim), before, "Refused two-site route changed the state");

@@ -1224,23 +1224,12 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
                         gamma(l, ket, bra, r) *= factor;
     }
 
-    // Factor a common power out of A before A rho A^dagger. A large
-    // coefficient on an unused column must not hide a tiny occupied one.
-    // The local blocks are stored as left, (ket,bra) per site, right.
+    // Both ket and bra contribute to the support of a local map. The
+    // blocks are stored as left, (ket,bra) per site, right.
     template <int Sites, class Tensor>
-    static int64_t ScaleLocalOperator(const MatrixClass &op, const Tensor &block, bool targetFirst, MatrixClass &scaled)
+    static std::array<bool, 1 << Sites> OccupiedColumns(const Tensor &block, bool targetFirst)
     {
         constexpr int dim = 1 << Sites;
-        bool extreme = false;
-        for (int col = 0; col < dim; ++col)
-            if (OutOfRangeExponent(MaxAbs(op.col(col))))
-            {
-                extreme = true;
-                break;
-            }
-        if (!extreme)
-            return 0;
-
         std::array<bool, dim> occupied{};
         const IndexType L = block.dimension(0), R = block.dimension(2 * Sites + 1);
         for (int p = 0; p < dim * dim; ++p)
@@ -1262,12 +1251,88 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
                         break;
                     }
         }
-        scaled = op;
-        for (int col = 0; col < dim; ++col)
-            if (!occupied[col])
-                scaled.col(col).setZero();
-        const int e = OutOfRangeExponent(MaxAbs(scaled));
-        ThreeSite::ScalePowerOfTwo(scaled, -e);
+        return occupied;
+    }
+
+    // Factor before squaring the coefficients. Keep tiny absolute weights
+    // due to a common attenuation separate from cancellation residuals.
+    static bool NeedsColumnScaling(double peak)
+    {
+        return peak >= 0x1p64 || (peak != 0. && peak < 0x1p-16);
+    }
+
+    static void ScaleOccupiedCoefficients(MatrixClass &matrix, int e)
+    {
+        for (IndexType i = 0; i < matrix.size(); ++i)
+        {
+            auto &z = matrix.data()[i];
+            const auto normalized = ScaleByPowerOfTwo(z, -e);
+            if ((z.real() != 0. && normalized.real() == 0.) || (z.imag() != 0. && normalized.imag() == 0.))
+                throw std::runtime_error("MPO channel has unrepresentable relative coefficients on occupied inputs");
+            z = normalized;
+        }
+    }
+
+    template <int Sites, class Tensor>
+    static int64_t ScaleLocalOperator(const MatrixClass &op, const Tensor &block, bool targetFirst, MatrixClass &scaled)
+    {
+        for (int col = 0; col < (1 << Sites); ++col)
+            if (NeedsColumnScaling(MaxAbs(op.col(col))))
+            {
+                const auto occupied = OccupiedColumns<Sites>(block, targetFirst);
+                scaled = op;
+                for (int j = 0; j < (1 << Sites); ++j)
+                    if (!occupied[j])
+                        scaled.col(j).setZero();
+                const double peak = MaxAbs(scaled);
+                if (!NeedsColumnScaling(peak))
+                    return 0;
+                const int e = std::ilogb(peak);
+                ScaleOccupiedCoefficients(scaled, e);
+                return 2 * int64_t(e);
+            }
+        return 0;
+    }
+
+    template <int Sites, class OperatorsContainer> static bool NeedsChannelScaling(const OperatorsContainer &ops)
+    {
+        constexpr int dim = 1 << Sites;
+        std::array<double, dim> peaks{};
+        for (const auto &op : ops)
+        {
+            const auto &matrix = GetOperatorMatrix(op);
+            for (int col = 0; col < dim; ++col)
+                for (int row = 0; row < dim; ++row)
+                {
+                    const auto z = matrix(row, col);
+                    peaks[col] = std::max(peaks[col], std::max(std::abs(z.real()), std::abs(z.imag())));
+                }
+        }
+        return std::any_of(peaks.begin(), peaks.end(), NeedsColumnScaling);
+    }
+
+    // A Kraus sum needs the same binary exponent for every member, or
+    // their relative probabilities change. Ignore only empty input columns.
+    template <int Sites, class OperatorsContainer, class Tensor>
+    static int64_t ScaleChannel(const OperatorsContainer &ops, const Tensor &block, bool targetFirst,
+                                std::vector<MatrixClass> &scaled)
+    {
+        const auto occupied = OccupiedColumns<Sites>(block, targetFirst);
+        double peak = 0.;
+        scaled.reserve(ops.size());
+        for (const auto &op : ops)
+        {
+            auto &matrix = scaled.emplace_back(GetOperatorMatrix(op));
+            for (int col = 0; col < (1 << Sites); ++col)
+                if (!occupied[col])
+                    matrix.col(col).setZero();
+            peak = std::max(peak, MaxAbs(matrix));
+        }
+        if (!NeedsColumnScaling(peak))
+            return 0;
+        const int e = std::ilogb(peak);
+        for (auto &matrix : scaled)
+            ScaleOccupiedCoefficients(matrix, e);
         return 2 * int64_t(e);
     }
 
@@ -1295,17 +1360,18 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             bit = slice / 3;
         }
         const auto c = op(bit, bit);
-        const double peak = std::max(std::abs(c.real()), std::abs(c.imag()));
-        if (peak == 0.)
+        if (c == 0.)
         {
             gamma.setZero();
             return true;
         }
-        const int e = std::ilogb(peak);
-        const double gain = std::norm(ScaleByPowerOfTwo(c, -e));
-        const int shift = std::ilogb(gain);
-        const double residual = std::ldexp(gain, -shift);
-        update.removed = 2 * int64_t(e) + shift;
+        const auto squared = SquaredGain(c);
+        const double gain = squared.value.real();
+        // The largest scaled component is in [1,2), so the squared
+        // magnitude is in [1,8). Remove its last two possible bits.
+        const int shift = gain < 2. ? 0 : (gain < 4. ? 1 : 2);
+        const double residual = gain * (shift == 0 ? 1. : shift == 1 ? .5 : .25);
+        update.removed = squared.exponent + shift;
         if (residual == 1.)
         {
             // Only the global exponent changes. The Schmidt bases and
@@ -1341,19 +1407,21 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
                 ApplySingleQubitGate(gamma, operation);
         }
         if (!update.preservesGauge)
-        {
-            // Repeated ordinary filters can also shrink or grow the entire
-            // local block. Keep subsequent products and QR steps in range.
-            // Both components are contiguous. Check them in a single pass.
-            const Eigen::Map<const Eigen::VectorXd> components(reinterpret_cast<const double *>(gamma.data()),
-                                                               2 * gamma.size());
-            if (OutOfRangeExponent(components.cwiseAbs().maxCoeff()))
-            {
-                Eigen::Map<MatrixClass> values(gamma.data(), gamma.size(), 1);
-                RescaleIfOutOfRange(values, update.removed);
-            }
-        }
+            BalanceLocalResult(gamma, update.removed);
         return update;
+    }
+
+    // Repeated moderate filters can shrink or grow the entire local block
+    // even when gains on other sites keep the total trace near one.
+    static void BalanceLocalResult(TensorType &gamma, int64_t &removed)
+    {
+        const Eigen::Map<const Eigen::VectorXd> components(reinterpret_cast<const double *>(gamma.data()),
+                                                           2 * gamma.size());
+        if (OutOfRangeExponent(components.cwiseAbs().maxCoeff()))
+        {
+            Eigen::Map<MatrixClass> values(gamma.data(), gamma.size(), 1);
+            RescaleIfOutOfRange(values, removed);
+        }
     }
 
     void ApplyValidatedOperator(const MatrixClass &op, size_t operatorQubits, IndexType qubit,
@@ -1375,7 +1443,10 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             ApplyScalarChannel(op(0, 0), qubit);
             return;
         }
-        ApplyTwoQubitGate(op, qubit, controllingQubit1);
+        if (!canonicalFormValid && MaxAbs(op) >= 0x1p64)
+            WithStateRollback([&] { ApplyTwoQubitGate(op, qubit, controllingQubit1); });
+        else
+            ApplyTwoQubitGate(op, qubit, controllingQubit1);
         if (!ThreeSite::IsUnitary(op))
             InvalidateCanonicalForm(std::min(qubit, controllingQubit1), std::max(qubit, controllingQubit1));
     }
@@ -1498,6 +1569,8 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         const auto c = matrix(0, 0);
         const IndexType dim = matrix.rows();
         swap = allowSwap && matrix(1, 1) != c;
+        if (dim == 2)
+            return matrix(1, 1) == c && matrix(0, 1) == 0. && matrix(1, 0) == 0.;
         if (matrix(dim - 1, dim - 1) != c || matrix(swap ? 2 : 1, 1) != c)
             return false;
         for (IndexType j = 0; j < dim; ++j)
@@ -1546,6 +1619,13 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
 
     static ScaledScalar SquaredGain(std::complex<double> c)
     {
+        if (c.imag() == 0. && c.real() != 0.)
+        {
+            // Decompose once before squaring, even for subnormal gains.
+            int exponent;
+            const double mantissa = 2. * std::frexp(c.real(), &exponent);
+            return {mantissa * mantissa, 2 * (exponent - 1)};
+        }
         const double peak = std::max(std::abs(c.real()), std::abs(c.imag()));
         const int e = peak ? std::ilogb(peak) : 0;
         return {std::norm(ScaleByPowerOfTwo(c, -e)), 2 * e};
@@ -1615,7 +1695,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         if (operatorQubits == 1)
             ApplySingleQubitChannel(ops, qubit);
         else
-            ApplyTwoQubitChannel(ops, qubit, controllingQubit1);
+            ApplyTwoQubitChannel(ops, qubit, controllingQubit1, NeedsChannelScaling<2>(ops));
     }
 
     template <class OperatorsContainer> void CheckKrausCompleteness(const OperatorsContainer &ops) const
@@ -1917,6 +1997,11 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
 
     template <class OperatorsContainer> void ApplySingleQubitChannel(const OperatorsContainer &ops, IndexType qubit)
     {
+        if (ops.size() == 1)
+        {
+            ApplyValidatedOperator(GetOperatorMatrix(ops.front()), 1, qubit, 0);
+            return;
+        }
         const bool preservesTrace = PreservesLocalTrace(ops);
         const TensorType &original = gammas[qubit];
         const IndexType L = original.dimension(0);
@@ -1924,13 +2009,31 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         TensorType result(L, 2, 2, R);
         result.setZero();
 
+        int64_t removed = 0;
+        if (!preservesTrace && NeedsChannelScaling<1>(ops))
+        {
+            std::vector<MatrixClass> scaled;
+            removed = ScaleChannel<1>(ops, original, true, scaled);
+            AccumulateSiteChannel(scaled, original, result);
+        }
+        else
+            AccumulateSiteChannel(ops, original, result);
+        if (!preservesTrace)
+            BalanceLocalResult(result, removed);
+        gammas[qubit] = std::move(result);
+        scaleExponent += removed;
+        InvalidateCanonicalForm(qubit, qubit, preservesTrace);
+    }
+
+    template <class OperatorsContainer>
+    void AccumulateSiteChannel(const OperatorsContainer &ops, const TensorType &original, TensorType &result) const
+    {
+        const IndexType L = original.dimension(0), R = original.dimension(3);
         // Small tensors, sparse pairs and user-compressed evolution retain
         // the original arithmetic. Dense pairs can also amortize the setup.
         if (ShouldAggregateChannel(ops, L, R))
         {
             AccumulateSingleQubitChannel(ops, original, result);
-            gammas[qubit] = std::move(result);
-            InvalidateCanonicalForm(qubit, qubit, preservesTrace);
             return;
         }
 
@@ -1951,13 +2054,22 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
                                     result(l, ketOut, braOut, r) += factor * original(l, ketIn, braIn, r);
                         }
         }
-
-        gammas[qubit] = std::move(result);
-        InvalidateCanonicalForm(qubit, qubit, preservesTrace);
     }
 
     template <class OperatorsContainer>
-    void ApplyTwoQubitChannel(const OperatorsContainer &ops, IndexType qubit, IndexType controllingQubit1)
+    void ApplyTwoQubitChannel(const OperatorsContainer &ops, IndexType qubit, IndexType controllingQubit1, bool balance)
+    {
+        // Preparing a noncanonical bond can move the center before we know
+        // whether its occupied columns admit a common scale.
+        const auto apply = [&] { ApplyPairChannel(ops, qubit, controllingQubit1, balance); };
+        if (balance && !canonicalFormValid)
+            WithStateRollback(apply);
+        else
+            apply();
+    }
+
+    template <class OperatorsContainer>
+    void ApplyPairChannel(const OperatorsContainer &ops, IndexType qubit, IndexType controllingQubit1, bool balance)
     {
         const bool canonicalWeights = canonicalFormValid;
         if (!canonicalWeights)
@@ -1977,12 +2089,31 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         Eigen::Tensor<std::complex<double>, 6> result(L, R, 2, 2, 2, 2);
         result.setZero();
 
+        int64_t removed = 0;
+        if (balance)
+        {
+            std::vector<MatrixClass> scaled;
+            removed = ScaleChannel<2>(ops, theta, reversed, scaled);
+            AccumulatePairChannel(scaled, reversed, theta, result);
+        }
+        else
+            AccumulatePairChannel(ops, reversed, theta, result);
+
+        const bool truncated = DecomposeAndSetGammas(ReshapeThetaBar(result), qubit1, qubit2, true, canonicalWeights);
+        scaleExponent += removed;
+        ApplyPostTruncationPatches(truncated);
+        InvalidateCanonicalForm(qubit1, qubit2);
+    }
+
+    template <class OperatorsContainer>
+    void AccumulatePairChannel(const OperatorsContainer &ops, bool reversed,
+                               const Eigen::Tensor<std::complex<double>, 6> &theta,
+                               Eigen::Tensor<std::complex<double>, 6> &result) const
+    {
+        const IndexType L = theta.dimension(0), R = theta.dimension(5);
         if (ShouldAggregateChannel(ops, L, R))
         {
             AccumulateTwoQubitChannel(ops, reversed, theta, result);
-            const MatrixClass thetaMatrix = ReshapeThetaBar(result);
-            ApplyPostTruncationPatches(DecomposeAndSetGammas(thetaMatrix, qubit1, qubit2, true, canonicalWeights));
-            InvalidateCanonicalForm(qubit1, qubit2);
             return;
         }
 
@@ -2010,10 +2141,6 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
                                                         factor * theta(l, ket1In, bra1In, ket2In, bra2In, r);
                                         }
         }
-
-        const MatrixClass thetaMatrix = ReshapeThetaBar(result);
-        ApplyPostTruncationPatches(DecomposeAndSetGammas(thetaMatrix, qubit1, qubit2, true, canonicalWeights));
-        InvalidateCanonicalForm(qubit1, qubit2);
     }
 
     struct ThreeSiteSweep

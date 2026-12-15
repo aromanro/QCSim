@@ -391,7 +391,7 @@ class MPSSimulator : public MPSSimulatorInterface,
             MPSSimulatorImpl::RequireGateMatrixSize(gate.getRawOperatorMatrix(), gateQubits);
 
         if (gateQubits == 2 && qubit != controllingQubit1 &&
-            TryScalarGate(gate.getRawOperatorMatrix(), qubit, controllingQubit1))
+            TryPairGate(gate.getRawOperatorMatrix(), qubit, controllingQubit1))
         {
             // Named SWAPs historically only exchange labels. Matrix updates
             // still report their final dimensions, with no intermediate cuts.
@@ -466,13 +466,60 @@ class MPSSimulator : public MPSSimulatorInterface,
             ExchangeQubitPositions(qubit, other);
     }
 
-    bool TryScalarGate(const MatrixClass &matrix, IndexType qubit, IndexType other, IndexType third = 0)
+    bool TryPairGate(const MatrixClass &matrix, IndexType qubit, IndexType other)
     {
         const auto action = MPSSimulatorImpl::ClassifyScalarAction(matrix);
-        if (action == ScalarAction::Other)
+        if (action != ScalarAction::Other)
+        {
+            ApplyScalarAction(action, matrix(0, 0), qubit, other);
+            return true;
+        }
+        // In A (x) B, nonzero entries (0,0) and (3,2) require
+        // A(1,1) and B(0,0), hence (2,2). Reject controlled flips early.
+        if (matrix(0, 0) != 0. && matrix(2, 2) == 0. && matrix(3, 2) != 0.)
             return false;
-        ApplyScalarAction(action, matrix(0, 0), action == ScalarAction::Swap12 ? third : qubit,
-                          action == ScalarAction::Swap02 ? third : other);
+        return TryFactoredGate(matrix, qubit, other);
+    }
+
+    bool TryFactoredGate(const MatrixClass &matrix, IndexType qubit, IndexType other, IndexType third = 0,
+                         bool *delegatedPair = nullptr)
+    {
+        const IndexType sites[] = {qubit, other, third};
+        const int n = matrix.rows() == 4 ? 2 : 3;
+        if (n == 3)
+        {
+            int from[3];
+            if (detail::ClassifyWirePermutation(matrix, from))
+            {
+                ApplyScalarAction(ScalarAction::Identity, matrix(0, 0), qubit, other);
+                const IndexType old[] = {qubitsMap[qubit], qubitsMap[other], qubitsMap[third]};
+                for (int bit = 0; bit < 3; ++bit)
+                {
+                    qubitsMap[sites[bit]] = old[from[bit]];
+                    qubitsMapInv[old[from[bit]]] = sites[bit];
+                }
+                return true;
+            }
+        }
+        MatrixClass local[3];
+        for (int bit = 0; bit < n; ++bit)
+            if (detail::DropSpectator(matrix, bit, &local[0]))
+            {
+                const auto a = sites[bit == 0 ? 1 : 0];
+                if (n == 2)
+                    ApplyGate(Gates::SingleQubitGate<>(local[0]), a);
+                else
+                {
+                    if (delegatedPair)
+                        *delegatedPair = true;
+                    ApplyGate(Gates::TwoQubitsGate<>(local[0]), a, sites[bit == 2 ? 1 : 2]);
+                }
+                return true;
+            }
+        if (!detail::ExactLocalProduct(matrix, local))
+            return false;
+        for (int i = 0; i < n; ++i)
+            impl.ApplySingleQubitUnitary(qubitsMap[sites[i]], local[i]);
         return true;
     }
 
@@ -510,9 +557,13 @@ class MPSSimulator : public MPSSimulatorInterface,
         const auto &matrix = gate.getRawOperatorMatrix();
         ThreeSite::Validate(matrix, static_cast<IndexType>(impl.getNrQubits()), qubit, controllingQubit1,
                             controllingQubit2);
-        if (TryScalarGate(matrix, qubit, controllingQubit1, controllingQubit2))
+        // Reject before reducing the operator or opening a routed transaction.
+        if ((matrix.array() == std::complex<double>{}).all())
+            throw std::domain_error("A zero three-qubit operator cannot produce a normalized MPS");
+        bool delegatedPair = false;
+        if (TryFactoredGate(matrix, qubit, controllingQubit1, controllingQubit2, &delegatedPair))
         {
-            if (bondDimensionCallback || bondDimensionSummaryCallback)
+            if (!delegatedPair && (bondDimensionCallback || bondDimensionSummaryCallback))
                 NotifyBondDimensions();
             return;
         }
@@ -615,6 +666,27 @@ class MPSSimulator : public MPSSimulatorInterface,
                 NotifyBondDimensions();
             return chosen;
         }
+        // Only a common identity factor can be removed before the draw.
+        // Keep every member and its index, including zero-weight members.
+        if (!kraus.empty() && kraus.front().rows() == 4 && kraus.front().cols() == 4)
+            for (int bit = 0; bit < 2; ++bit)
+            {
+                if (!detail::DropSpectator(kraus.front(), bit, nullptr))
+                    continue;
+                MPSSimulatorImpl::RequireTwoQubitKrausOperators(kraus);
+                std::vector<MatrixClass> local(kraus.size());
+                size_t k = 0;
+                while (k < kraus.size() && detail::DropSpectator(kraus[k], bit, &local[k]))
+                    ++k;
+                if (k != kraus.size())
+                    continue;
+                chosen = impl.ApplyKrausOperator(local, random, qubitsMap[bit ? qubit : controllingQubit1]);
+                if (committed)
+                    *committed = true;
+                if (bondDimensionCallback || bondDimensionSummaryCallback)
+                    NotifyBondDimensions();
+                return chosen;
+            }
         if (abs(qubitsMap[qubit] - qubitsMap[controllingQubit1]) > 1)
         {
             MPSSimulatorImpl::RequireTwoQubitKrausOperators(kraus);

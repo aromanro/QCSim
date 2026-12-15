@@ -427,9 +427,13 @@ inline void CheckExtremeFilters()
     routed.ApplyGate(Gates::HadamardGate<>(), 2);
     const auto map = routed.getQubitsMap();
     const Vector routedBefore = routed.getRegisterStorage();
+    int observations = 0;
+    routed.setCutObserver([&](const auto &) { ++observations; });
+    routed.SetBondDimensionSummaryCallback([&](auto) { ++observations; });
     Throws<std::domain_error>([&] { routed.ApplyGate(Gate(Matrix::Zero(8, 8)), 0, 2, 4); },
                               "MPS routed zero operator was accepted");
     Require(routed.getQubitsMap() == map, "Rejected MPS zero operator changed routing");
+    Require(observations == 0, "Rejected MPS zero operator published a cut or a bond update");
     Close(routed.getRegisterStorage(), routedBefore, "Rejected routed MPS zero operator changed state");
     Simulator annihilated(5);
     Matrix impossible = Matrix::Identity(8, 8);
