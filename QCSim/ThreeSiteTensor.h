@@ -65,8 +65,10 @@ inline bool IsUnitary(const Matrix &gate)
 {
     // A unitary coefficient cannot exceed one. Check before forming U^dagger U
     // so extreme, finite filters cannot overflow during classification.
-    return gate.real().cwiseAbs().maxCoeff() <= 1. + 1E-12 && gate.imag().cwiseAbs().maxCoeff() <= 1. + 1E-12 &&
-           IsBoundedUnitary(gate);
+    // Inspect the interleaved components in one vectorized pass. The
+    // component bound also protects the squared norm against overflow.
+    const Eigen::Map<const Eigen::VectorXd> components(reinterpret_cast<const double *>(gate.data()), 2 * gate.size());
+    return components.cwiseAbs().maxCoeff() <= 1. + 1E-12 && IsBoundedUnitary(gate);
 }
 
 // Tensor memory order is (left, physical, right), including ket+2*bra for MPO.
