@@ -708,13 +708,33 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         // A local projection cannot grow any Schmidt rank. Propagate its
         // conditional weights up to the next requested site without spending
         // a compression budget or applying a newly lowered cap.
-        const auto refresh = [&](IndexType q) {
-            DecomposeAndSetGammasImpl(ConstructTheta(projOp, q, true, false, false), q, q + 1, SplitPurpose::Projection,
+        const auto refresh = [&](IndexType q, SplitPurpose purpose = SplitPurpose::Projection) {
+            DecomposeAndSetGammasImpl(ConstructTheta(projOp, q, true, false, false), q, q + 1, purpose,
                                       lambdas[q].size());
         };
         RunMaybeSingleThreaded(enableMultithreading, [&]() {
+            IndexType repair = qubit;
             for (IndexType q = qubit; q < next && lambdas[q].size() > 1; ++q)
+            {
                 refresh(q);
+                // A tiny incoming Schmidt weight can hide an order-one loss
+                // of row orthogonality in the unweighted left tensor.
+                if (q > qubit && lambdas[q - 1].tail(1)[0] < std::sqrt(std::numeric_limits<double>::epsilon()))
+                {
+                    // The rows were orthonormal before projection onto V.
+                    // Their lost Gram matrix is positive semidefinite, so
+                    // its largest diagonal bounds every off-diagonal too.
+                    const auto &b = gammas[q];
+                    const Eigen::Map<const MatrixClass> rows(b.data(), b.dimension(0), 2 * b.dimension(2));
+                    if ((rows.rowwise().squaredNorm().array() - 1.).abs().maxCoeff() > DensityRounding)
+                        repair = q;
+                }
+            }
+            // Rebuild these rows as right singular vectors. A gauge pass
+            // preserves support and never applies a second rank cutoff.
+            for (IndexType q = repair; q > qubit; --q)
+                if (lambdas[q - 1].size() > 1)
+                    refresh(q - 1, SplitPurpose::Gauge);
             for (IndexType q = qubit; q > 0 && lambdas[q - 1].size() > 1; --q)
                 refresh(q - 1);
         });

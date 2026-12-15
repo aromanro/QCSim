@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -376,6 +377,8 @@ class MPOSimulator : public MPOSimulatorInterface,
         {
             ThreeSite::Validate(gate.getRawOperatorMatrix(), static_cast<IndexType>(impl.getNrQubits()), qubit,
                                 controllingQubit1, controllingQubit2);
+            if (TryScalarOperator(gate, qubit, controllingQubit1, false))
+                return;
             BringThreeQubitsTogether(qubit, controllingQubit1, controllingQubit2);
             impl.ApplyGate(gate, qubitsMap[qubit], qubitsMap[controllingQubit1], qubitsMap[controllingQubit2]);
             if (bondDimensionCallback || bondDimensionSummaryCallback)
@@ -463,6 +466,8 @@ class MPOSimulator : public MPOSimulatorInterface,
         const auto &matrix = op.getRawOperatorMatrix();
         ThreeSite::Validate(matrix, static_cast<IndexType>(impl.getNrQubits()), qubit, controllingQubit1,
                             controllingQubit2);
+        if (TryScalarOperator(op, qubit, controllingQubit1, true))
+            return;
         const IndexType first =
             std::min({qubitsMap[qubit], qubitsMap[controllingQubit1], qubitsMap[controllingQubit2]});
         const IndexType last = std::max({qubitsMap[qubit], qubitsMap[controllingQubit1], qubitsMap[controllingQubit2]});
@@ -516,17 +521,25 @@ class MPOSimulator : public MPOSimulatorInterface,
             throw std::invalid_argument("A superoperator must be a finite 4x4 or 16x16 matrix");
         ValidateOperatorQubits(qubitsNumber, qubit, controllingQubit1);
 
-        IndexType qubit1 = qubitsMap[qubit];
-        IndexType qubit2 = qubitsNumber > 1 ? qubitsMap[controllingQubit1] : qubit1;
-        if (qubitsNumber > 1 && std::abs(qubit1 - qubit2) > 1)
+        bool swap = false;
+        if (MPOSimulatorImpl::IsScalarPermutation(superoperator, swap, qubitsNumber == 2))
         {
-            BringQubitsTogether(qubit, controllingQubit1);
-            qubit1 = qubitsMap[qubit];
-            qubit2 = qubitsMap[controllingQubit1];
-            assert(std::abs(qubit1 - qubit2) == 1);
+            impl.ApplyScalarFactor({superoperator(0, 0), 0}, qubitsMap[qubit]);
+            if (swap)
+                ExchangeQubitPositions(qubit, controllingQubit1);
         }
-
-        impl.ApplySuperoperator(superoperator, qubit1, qubit2);
+        else
+        {
+            const bool balance = MPOSimulatorImpl::NeedsMapScaling(superoperator);
+            const auto apply = [&]() {
+                const auto [first, second] = RouteOperatorQubits(qubit, controllingQubit1, qubitsNumber);
+                impl.ApplyValidatedSuperoperator(superoperator, first, second, balance);
+            };
+            if (balance && qubitsNumber == 2 && std::abs(qubitsMap[qubit] - qubitsMap[controllingQubit1]) > 1)
+                WithRoutingRollback(apply);
+            else
+                apply();
+        }
         if ((bondDimensionCallback || bondDimensionSummaryCallback) && qubitsNumber > 1)
             NotifyBondDimensions();
     }
@@ -1330,16 +1343,29 @@ class MPOSimulator : public MPOSimulatorInterface,
         return true;
     }
 
+    bool TryScalarOperator(const GateClass &op, IndexType qubit, IndexType controllingQubit1, bool normalize)
+    {
+        bool swap = false;
+        const auto &matrix = op.getRawOperatorMatrix();
+        const bool pair = matrix.rows() == 4;
+        if (!MPOSimulatorImpl::IsScalarPermutation(matrix, swap, pair))
+            return false;
+        if (pair)
+            ValidateOperatorQubits(2, qubit, controllingQubit1);
+        // Check the prospective weight before committing a logical exchange.
+        impl.ApplyScalarChannel(matrix(0, 0), qubitsMap[qubit], normalize);
+        if (swap)
+            ExchangeQubitPositions(qubit, controllingQubit1);
+        // Named raw SWAPs historically only exchange labels.
+        if ((bondDimensionCallback || bondDimensionSummaryCallback) && (normalize || !op.isSwapGate()))
+            NotifyBondDimensions();
+        return true;
+    }
+
     void ApplyValidatedOperator(const GateClass &op, IndexType qubit, IndexType controllingQubit1, size_t qubitsNumber)
     {
-        // SWAP rho SWAP^dagger only exchanges where the two logical qubits live, so it is applied to the map:
-        // no routing, no tensor update, no truncation and no bond dimension change to report
-        if (qubitsNumber == 2 && op.isSwapGate())
-        {
-            ValidateOperatorQubits(qubitsNumber, qubit, controllingQubit1);
-            ExchangeQubitPositions(qubit, controllingQubit1);
+        if (qubitsNumber == 2 && TryScalarOperator(op, qubit, controllingQubit1, false))
             return;
-        }
 
         if (qubitsNumber == 2 && useOptimalMeetingPosition && !meetingPositionCallback && !bondDimensionCallback &&
             !bondDimensionSummaryCallback)
@@ -1360,6 +1386,8 @@ class MPOSimulator : public MPOSimulatorInterface,
     void ApplyValidatedOperatorAndNormalize(const GateClass &op, IndexType qubit, IndexType controllingQubit1,
                                             size_t qubitsNumber)
     {
+        if (qubitsNumber == 2 && TryScalarOperator(op, qubit, controllingQubit1, true))
+            return;
         ValidateOperatorQubits(qubitsNumber, qubit, controllingQubit1);
         if (qubitsNumber > 1 && std::abs(qubitsMap[qubit] - qubitsMap[controllingQubit1]) > 1)
             WithRoutingRollback([&]() {
@@ -1383,33 +1411,26 @@ class MPOSimulator : public MPOSimulatorInterface,
 
         // Validate every matrix and every relevant target before routing performs swaps.
         const size_t qubitsNumber = ValidateOperatorMatrix(KrausOperatorMatrix(ops.front()));
-        for (const auto &op : ops)
-            if (ValidateOperatorMatrix(KrausOperatorMatrix(op)) != qubitsNumber)
+        for (auto it = std::next(ops.begin()); it != ops.end(); ++it)
+            if (ValidateOperatorMatrix(KrausOperatorMatrix(*it)) != qubitsNumber)
                 throw std::invalid_argument("All Kraus operators need to have the same number of qubits");
         ValidateOperatorQubits(qubitsNumber, qubit, controllingQubit1);
 
         // Check before changing either the tensors or the logical map.
         impl.CheckKrausCompleteness(ops);
+        bool swap = false;
+        if (impl.TryScalarChannel(ops, qubitsMap[qubit], swap, qubitsNumber == 2))
+        {
+            if (swap)
+                ExchangeQubitPositions(qubit, controllingQubit1);
+            if (qubitsNumber == 2 && (bondDimensionCallback || bondDimensionSummaryCallback))
+                NotifyBondDimensions();
+            return;
+        }
         if (qubitsNumber == 1)
         {
             impl.ApplySingleQubitChannel(ops, qubitsMap[qubit]);
             return;
-        }
-        if (ops.size() == 1)
-        {
-            const auto &matrix = KrausOperatorMatrix(ops.front());
-            const bool swap = matrix(1, 1) != matrix(0, 0);
-            if (MPOSimulatorImpl::IsScalarPermutation(matrix, swap))
-            {
-                // K rho K† contributes only |c|² and a possible relabeling.
-                // Even an identity split could otherwise spend a lowered cap.
-                impl.ApplyScalarChannel(matrix(0, 0), qubitsMap[qubit]);
-                if (swap)
-                    ExchangeQubitPositions(qubit, controllingQubit1);
-                if (bondDimensionCallback || bondDimensionSummaryCallback)
-                    NotifyBondDimensions();
-                return;
-            }
         }
         if (std::abs(qubitsMap[qubit] - qubitsMap[controllingQubit1]) > 1)
             BringQubitsTogether(qubit, controllingQubit1);

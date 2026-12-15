@@ -1259,12 +1259,17 @@ template <bool MPO, class Simulator> void CheckRoutedCutRollback()
     clone->ApplyGate(Gates::CNOTGate<>(), 1, 0);
     Require(bonds == std::vector<Eigen::Index>{0}, "A clone inherited its source's pending cuts");
 
+    // Keep a scalar action on the occupied inputs while requiring a real
+    // split. An exact identity can bypass routing and has no cuts to report.
+    Matrix trial = .5 * Matrix::Identity(8, 8);
+    if constexpr (MPO)
+        trial(7, 7) = -.5;
     bonds.clear();
-    filter(Gate(Matrix(.5 * Matrix::Identity(8, 8)), 0, 1, 2));
+    filter(Gate(trial, 0, 1, 2));
     Require(bonds == std::vector<Eigen::Index>{1, 0}, "Adjacent filter lost or reordered its committed cuts");
 
     bonds.clear();
-    filter(Gate(Matrix(.5 * Matrix::Identity(8, 8)), 0, 2, 3));
+    filter(Gate(trial, 0, 2, 3));
     Require(bonds == std::vector<Eigen::Index>{0, 2, 1}, "Committed route lost or reordered its cuts");
     Close(Storage<MPO>(sim), before, "Committing a normalized scalar changed the state");
 }

@@ -1181,6 +1181,151 @@ inline void ComplexSliceContractions()
     }
 }
 
+inline void BalancedSuperoperators()
+{
+    for (int dim : {4, 16})
+    {
+        const Matrix id = Matrix::Identity(dim, dim);
+        for (bool scalar : {false, true})
+            for (int sign : {-1, 1})
+            {
+                Simulator sim(2);
+                int site = 0, exponent = 0;
+                for (int power : {60, -60, 1020, -1020})
+                {
+                    Matrix map = id;
+                    const double gain = std::ldexp(1., sign * power);
+                    if (scalar)
+                        map *= gain;
+                    else
+                        map(0, 0) = gain;
+                    sim.ApplySuperoperator(map, site, 1 - site);
+                    exponent += sign * power;
+                    Close(std::ldexp(sim.Trace().real(), -exponent), 1., "Direct map lost its raw scale");
+                    Close(sim.GetProbability(site), 1., "Direct scale affected the probability");
+                    site = 1 - site;
+                }
+                Close(sim.getUnnormalizedDensityMatrix()(0, 0), 1., "Opposite direct gains failed to cancel");
+                sim.ApplySuperoperator(std::ldexp(1., -60) * id, 0, 1);
+                Require(!sim.MeasureQubit(0), "Factored attenuation changed collapse");
+            }
+
+        const double huge = std::ldexp(1., 1020), tiny = 1. / huge;
+        for (bool scalar : {false, true})
+        {
+            Simulator attenuated(2);
+            Matrix op = id;
+            if (scalar)
+                op *= .75;
+            else
+                op(0, 0) = std::ldexp(1., -30);
+            const int count = scalar ? 150 : 2;
+            for (int i = 0; i < count; ++i)
+                attenuated.ApplySuperoperator(op, 0, 1);
+            Close(attenuated.Trace() / std::pow(op(0, 0).real(), count), 1., "Repeated direct gains lost their scale");
+            Close(attenuated.GetProbability(0), 1., "Repeated attenuation changed probabilities");
+            Require(!attenuated.MeasureQubit(0), "Repeated attenuation changed collapse");
+        }
+        const int last = dim - 1;
+        Matrix map = Matrix::Zero(dim, dim);
+        map(last, 0) = tiny;
+        map(0, last) = huge;
+        Simulator hidden(2);
+        hidden.ApplySuperoperator(map, 1, 0);
+        Close(hidden.Trace() / tiny, 1., "Unused map column hid the occupied column");
+        Close(hidden.GetProbability(1), 0., "Extreme occupied column mapped to the wrong basis state");
+        hidden.ApplySuperoperator(map, 1, 0);
+        Close(hidden.Trace(), 1., "Inverting an extreme direct map lost the trace");
+
+        map(0, 0) = huge;
+        Simulator rejected(4);
+        rejected.ApplyGate(Gates::HadamardGate<>(), 0);
+        rejected.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+        rejected.setLimitBondDimension(1);
+        const auto before = rejected.getUnnormalizedDensityMatrix();
+        const auto bonds = rejected.getBondDimensions();
+        int cuts = 0;
+        rejected.setCutObserver([&](const auto &) { ++cuts; });
+        Throws<std::runtime_error>([&] { rejected.ApplySuperoperator(map, 3, 0); },
+                                   "Direct map silently discarded a live coefficient");
+        Close(rejected.getUnnormalizedDensityMatrix(), before, "Refused map changed the operator");
+        Require(rejected.getBondDimensions() == bonds && !cuts, "Refused map leaked routing cuts");
+
+        Simulator cancelling(2);
+        map(last, 0) = -std::nextafter(huge, 0.);
+        cancelling.ApplySuperoperator(map, 0, 1);
+        Throws<std::runtime_error>([&] { cancelling.MeasureQubit(0); },
+                                   "Large direct scale disguised a cancellation residual");
+        hidden.ApplySuperoperator(Matrix::Zero(dim, dim), 0, 1);
+        Close(hidden.Trace(), 0., "Zero direct map was ignored");
+        Throws<std::runtime_error>([&] { hidden.GetProbability(0); }, "Zero map allowed a probability");
+    }
+}
+
+inline void EquivalentIdentityChannels()
+{
+    const Matrix id = Matrix::Identity(4, 4), swap = Gates::SwapGate<>().getRawOperatorMatrix();
+    const Matrix direct = Matrix::Identity(16, 16);
+    Matrix exchange = Matrix::Zero(16, 16);
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j)
+            exchange.block<4, 4>(4 * i, 4 * j) = swap(i, j) * swap;
+    for (int q : {1, 3})
+    {
+        Simulator sim(4);
+        sim.ApplyGate(Gates::HadamardGate<>(), 0);
+        sim.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+        const auto before = sim.getUnnormalizedDensityMatrix();
+        const auto bonds = sim.getBondDimensions();
+        const auto exchanged = DenseApply(before, swap, 0, q);
+        sim.setLimitBondDimension(1);
+        int notifications = 0, cuts = 0, routes = 0;
+        sim.SetBondDimensionCallback([&](const auto &) { ++notifications; });
+        sim.setCutObserver([&](const auto &) { ++cuts; });
+        sim.SetMeetingPositionCallback([&](const auto &) {
+            ++routes;
+            return 0;
+        });
+        sim.ApplySuperoperator(direct, 0, q);
+        sim.ApplyOperator(Gates::TwoQubitsGate<>(id), 0, q);
+        sim.ApplyOperatorAndNormalize(Gates::AppliedGate<>(id, 0, q));
+        const Gates::AppliedGate<> triple(Matrix(2. * Matrix::Identity(8, 8)), 0, q, 2);
+        sim.ApplyOperator(triple);
+        Close(sim.getUnnormalizedDensityMatrix(), Matrix(4. * before), "Three-site identity changed the density");
+        sim.ApplyOperatorAndNormalize(triple);
+        sim.setKrausCompletenessCheck(Interface::KrausCompletenessCheck::Strict);
+        sim.ApplyKrausOperators(std::vector<Matrix>{.6 * id, .8 * id}, 0, q);
+        Close(sim.getUnnormalizedDensityMatrix(), before, "Equivalent identity spent the lowered budget");
+        Throws<std::invalid_argument>([&] { sim.ApplyKrausOperators(std::vector<Matrix>{.6 * swap, .7 * swap}, 0, q); },
+                                      "Incomplete SWAP channel bypassed the strict check");
+        Throws<std::runtime_error>([&] { sim.ApplyOperatorAndNormalize(Gates::TwoQubitsGate<>(1E-7 * swap), 0, q); },
+                                   "Weak normalized SWAP bypassed the weight guard");
+        Close(sim.getUnnormalizedDensityMatrix(), before, "A rejected SWAP committed a relabeling");
+        sim.ApplyKrausOperators(std::vector<Matrix>{Matrix::Zero(4, 4), .6 * swap, .8 * swap}, q, 0);
+        Close(sim.getUnnormalizedDensityMatrix(), exchanged, "SWAP channel changed the density");
+        const std::complex<double> phase(0., 2.);
+        sim.ApplySuperoperator(phase * exchange, 0, q);
+        Close(sim.getUnnormalizedDensityMatrix(), Matrix(phase * before), "Direct SWAP lost its scalar phase");
+        Throws<std::runtime_error>([&] { sim.ApplyOperatorAndNormalize(Gates::TwoQubitsGate<>(id), 0, q); },
+                                   "Normalized identity accepted an imaginary trace");
+        sim.ApplySuperoperator(direct / phase, q, 0);
+        sim.ApplyOperator(Gates::TwoQubitsGate<>(phase * swap), 0, q);
+        Close(sim.getUnnormalizedDensityMatrix(), Matrix(4. * exchanged), "Raw SWAP did not square its gain");
+        sim.ApplyOperatorAndNormalize(Gates::TwoQubitsGate<>(phase * swap), q, 0);
+        Close(sim.getUnnormalizedDensityMatrix(), before, "Normalized SWAP failed to restore unit trace");
+        Require(notifications == 11 && !cuts && !routes && sim.getBondDimensions() == bonds,
+                "Equivalent maps changed bonds, routed or misreported an update");
+    }
+
+    Simulator mixed(2);
+    mixed.setToBasisState(size_t{1});
+    mixed.ApplyKrausOperators(std::vector<Matrix>{.6 * id, .8 * swap}, 0, 1);
+    Close(mixed.GetProbability(0), .64, "Different permutations were merged");
+    for (int e : {650, -650})
+        mixed.ApplyKrausOperators(std::vector<Matrix>{std::ldexp(.6, e) * id, std::ldexp(.8, e) * id}, 1, 0);
+    Close(mixed.Trace(), 1., "Extreme multi-Kraus scale did not cancel");
+}
+
 inline void ScalarPermutationChannels()
 {
     const Matrix id = Matrix::Identity(4, 4), swap = Gates::SwapGate<>().getRawOperatorMatrix();
@@ -1492,7 +1637,8 @@ inline void HermitizeTrace()
 template <class Sim> void CheckWeightBeforePatches()
 {
     const std::vector<std::pair<size_t, double>> mixture{{0, .1}, {1, .2}, {2, .3}, {3, .4}};
-    const Matrix identity = Matrix::Identity(4, 4);
+    // A genuine update must spend the new budget. A scalar identity skips the split.
+    const Matrix op = Gates::CNOTGate<>().getRawOperatorMatrix();
     // An ordinary operator on an operator of large trace: applied, and equal to the gate followed by its patches.
     Sim large(2), gate(2);
     for (Sim *sim : {&large, &gate})
@@ -1503,11 +1649,12 @@ template <class Sim> void CheckWeightBeforePatches()
         sim->setLimitBondDimension(1);
     }
     Require(std::abs(large.Trace() - 1E14) < 1., "The scaled mixture does not have the trace it was given");
-    large.ApplyOperatorAndNormalize(Gates::TwoQubitsGate<>(identity), 1, 0);
-    gate.ApplyGate(Gates::TwoQubitsGate<>(identity), 1, 0);
+    large.ApplyOperatorAndNormalize(Gates::TwoQubitsGate<>(op), 1, 0);
+    gate.ApplyGate(Gates::TwoQubitsGate<>(op), 1, 0);
+    Require(large.getMaxBondDimension() == 1, "The normalization fixture did not truncate");
     Close(large.Trace(), 1., "A normalized operator that truncates did not leave a trace of one");
     Close(large.getUnnormalizedDensityMatrix(), gate.getUnnormalizedDensityMatrix(),
-          "A normalized identity that truncates differs from the gate and its patches");
+          "A normalized operator that truncates differs from the gate and its patches");
     // A weight within rounding is refused with the trace patch as without it.
     for (const bool restore : {false, true})
     {
@@ -1516,9 +1663,8 @@ template <class Sim> void CheckWeightBeforePatches()
         weak.setRestoreTraceAfterTruncation(restore);
         weak.setLimitBondDimension(1);
         const Matrix before = weak.getUnnormalizedDensityMatrix();
-        Throws<std::runtime_error>(
-            [&] { weak.ApplyOperatorAndNormalize(Gates::TwoQubitsGate<>(1E-7 * identity), 1, 0); },
-            "The restored trace hid a weight within rounding");
+        Throws<std::runtime_error>([&] { weak.ApplyOperatorAndNormalize(Gates::TwoQubitsGate<>(1E-7 * op), 1, 0); },
+                                   "The restored trace hid a weight within rounding");
         Close(weak.getUnnormalizedDensityMatrix(), before,
               "A refused normalization that truncates changed the operator");
     }
@@ -1716,7 +1862,9 @@ inline void ProjectedSupport()
         for (int order : {1, 2})
         {
             sim.setThreeQubitCutOrder(order);
-            sim.ApplyGate(Gates::AppliedGate<>(Matrix(Matrix::Identity(8, 8)), 0, 1, 2));
+            Matrix phase = Matrix::Identity(8, 8);
+            phase(7, 7) = -1.;
+            sim.ApplyGate(Gates::AppliedGate<>(phase, 0, 1, 2));
             check();
         }
         sim.ApplyGate(Gates::CNOTGate<>(), 2, 0);
@@ -1957,14 +2105,15 @@ template <class Sim> void ScaledPostselection()
                 sim.setRestoreTraceAfterTruncation(flags & 2);
                 const auto bonds = sim.getBondDimensions();
                 const auto saved = std::dynamic_pointer_cast<TensorNetworks::MPOSimulatorBaseState>(sim.getState());
-                const Matrix identity = Matrix::Identity(dim, dim);
-                const Gates::AppliedGate<> weak(Matrix(1E-7 * identity), 0, 1, 2);
+                Matrix filter = Matrix::Identity(dim, dim);
+                filter(3, 3) = .5;
+                const Gates::AppliedGate<> weak(Matrix(1E-7 * filter), 0, 1, 2);
                 Throws<std::runtime_error>([&] { sim.ApplyOperatorAndNormalize(weak); },
                                            "A repair hid a weak postselection on a scaled state");
                 const auto after = std::dynamic_pointer_cast<TensorNetworks::MPOSimulatorBaseState>(sim.getState());
                 Require(after->scaleExponent == saved->scaleExponent && sim.getBondDimensions() == bonds,
                         "A failed scaled cut changed the original scale or bonds");
-                sim.ApplyOperatorAndNormalize(Gates::AppliedGate<>(identity, 0, 1, 2));
+                sim.ApplyOperatorAndNormalize(Gates::AppliedGate<>(filter, 0, 1, 2));
                 Close(sim.Trace(), 1., "Scaled cut and repairs lost normalization");
                 Close(sim.getBasisStateMatrixElement(0, 0), 1., "Scaled cut retained the wrong branch");
             }
@@ -2082,7 +2231,9 @@ inline void ThreeSiteCutOrders()
 {
     // At cap one, the pair (.33, .27) survives one sweep's first cut
     // but only .33 survives both. The other sweep can retain .40.
-    const Gates::AppliedGate<> filter(Matrix(.5 * Matrix::Identity(8, 8)), 0, 1, 2);
+    Matrix op = .5 * Matrix::Identity(8, 8);
+    op(7, 7) = -.5; // Exercise the split while leaving the diagonal mixture unchanged apart from scale.
+    const Gates::AppliedGate<> filter(op, 0, 1, 2);
     // If both sweeps retain .40 they produce different basis states. Prefer
     // the right cut first whenever the retained weights agree.
     const std::pair<size_t, bool> cases[] = {{6, false}, {3, false}, {6, true}};
@@ -2102,7 +2253,7 @@ inline void ThreeSiteCutOrders()
             if (tie)
             {
                 const auto before = sim.getUnnormalizedDensityMatrix();
-                const Gates::AppliedGate<> tiny(Matrix(1E-12 * Matrix::Identity(8, 8)), 0, 1, 2);
+                const Gates::AppliedGate<> tiny(Matrix(1E-12 * op), 0, 1, 2);
                 Throws<std::runtime_error>([&]() { sim.ApplyOperatorAndNormalize(tiny); },
                                            "Unresolved three-site branch was accepted");
                 Require(cuts.empty(), "Failed three-site postselection reported trial cuts");
@@ -2184,6 +2335,8 @@ inline bool Run()
     std::cout << "\nMPO regression tests (sampling seeds 0x4D504F01 to 0x4D504F04)" << std::endl;
     const std::pair<const char *, void (*)()> tests[] = {
         {"weak operator directions", WeakOperatorDirections},
+        {"balanced direct maps", BalancedSuperoperators},
+        {"equivalent identity channels", EquivalentIdentityChannels},
         {"scalar permutation channels", ScalarPermutationChannels},
         {"gauge-only rank preservation", GaugeOnlyRank},
         {"three-site cut orders", ThreeSiteCutOrders},

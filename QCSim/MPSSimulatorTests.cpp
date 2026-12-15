@@ -1601,6 +1601,41 @@ bool CanonicalFormTestMPS()
 {
     std::cout << "\nMPS simulator canonical form test (after gates, measurements and ReCanonicalize)" << std::endl;
 
+    // A projection can leave a well-normalized state but a nonorthogonal
+    // right basis behind an almost empty Schmidt sector.
+    {
+        using namespace QC::Gates;
+        QC::TensorNetworks::MPSSimulatorImpl chain(7);
+        chain.SetSeed(42);
+        const auto apply = [&](const auto &gate, int a, int b = -1) {
+            AppliedGate<> op(gate.getRawOperatorMatrix());
+            op.setQubit1(a);
+            if (b >= 0)
+                op.setQubit2(b);
+            chain.ApplyGate(op);
+        };
+        apply(RyGate<>(M_PI / 7), 2);
+        apply(HadamardGate<>(), 5);
+        apply(DecrementGate<>(), 1, 2);
+        apply(ControlledYGate<>(), 3, 2);
+        apply(ControlledSquareRootNOTGate<>(), 4, 5);
+        apply(ControlledUGate<>(M_PI / 3, M_PI / 7), 1, 2);
+        apply(ControlledRxGate<>(M_PI / 5), 4, 3);
+        apply(CNOTGate<>(), 3, 2);
+        Eigen::VectorXcd expected = chain.getRegisterStorage();
+        const bool bit = chain.MeasureQubit(2);
+        for (Eigen::Index i = 0; i < expected.size(); ++i)
+            if (((i >> 2) & 1) != bit)
+                expected[i] = 0.;
+        double error = 0.;
+        if (!CheckCanonicalFormMPS(chain, 1E-10, error) ||
+            !((chain.getRegisterStorage() - expected.normalized()).norm() < 1E-10))
+        {
+            std::cout << "Projection behind a weak Schmidt sector failed, deviation: " << error << std::endl;
+            return false;
+        }
+    }
+
     // A dense basis obscures the rank drop at the cut next to a
     // projection. Keeping its numerical null space can spoil isometry.
     for (int site : {2, 3})

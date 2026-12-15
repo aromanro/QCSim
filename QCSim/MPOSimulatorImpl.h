@@ -263,7 +263,12 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         {
             ThreeSite::Validate(gate.getRawOperatorMatrix(), static_cast<IndexType>(gammas.size()), qubit,
                                 controllingQubit1, controllingQubit2, true);
-            ApplyThreeQubitGate(gate.getRawOperatorMatrix(), qubit, controllingQubit1, controllingQubit2);
+            const auto &matrix = gate.getRawOperatorMatrix();
+            bool swap = false;
+            if (IsScalarPermutation(matrix, swap, false))
+                ApplyScalarChannel(matrix(0, 0), qubit);
+            else
+                ApplyThreeQubitGate(matrix, qubit, controllingQubit1, controllingQubit2);
             return;
         }
         ApplyGate(gate, qubit, controllingQubit1);
@@ -640,10 +645,11 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         if (!operatorQubits || superoperator.cols() != superoperator.rows() || !superoperator.allFinite())
             throw std::invalid_argument("A superoperator must be a finite 4x4 or 16x16 matrix");
         ValidateQubits(operatorQubits, qubit, controllingQubit1);
-        if (operatorQubits == 1)
-            ApplySingleSiteSuperoperator(superoperator, qubit);
+        bool swap = false;
+        if (IsScalarPermutation(superoperator, swap, false))
+            ApplyScalarFactor({superoperator(0, 0), 0}, qubit);
         else
-            ApplyTwoSiteSuperoperator(superoperator, qubit, controllingQubit1);
+            ApplyValidatedSuperoperator(superoperator, qubit, controllingQubit1, NeedsMapScaling(superoperator));
     }
 
     // false if measured 0, true if measured 1
@@ -1363,6 +1369,12 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
                 InvalidateTraceRange(qubit, qubit, update.preservesTrace);
             return;
         }
+        bool swap = false;
+        if (IsScalarPermutation(op, swap, false))
+        {
+            ApplyScalarChannel(op(0, 0), qubit);
+            return;
+        }
         ApplyTwoQubitGate(op, qubit, controllingQubit1);
         if (!ThreeSite::IsUnitary(op))
             InvalidateCanonicalForm(std::min(qubit, controllingQubit1), std::max(qubit, controllingQubit1));
@@ -1376,7 +1388,18 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             ApplySingleQubitOperatorAndNormalize(op, qubit);
             return;
         }
+        bool swap = false;
+        if (IsScalarPermutation(op, swap, false))
+        {
+            ApplyScalarChannel(op(0, 0), qubit, true);
+            return;
+        }
+        WithStateRollback(
+            [&]() { ApplyAndNormalizeWithoutBackup(op, operatorQubits, qubit, controllingQubit1, controllingQubit2); });
+    }
 
+    template <class Func> void WithStateRollback(Func &&apply)
+    {
         auto originalLambdas = lambdas;
         auto originalGammas = gammas;
         const auto originalMetadata = GetCanonicalMetadata();
@@ -1384,7 +1407,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
 
         try
         {
-            ApplyAndNormalizeWithoutBackup(op, operatorQubits, qubit, controllingQubit1, controllingQubit2);
+            apply();
         }
         catch (...)
         {
@@ -1467,27 +1490,117 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
                 ReportTensorCut(cutObserver, cut);
     }
 
-    // Test the complete two-qubit matrix exactly. A tiny off-diagonal
-    // coefficient can be significant after subsequent postselection.
-    static bool IsScalarPermutation(const MatrixClass &matrix, bool swap)
+    // Test the whole matrix exactly. A 16x16 map must exchange both ket
+    // and bra indices. The physical simulator has no logical labels to
+    // exchange and therefore only skips scalar identities.
+    static bool IsScalarPermutation(const MatrixClass &matrix, bool &swap, bool allowSwap)
     {
         const auto c = matrix(0, 0);
-        for (IndexType j = 0; j < 4; ++j)
+        const IndexType dim = matrix.rows();
+        swap = allowSwap && matrix(1, 1) != c;
+        if (matrix(dim - 1, dim - 1) != c || matrix(swap ? 2 : 1, 1) != c)
+            return false;
+        for (IndexType j = 0; j < dim; ++j)
         {
-            const IndexType row = swap && (j == 1 || j == 2) ? 3 - j : j;
-            for (IndexType i = 0; i < 4; ++i)
+            const IndexType row = swap ? ((j & 5) << 1) | ((j & 10) >> 1) : j;
+            for (IndexType i = 0; i < dim; ++i)
                 if (matrix(i, j) != (i == row ? c : std::complex<double>{}))
                     return false;
         }
         return true;
     }
 
-    void ApplyScalarChannel(std::complex<double> c, IndexType site)
+    // A direct superoperator contributes its scalar once, including its
+    // phase. Remove even moderate powers before they can accumulate on
+    // different sites or trip an absolute measurement threshold.
+    void ApplyScalarFactor(ScaledScalar factor, IndexType site)
     {
-        if (std::abs(c.real()) <= 1. && std::abs(c.imag()) <= 1. && std::norm(c) == 1.)
+        if (factor.value == 1.)
+        {
+            scaleExponent += factor.exponent;
             return;
-        // The local path factors the exponent before squaring extreme gains.
-        ApplyValidatedOperator(c * MatrixClass::Identity(2, 2), 1, site, 0);
+        }
+        const double peak = std::max(std::abs(factor.value.real()), std::abs(factor.value.imag()));
+        if (!peak)
+        {
+            gammas[site].setZero();
+            scaleExponent = 0;
+            InvalidateCanonicalForm(site, site);
+            return;
+        }
+        const int e = std::ilogb(peak);
+        const auto residual = ScaleByPowerOfTwo(factor.value, -e);
+        if ((factor.value.real() != 0. && residual.real() == 0.) ||
+            (factor.value.imag() != 0. && residual.imag() == 0.))
+            throw std::runtime_error("MPO scalar phase is outside the representable range");
+        if (residual != 1.)
+        {
+            auto &gamma = gammas[site];
+            ScaleTensor(gamma, residual);
+            Eigen::Map<MatrixClass> values(gamma.data(), gamma.size(), 1);
+            RescaleIfOutOfRange(values, factor.exponent);
+            InvalidateCanonicalForm(site, site);
+        }
+        scaleExponent += factor.exponent + e;
+    }
+
+    static ScaledScalar SquaredGain(std::complex<double> c)
+    {
+        const double peak = std::max(std::abs(c.real()), std::abs(c.imag()));
+        const int e = peak ? std::ilogb(peak) : 0;
+        return {std::norm(ScaleByPowerOfTwo(c, -e)), 2 * e};
+    }
+
+    void ApplyScalarChannel(std::complex<double> c, IndexType site, bool normalize = false)
+    {
+        if (normalize)
+        {
+            // Use the ordinary prospective-weight checks, including on an
+            // already normalized identity and on an annihilating operator.
+            ApplySingleQubitOperatorAndNormalize(c * MatrixClass::Identity(2, 2), site);
+            return;
+        }
+        if (std::abs(c.real()) > 1. || std::abs(c.imag()) > 1. || std::norm(c) != 1.)
+            ApplyScalarFactor(SquaredGain(c), site);
+    }
+
+    template <class OperatorsContainer>
+    bool TryScalarChannel(const OperatorsContainer &ops, IndexType site, bool &swap, bool allowSwap)
+    {
+        if (ops.size() == 1)
+        {
+            const auto &matrix = GetOperatorMatrix(ops.front());
+            if (!IsScalarPermutation(matrix, swap, allowSwap))
+                return false;
+            ApplyScalarChannel(matrix(0, 0), site);
+            return true;
+        }
+        ScaledScalar gain{};
+        swap = false;
+        for (const auto &op : ops)
+        {
+            const auto &matrix = GetOperatorMatrix(op);
+            bool exchange = false;
+            if (!IsScalarPermutation(matrix, exchange, allowSwap))
+                return false;
+            if (matrix(0, 0) == std::complex<double>{})
+                continue;
+            if (gain.value.real() && swap != exchange)
+                return false;
+            swap = exchange;
+            const auto term = SquaredGain(matrix(0, 0));
+            if (!gain.value.real())
+            {
+                gain = term;
+                continue;
+            }
+            const auto exponent = std::max(gain.exponent, term.exponent);
+            gain = {std::ldexp(gain.value.real(), static_cast<int>(gain.exponent - exponent)) +
+                        std::ldexp(term.value.real(), static_cast<int>(term.exponent - exponent)),
+                    exponent};
+        }
+        ApplyScalarFactor(gain, site);
+        return true;
     }
 
     template <class OperatorsContainer>
@@ -1496,10 +1609,11 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
     {
         CheckKrausCompleteness(ops);
 
+        bool swap = false;
+        if (TryScalarChannel(ops, qubit, swap, false))
+            return;
         if (operatorQubits == 1)
             ApplySingleQubitChannel(ops, qubit);
-        else if (ops.size() == 1 && IsScalarPermutation(GetOperatorMatrix(ops.front()), false))
-            ApplyScalarChannel(GetOperatorMatrix(ops.front())(0, 0), qubit);
         else
             ApplyTwoQubitChannel(ops, qubit, controllingQubit1);
     }
@@ -1608,33 +1722,133 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             }
     }
 
+    static bool NeedsMapScaling(const MatrixClass &channel)
+    {
+        // A small occupied column can coexist with a unit entry elsewhere.
+        // Factor well before the absolute trace guard or the tensor window.
+        for (IndexType i = 0; i < channel.size(); ++i)
+        {
+            const auto c = channel.data()[i];
+            const double peak = std::max(std::abs(c.real()), std::abs(c.imag()));
+            if (peak && (peak < 0x1p-32 || peak > 0x1p32))
+                return true;
+        }
+        return false;
+    }
+
+    void ApplyValidatedSuperoperator(const MatrixClass &channel, IndexType first, IndexType second, bool balance)
+    {
+        if (channel.rows() == 4)
+            ApplySingleSiteSuperoperator(channel, first, balance);
+        else if (balance && !canonicalFormValid)
+            // Preparing a noncanonical bond can move the center before the
+            // occupied support is known. Undo that move on range failure.
+            WithStateRollback([&]() { ApplyTwoSiteSuperoperator(channel, first, second, true); });
+        else
+            ApplyTwoSiteSuperoperator(channel, first, second, balance);
+    }
+
+    // Rare extreme maps only. Split the scale between the operands of
+    // each occupied input column, then accumulate at one common power.
+    // A huge coefficient on an empty column must not hide a small result.
+    template <int Dim, class Input, class Output>
+    static int64_t BalancedMapProduct(const MatrixClass &channel, IndexType count, Input input, Output output)
+    {
+        const auto magnitude = [](std::complex<double> z) { return std::max(std::abs(z.real()), std::abs(z.imag())); };
+        constexpr int empty = std::numeric_limits<int>::min();
+        int common = empty;
+        std::array<int, Dim> powers;
+        powers.fill(empty);
+        for (int in = 0; in < Dim; ++in)
+        {
+            const double gain = MaxAbs(channel.col(in));
+            if (!gain)
+                continue;
+            double peak = 0.;
+            for (IndexType i = 0; i < count; ++i)
+                peak = std::max(peak, magnitude(input(i, in)));
+            if (peak)
+            {
+                powers[in] = std::ilogb(peak);
+                common = std::max(common, powers[in] + std::ilogb(gain));
+            }
+        }
+        if (common == empty)
+            return 0;
+        for (int in = 0; in < Dim; ++in)
+        {
+            if (powers[in] == empty)
+                continue;
+            for (int out = 0; out < Dim; ++out)
+            {
+                const auto c = channel(out, in);
+                if (c == std::complex<double>{})
+                    continue;
+                const auto factor = ScaleByPowerOfTwo(c, powers[in] - common);
+                if ((c.real() != 0. && factor.real() == 0.) || (c.imag() != 0. && factor.imag() == 0.))
+                    throw std::runtime_error("MPO map has unrepresentable relative coefficients on occupied inputs");
+                for (IndexType i = 0; i < count; ++i)
+                {
+                    const auto x = input(i, in);
+                    if (x == std::complex<double>{})
+                        continue;
+                    const auto term = factor * ScaleByPowerOfTwo(x, -powers[in]);
+                    if (term == std::complex<double>{} || !IsFinite(term))
+                        throw std::runtime_error("MPO map product is outside the representable range");
+                    output(i, out) += term;
+                }
+            }
+        }
+        return common;
+    }
+
     // The site index ket + 2 * bra is the one the channel accumulation above uses.
-    void ApplySingleSiteSuperoperator(const MatrixClass &channel, IndexType qubit)
+    void ApplySingleSiteSuperoperator(const MatrixClass &channel, IndexType qubit, bool balance)
     {
         const TensorType &original = gammas[qubit];
         const IndexType L = original.dimension(0), R = original.dimension(3);
         TensorType result(L, 2, 2, R);
         result.setZero();
-        for (int out = 0; out < 4; ++out)
-            for (int in = 0; in < 4; ++in)
-            {
-                const std::complex<double> factor = channel(out, in);
-                if (factor == std::complex<double>{})
-                    continue;
-                for (IndexType r = 0; r < R; ++r)
-                    for (IndexType l = 0; l < L; ++l)
-                        result(l, out % 2, out / 2, r) += factor * original(l, in % 2, in / 2, r);
-            }
-        Eigen::Map<MatrixClass> values(result.data(), result.size(), 1);
-        bool preservesTrace = RescaleIfOutOfRange(values, scaleExponent) == 0;
+        int64_t removed = 0;
+        if (!balance)
+        {
+            for (int out = 0; out < 4; ++out)
+                for (int in = 0; in < 4; ++in)
+                {
+                    const std::complex<double> factor = channel(out, in);
+                    if (factor == std::complex<double>{})
+                        continue;
+                    for (IndexType r = 0; r < R; ++r)
+                        for (IndexType l = 0; l < L; ++l)
+                            result(l, out % 2, out / 2, r) += factor * original(l, in % 2, in / 2, r);
+                }
+            Eigen::Map<MatrixClass> values(result.data(), result.size(), 1);
+            const double peak = MaxAbs(values);
+            if (peak >= 0x1p64)
+                RescaleIfOutOfRange(values, removed);
+            // Repeated moderate gains can also cross the measurement floor.
+            // Re-evaluate at the scale of the products, not their potentially
+            // cancellation-dominated sum.
+            balance = peak && peak < 0x1p-32;
+        }
+        if (balance)
+        {
+            result.setZero();
+            removed = BalancedMapProduct<4>(
+                channel, L * R, [&](IndexType i, int p) { return original(i % L, p % 2, p / 2, i / L); },
+                [&](IndexType i, int p) -> auto & { return result(i % L, p % 2, p / 2, i / L); });
+        }
+        bool preservesTrace = !balance && !removed;
         for (int i = 0; i < 4 && preservesTrace; ++i)
             preservesTrace = std::abs(channel(0, i) + channel(3, i) - double(i == 0 || i == 3)) <= traceTolerance;
         gammas[qubit] = std::move(result);
+        scaleExponent += removed;
         InvalidateCanonicalForm(qubit, qubit, preservesTrace);
     }
 
     // As a two-qubit channel, with the map given instead of built from Kraus operators.
-    void ApplyTwoSiteSuperoperator(const MatrixClass &superoperator, IndexType qubit, IndexType controllingQubit1)
+    void ApplyTwoSiteSuperoperator(const MatrixClass &superoperator, IndexType qubit, IndexType controllingQubit1,
+                                   bool balance)
     {
         const bool canonicalWeights = canonicalFormValid;
         if (!canonicalWeights)
@@ -1672,9 +1886,22 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         for (int out = 0; out < 16; ++out)
             for (int in = 0; in < 16; ++in)
                 packed(in, out) = superoperator(caller[out], caller[in]);
-        // Eigen runs a product of this size on several threads unless told otherwise.
         MatrixClass mapped;
-        RunMaybeSingleThreaded(enableMultithreading, [&]() { mapped.noalias() = gathered * packed; });
+        int64_t removed = 0;
+        if (!balance)
+        {
+            RunMaybeSingleThreaded(enableMultithreading, [&]() { mapped.noalias() = gathered * packed; });
+            balance = std::all_of(mapped.data(), mapped.data() + mapped.size(), [](std::complex<double> z) {
+                return std::abs(z.real()) < 0x1p-32 && std::abs(z.imag()) < 0x1p-32;
+            });
+        }
+        if (balance)
+        {
+            mapped = MatrixClass::Zero(L * R, 16);
+            removed = BalancedMapProduct<16>(
+                packed.transpose(), L * R, [&](IndexType i, int p) { return gathered(i, p); },
+                [&](IndexType i, int p) -> auto & { return mapped(i, p); });
+        }
         Eigen::Tensor<std::complex<double>, 6> result(L, R, 2, 2, 2, 2);
         for (int out = 0; out < 16; ++out)
             for (IndexType r = 0; r < R; ++r)
@@ -1682,7 +1909,9 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
                     result(l, r, out / 8, (out / 4) % 2, (out / 2) % 2, out % 2) = mapped(l + L * r, out);
 
         const MatrixClass thetaMatrix = ReshapeThetaBar(result);
-        ApplyPostTruncationPatches(DecomposeAndSetGammas(thetaMatrix, qubit1, qubit2, true, canonicalWeights));
+        const bool truncated = DecomposeAndSetGammas(thetaMatrix, qubit1, qubit2, true, canonicalWeights);
+        scaleExponent += removed;
+        ApplyPostTruncationPatches(truncated);
         InvalidateCanonicalForm(qubit1, qubit2);
     }
 
