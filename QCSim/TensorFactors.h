@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Eigen/Core>
+#include <algorithm>
 #include <cmath>
 #include <complex>
 #include <limits>
@@ -144,6 +145,117 @@ inline bool ExactLocalProduct(const Eigen::MatrixXcd &matrix, Eigen::MatrixXcd l
             local[q](i % 2, i / 2) = f[q][i];
         }
     }
+    return true;
+}
+
+// Extract the positive magnitude of a scaled two-site unitary. Its
+// phase stays in the factors. Require an exact reconstruction even for
+// tiny matrix entries. A zero member is allowed but can never be chosen.
+inline bool NormalizePair(const Eigen::MatrixXcd &matrix, double &gain, Eigen::MatrixXcd &unit)
+{
+    if (matrix.rows() != 4 || matrix.cols() != 4 || !matrix.allFinite())
+        return false;
+    double peak = 0.;
+    for (int i = 0; i < 4; ++i)
+        peak = std::max({peak, std::abs(matrix(i, 0).real()), std::abs(matrix(i, 0).imag())});
+    gain = 0.;
+    if (!peak)
+        return (matrix.array() == std::complex<double>{}).all();
+    double length = 0.;
+    for (int i = 0; i < 4; ++i)
+        length += std::norm(matrix(i, 0) / peak);
+    gain = peak * std::sqrt(length);
+    if (!std::isfinite(gain))
+        return false;
+    unit.resize(4, 4);
+    for (int i = 0; i < 16; ++i)
+    {
+        const auto z = matrix.data()[i];
+        auto &u = unit.data()[i];
+        u = z / gain;
+        if (u * gain != z)
+            return false;
+    }
+    return true;
+}
+
+// A nonzero two-row minor disproves proportionality. Use this only
+// for early rejection. Every accepted family still has to reconstruct
+// exactly, including zero members and the other columns.
+inline bool IndependentPair(const Eigen::MatrixXcd &a, const Eigen::MatrixXcd &b)
+{
+    int pivot = 0;
+    while (pivot < 4 && a.data()[pivot] == 0. && b.data()[pivot] == 0.)
+        ++pivot;
+    if (pivot == 4)
+        return false;
+    for (int i = pivot + 1; i < 8; ++i)
+    {
+        const auto x = a.data()[pivot] * b.data()[i], y = b.data()[pivot] * a.data()[i];
+        if (x != y &&
+            std::abs(x - y) > 32. * std::numeric_limits<double>::epsilon() * std::max(std::abs(x), std::abs(y)))
+            return true;
+    }
+    return false;
+}
+
+// Given a unitary reference, test a complex scalar multiple without
+// mistaking a correlated mixture of different local gates for one map.
+inline bool ProportionalPair(const Eigen::MatrixXcd &matrix, const Eigen::MatrixXcd &reference,
+                             std::complex<double> &scale)
+{
+    int pivot = 0;
+    for (int i = 1; i < 4; ++i)
+        if (std::norm(reference(i, 0)) > std::norm(reference(pivot, 0)))
+            pivot = i;
+    scale = matrix(pivot, 0) / reference(pivot, 0);
+    if (!std::isfinite(scale.real()) || !std::isfinite(scale.imag()))
+        return false;
+    for (int i = 0; i < 16; ++i)
+        if (scale * reference.data()[i] != matrix.data()[i] ||
+            (matrix.data()[i] == 0. && scale != 0. && reference.data()[i] != 0.))
+            return false;
+    return true;
+}
+
+// Reshape (ket0, ket1, bra0, bra1) into one local map index per wire.
+// A rank-one reshaping has the same two factors at every entry.
+inline bool FactorPairMap(const Eigen::MatrixXcd &matrix, Eigen::MatrixXcd &a, Eigen::MatrixXcd &b)
+{
+    const auto join = [](int i, int j) { return (i & 1) + 2 * (j & 1) + 2 * (i & 2) + 4 * (j & 2); };
+    const auto at = [&](int i, int j) { return matrix(join(i & 3, j & 3), join(i >> 2, j >> 2)); };
+    int x = 0, y = 0;
+    double peak = 0.;
+    // A unit-sized pivot already suffices for common permutation maps.
+    // Verify the whole outer product below regardless of pivot choice.
+    for (int j = 0; j < 16 && peak < 1.; ++j)
+        for (int i = 0; i < 16; ++i)
+        {
+            const auto v = at(i, j);
+            const double size = std::max(std::abs(v.real()), std::abs(v.imag()));
+            if (size > peak)
+            {
+                x = i;
+                y = j;
+                peak = size;
+            }
+        }
+    if (!peak)
+        return false;
+    a.resize(4, 4);
+    b.resize(4, 4);
+    for (int i = 0; i < 16; ++i)
+    {
+        a.data()[i] = at(i, y);
+        b.data()[i] = at(x, i) / at(x, y);
+    }
+    for (int j = 0; j < 16; ++j)
+        for (int i = 0; i < 16; ++i)
+        {
+            const auto u = a.data()[i], v = b.data()[j];
+            if (u * v != at(i, j) || (at(i, j) == 0. && u != 0. && v != 0.))
+                return false;
+        }
     return true;
 }
 } // namespace QC::TensorNetworks::detail

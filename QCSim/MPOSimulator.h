@@ -1356,7 +1356,16 @@ class MPOSimulator : public MPOSimulatorInterface,
                                                  MPOSimulatorImpl::NeedsMapScaling(local));
                 return true;
             }
-        return false;
+        // A joint filter can suppress a large column before it contributes.
+        // Keep extreme scales together until joint support is known.
+        if (!detail::FactorPairMap(map, intermediate, local) || MPOSimulatorImpl::NeedsMapScaling(intermediate) ||
+            MPOSimulatorImpl::NeedsMapScaling(local))
+            return false;
+        impl.WithStateRollback([&] {
+            impl.ApplyValidatedSuperoperator(intermediate, qubitsMap[first], 0, false);
+            impl.ApplyValidatedSuperoperator(local, qubitsMap[second], 0, false);
+        });
+        return true;
     }
 
     // Only logical operations may bypass a physical cut. Internal routing
@@ -1461,7 +1470,7 @@ class MPOSimulator : public MPOSimulatorInterface,
             impl.ApplyOperator(op, qubit1, qubit2);
         };
         if (qubitsNumber == 2 && std::abs(qubitsMap[qubit] - qubitsMap[controllingQubit1]) > 1 &&
-            MPOSimulatorImpl::MaxAbs(op.getRawOperatorMatrix()) >= 0x1p64)
+            MPOSimulatorImpl::NeedsLocalScaling(op.getRawOperatorMatrix()))
             WithRoutingRollback(apply);
         else
             apply();
@@ -1521,7 +1530,8 @@ class MPOSimulator : public MPOSimulatorInterface,
         if (ops.size() == 1 && TryFactoredOperator(Gates::TwoQubitsGate<MatrixClass>(KrausOperatorMatrix(ops.front())),
                                                    qubit, controllingQubit1, false))
             return;
-        if (ops.size() == 1 || !TryLocalChannel(ops, qubit, controllingQubit1))
+        if ((ops.size() == 1 || !TryLocalChannel(ops, qubit, controllingQubit1)) &&
+            !TryProductChannel(ops, qubit, controllingQubit1))
         {
             const bool balance = MPOSimulatorImpl::NeedsChannelScaling<2>(ops);
             const auto apply = [&] {
@@ -1535,6 +1545,45 @@ class MPOSimulator : public MPOSimulatorInterface,
         }
         if (bondDimensionCallback || bondDimensionSummaryCallback)
             NotifyBondDimensions();
+    }
+
+    // A common product may be applied once with the sum of squared gains.
+    // Different products can create correlations and require a real channel.
+    template <class OperatorsContainer>
+    bool TryProductChannel(const OperatorsContainer &ops, IndexType first, IndexType second)
+    {
+        // Most channels have distinct members. Reject an independent
+        // pair before allocating factors or normalizing the first one.
+        if (ops.size() > 1 &&
+            detail::IndependentPair(KrausOperatorMatrix(ops.front()), KrausOperatorMatrix(*std::next(ops.begin()))))
+            return false;
+        MatrixClass reference, factors[3];
+        std::vector<MatrixClass> scalars;
+        for (const auto &op : ops)
+        {
+            const auto &matrix = KrausOperatorMatrix(op);
+            std::complex<double> coefficient;
+            if (!reference.size())
+            {
+                double gain;
+                if (!detail::NormalizePair(matrix, gain, reference))
+                    return false;
+                if (!gain)
+                    continue;
+                if (!detail::ExactLocalProduct(reference, factors))
+                    return false;
+                coefficient = gain;
+            }
+            else if (!detail::ProportionalPair(matrix, reference, coefficient))
+                return false;
+            scalars.emplace_back(coefficient * MatrixClass::Identity(2, 2));
+        }
+        bool swap = false;
+        if (scalars.empty() || !impl.TryScalarChannel(scalars, qubitsMap[first], swap, false))
+            return false;
+        impl.ApplyValidatedOperator(factors[0], 1, qubitsMap[first], 0);
+        impl.ApplyValidatedOperator(factors[1], 1, qubitsMap[second], 0);
+        return true;
     }
 
     template <class OperatorsContainer>

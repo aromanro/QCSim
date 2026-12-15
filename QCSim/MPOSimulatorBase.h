@@ -316,7 +316,7 @@ class MPOSimulatorBase : public MPOSimulatorInterface
         // input and allocation failures leave the existing state untouched.
         std::vector<LambdaType> newLambdas(lambdas.size());
         std::vector<TensorType> newGammas(nrQubits);
-        const bool shared = nrTerms >= 32;
+        const bool shared = nrTerms >= 16;
         IndexType center = 0;
         if (shared)
             center = BuildSharedMixture(states, probs, newGammas, newLambdas);

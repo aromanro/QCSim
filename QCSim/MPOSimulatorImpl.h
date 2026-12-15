@@ -165,6 +165,12 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
     // multi-controlled gate.
     void ApplyChainOperator(const ChainOperator &chain, bool unitary)
     {
+        if (!chain.local.empty())
+        {
+            for (const auto &[q, matrix] : chain.local)
+                ApplyValidatedOperator(matrix, 1, q, 0);
+            return;
+        }
         const IndexType first = chain.first, last = first + static_cast<IndexType>(chain.sites.size()) - 1;
         if (chain.sites.empty() || first < 0 || last >= static_cast<IndexType>(gammas.size()))
             throw std::invalid_argument("Qubit index out of bounds");
@@ -311,23 +317,19 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             if (role[control] != -1)
                 throw std::invalid_argument("Controls must be distinct and differ from the target");
             role[control] = controlValues[k] ? 1 : 0;
-            first = std::min(first, control);
-            last = std::max(last, control);
         }
         if (controls.empty())
         {
             ApplyValidatedOperator(u, 1, target, 0);
             return;
         }
-        if (u.isIdentity(0.))
+        if (u(0, 0) == 1. && u(1, 1) == 1. && u(0, 1) == 0. && u(1, 0) == 0.)
             return;
 
         const bool unitary = MaxAbs(u) <= 1. + 1E-12 && (u.adjoint() * u).isIdentity(1E-12);
-        if (!unitary)
         {
             // Only a single occupied diagonal slice fixes a bit on both legs.
             // A disabled filter must not recut bonds under a newly lowered cap.
-            first = last = target;
             size_t freeControls = 0;
             IndexType freeSite = 0;
             for (const auto control : controls)
@@ -351,10 +353,12 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
                 return;
             }
             const int targetSlice = ProjectedSlice(gammas[target]);
-            if (freeControls == 1 && targetSlice >= 0)
+            if (targetSlice >= 0)
             {
                 const int bit = targetSlice / 3;
-                if (u(1 - bit, bit) == std::complex<double>{})
+                if (u(1 - bit, bit) == 0. && u(bit, bit) == 1.)
+                    return;
+                if (freeControls == 1 && u(1 - bit, bit) == 0.)
                 {
                     MatrixClass diagonal = MatrixClass::Identity(2, 2);
                     diagonal(role[freeSite], role[freeSite]) = u(bit, bit);
@@ -365,7 +369,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             // Near identity the fast direct sum adds only a small diagonal
             // correction. Within a factor of two, subtracting one from its
             // real part is exact. Otherwise store U directly on a match.
-            if (std::abs(u(0, 0) - 1.) > .5 || std::abs(u(1, 1) - 1.) > .5)
+            if (!unitary && (std::abs(u(0, 0) - 1.) > .5 || std::abs(u(1, 1) - 1.) > .5))
             {
                 ApplyControlledFilter(u, target, role, first, last, targetSlice);
                 return;
@@ -895,7 +899,11 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
     {
         if (WideTableIsUnitary(gate))
         {
-            ApplyChainOperator(WideTableOperator(gate, siteOf), true);
+            const auto bitOf = [this](IndexType q) {
+                const int slice = ProjectedSlice(gammas[q]);
+                return slice < 0 ? -1 : slice / 3;
+            };
+            ApplyChainOperator(MakeUnitaryTable(gate, siteOf, maxChainOperatorRank, bitOf), true);
             return;
         }
 
@@ -1224,36 +1232,6 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
                         gamma(l, ket, bra, r) *= factor;
     }
 
-    // Both ket and bra contribute to the support of a local map. The
-    // blocks are stored as left, (ket,bra) per site, right.
-    template <int Sites, class Tensor>
-    static std::array<bool, 1 << Sites> OccupiedColumns(const Tensor &block, bool targetFirst)
-    {
-        constexpr int dim = 1 << Sites;
-        std::array<bool, dim> occupied{};
-        const IndexType L = block.dimension(0), R = block.dimension(2 * Sites + 1);
-        for (int p = 0; p < dim * dim; ++p)
-        {
-            int ket = p & 1, bra = (p >> 1) & 1;
-            if constexpr (Sites == 2)
-            {
-                const int ket2 = (p >> 2) & 1, bra2 = (p >> 3) & 1;
-                ket = targetFirst ? ket + 2 * ket2 : 2 * ket + ket2;
-                bra = targetFirst ? bra + 2 * bra2 : 2 * bra + bra2;
-            }
-            if (occupied[ket] && occupied[bra])
-                continue;
-            for (IndexType r = 0; r < R && !(occupied[ket] && occupied[bra]); ++r)
-                for (IndexType l = 0; l < L; ++l)
-                    if (block.data()[l + L * (p + dim * dim * r)] != std::complex<double>{})
-                    {
-                        occupied[ket] = occupied[bra] = true;
-                        break;
-                    }
-        }
-        return occupied;
-    }
-
     // Factor before squaring the coefficients. Keep tiny absolute weights
     // due to a common attenuation separate from cancellation residuals.
     static bool NeedsColumnScaling(double peak)
@@ -1261,37 +1239,12 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         return peak >= 0x1p64 || (peak != 0. && peak < 0x1p-16);
     }
 
-    static void ScaleOccupiedCoefficients(MatrixClass &matrix, int e)
+    static bool NeedsLocalScaling(const MatrixClass &op)
     {
-        for (IndexType i = 0; i < matrix.size(); ++i)
-        {
-            auto &z = matrix.data()[i];
-            const auto normalized = ScaleByPowerOfTwo(z, -e);
-            if ((z.real() != 0. && normalized.real() == 0.) || (z.imag() != 0. && normalized.imag() == 0.))
-                throw std::runtime_error("MPO channel has unrepresentable relative coefficients on occupied inputs");
-            z = normalized;
-        }
-    }
-
-    template <int Sites, class Tensor>
-    static int64_t ScaleLocalOperator(const MatrixClass &op, const Tensor &block, bool targetFirst, MatrixClass &scaled)
-    {
-        for (int col = 0; col < (1 << Sites); ++col)
+        for (IndexType col = 0; col < op.cols(); ++col)
             if (NeedsColumnScaling(MaxAbs(op.col(col))))
-            {
-                const auto occupied = OccupiedColumns<Sites>(block, targetFirst);
-                scaled = op;
-                for (int j = 0; j < (1 << Sites); ++j)
-                    if (!occupied[j])
-                        scaled.col(j).setZero();
-                const double peak = MaxAbs(scaled);
-                if (!NeedsColumnScaling(peak))
-                    return 0;
-                const int e = std::ilogb(peak);
-                ScaleOccupiedCoefficients(scaled, e);
-                return 2 * int64_t(e);
-            }
-        return 0;
+                return true;
+        return false;
     }
 
     template <int Sites, class OperatorsContainer> static bool NeedsChannelScaling(const OperatorsContainer &ops)
@@ -1309,31 +1262,6 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
                 }
         }
         return std::any_of(peaks.begin(), peaks.end(), NeedsColumnScaling);
-    }
-
-    // A Kraus sum needs the same binary exponent for every member, or
-    // their relative probabilities change. Ignore only empty input columns.
-    template <int Sites, class OperatorsContainer, class Tensor>
-    static int64_t ScaleChannel(const OperatorsContainer &ops, const Tensor &block, bool targetFirst,
-                                std::vector<MatrixClass> &scaled)
-    {
-        const auto occupied = OccupiedColumns<Sites>(block, targetFirst);
-        double peak = 0.;
-        scaled.reserve(ops.size());
-        for (const auto &op : ops)
-        {
-            auto &matrix = scaled.emplace_back(GetOperatorMatrix(op));
-            for (int col = 0; col < (1 << Sites); ++col)
-                if (!occupied[col])
-                    matrix.col(col).setZero();
-            peak = std::max(peak, MaxAbs(matrix));
-        }
-        if (!NeedsColumnScaling(peak))
-            return 0;
-        const int e = std::ilogb(peak);
-        for (auto &matrix : scaled)
-            ScaleOccupiedCoefficients(matrix, e);
-        return 2 * int64_t(e);
     }
 
     struct LocalUpdate
@@ -1397,14 +1325,17 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         }
         if (update.preservesGauge || !ApplyScalarOnSupport(gamma, op, update))
         {
-            MatrixClass scaled;
-            if (!update.preservesGauge)
-                update.removed = ScaleLocalOperator<1>(op, gamma, true, scaled);
-            const auto &operation = scaled.size() ? scaled : op;
-            if (limitSize || limitEntanglement)
-                ApplySingleQubitGateConservative(gamma, operation);
+            if (!update.preservesGauge && NeedsLocalScaling(op))
+            {
+                TensorType result(gamma.dimensions());
+                result.setZero();
+                update.removed = BalancedChannelProduct<1>(std::array<MatrixClass, 1>{op}, gamma, true, result);
+                gamma = std::move(result);
+            }
+            else if (limitSize || limitEntanglement)
+                ApplySingleQubitGateConservative(gamma, op);
             else
-                ApplySingleQubitGate(gamma, operation);
+                ApplySingleQubitGate(gamma, op);
         }
         if (!update.preservesGauge)
             BalanceLocalResult(gamma, update.removed);
@@ -1443,7 +1374,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             ApplyScalarChannel(op(0, 0), qubit);
             return;
         }
-        if (!canonicalFormValid && MaxAbs(op) >= 0x1p64)
+        if (!canonicalFormValid && NeedsLocalScaling(op))
             WithStateRollback([&] { ApplyTwoQubitGate(op, qubit, controllingQubit1); });
         else
             ApplyTwoQubitGate(op, qubit, controllingQubit1);
@@ -1832,7 +1763,8 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
     // each occupied input column, then accumulate at one common power.
     // A huge coefficient on an empty column must not hide a small result.
     template <int Dim, class Input, class Output>
-    static int64_t BalancedMapProduct(const MatrixClass &channel, IndexType count, Input input, Output output)
+    static int64_t BalancedMapProduct(const MatrixClass &channel, IndexType count, Input input, Output output,
+                                      const int *columnExponents = nullptr)
     {
         const auto magnitude = [](std::complex<double> z) { return std::max(std::abs(z.real()), std::abs(z.imag())); };
         constexpr int empty = std::numeric_limits<int>::min();
@@ -1850,7 +1782,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             if (peak)
             {
                 powers[in] = std::ilogb(peak);
-                common = std::max(common, powers[in] + std::ilogb(gain));
+                common = std::max(common, powers[in] + (columnExponents ? columnExponents[in] : 0) + std::ilogb(gain));
             }
         }
         if (common == empty)
@@ -1864,7 +1796,8 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
                 const auto c = channel(out, in);
                 if (c == std::complex<double>{})
                     continue;
-                const auto factor = ScaleByPowerOfTwo(c, powers[in] - common);
+                const auto factor =
+                    ScaleByPowerOfTwo(c, powers[in] + (columnExponents ? columnExponents[in] : 0) - common);
                 if ((c.real() != 0. && factor.real() == 0.) || (c.imag() != 0. && factor.imag() == 0.))
                     throw std::runtime_error("MPO map has unrepresentable relative coefficients on occupied inputs");
                 for (IndexType i = 0; i < count; ++i)
@@ -1873,13 +1806,93 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
                     if (x == std::complex<double>{})
                         continue;
                     const auto term = factor * ScaleByPowerOfTwo(x, -powers[in]);
-                    if (term == std::complex<double>{} || !IsFinite(term))
+                    if (!std::isnormal(magnitude(term)) || !IsFinite(term))
                         throw std::runtime_error("MPO map product is outside the representable range");
                     output(i, out) += term;
                 }
             }
         }
         return common;
+    }
+
+    // Scale each occupied ket/bra input independently. Forming a single
+    // normalized K before including the input can underflow K x conj(K)
+    // even when all physical products have normal magnitudes.
+    template <int Sites, class OperatorsContainer, class Tensor>
+    static int64_t BalancedChannelProduct(const OperatorsContainer &ops, const Tensor &block, bool targetFirst,
+                                          Tensor &result)
+    {
+        constexpr int dim = 1 << Sites, slots = dim * dim;
+        const IndexType L = [&]() {
+            if constexpr (Sites == 3)
+                return block.rows() / 16;
+            else
+                return block.dimension(0);
+        }();
+        const IndexType count = block.size() / slots;
+        const auto first = [targetFirst](int k) { return targetFirst ? k & 1 : k >> 1; };
+        const auto last = [targetFirst](int k) { return targetFirst ? k >> 1 : k & 1; };
+        const auto input = [&](IndexType i, int p) {
+            const int k = p % dim, b = p / dim;
+            if constexpr (Sites == 1)
+                return block(i % L, k, b, i / L);
+            else if constexpr (Sites == 3)
+                return block.data()[i % L + L * (ThreeSite::OperatorPhysicalIndex(k, b) + slots * (i / L))];
+            else
+                return block(i % L, first(k), first(b), last(k), last(b), i / L);
+        };
+        const auto output = [&](IndexType i, int p) -> auto & {
+            const int k = p % dim, b = p / dim;
+            if constexpr (Sites == 1)
+                return result(i % L, k, b, i / L);
+            else if constexpr (Sites == 3)
+                return result.data()[i % L + L * (ThreeSite::OperatorPhysicalIndex(k, b) + slots * (i / L))];
+            else
+                return result(i % L, i / L, first(k), last(k), first(b), last(b));
+        };
+        MatrixClass map = MatrixClass::Zero(slots, slots);
+        int shifts[slots]{};
+        for (int p = 0; p < slots; ++p)
+        {
+            IndexType i = 0;
+            while (i < count && input(i, p) == std::complex<double>{})
+                ++i;
+            if (i == count)
+                continue;
+            const int k = p % dim, b = p / dim;
+            // Only a member with both columns present contributes to this
+            // slot. All such members share the same scale before summation.
+            constexpr int empty = std::numeric_limits<int>::min();
+            int shift = empty;
+            for (const auto &op : ops)
+            {
+                const auto &m = GetOperatorMatrix(op);
+                const double x = MaxAbs(m.col(k)), y = MaxAbs(m.col(b));
+                if (x && y)
+                    shift = std::max(shift, std::ilogb(x) + std::ilogb(y));
+            }
+            if (shift == empty)
+                continue;
+            shifts[p] = shift;
+            for (const auto &op : ops)
+            {
+                const auto &m = GetOperatorMatrix(op);
+                for (int out = 0; out < slots; ++out)
+                {
+                    const auto x = m(out % dim, k), y = m(out / dim, b);
+                    if (x == 0. || y == 0.)
+                        continue;
+                    const int ex = std::ilogb(std::max(std::abs(x.real()), std::abs(x.imag())));
+                    const int ey = std::ilogb(std::max(std::abs(y.real()), std::abs(y.imag())));
+                    const auto product = ScaleByPowerOfTwo(
+                        ScaleByPowerOfTwo(x, -ex) * std::conj(ScaleByPowerOfTwo(y, -ey)), ex + ey - shift);
+                    if (!std::isnormal(std::max(std::abs(product.real()), std::abs(product.imag()))))
+                        throw std::runtime_error("MPO channel has unrepresentable relative weights on occupied inputs");
+                    map(out, p) += product;
+                }
+            }
+        }
+        return BalancedMapProduct<slots>(map, count, input, output, shifts);
     }
 
     // The site index ket + 2 * bra is the one the channel accumulation above uses.
@@ -2011,11 +2024,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
 
         int64_t removed = 0;
         if (!preservesTrace && NeedsChannelScaling<1>(ops))
-        {
-            std::vector<MatrixClass> scaled;
-            removed = ScaleChannel<1>(ops, original, true, scaled);
-            AccumulateSiteChannel(scaled, original, result);
-        }
+            removed = BalancedChannelProduct<1>(ops, original, true, result);
         else
             AccumulateSiteChannel(ops, original, result);
         if (!preservesTrace)
@@ -2091,11 +2100,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
 
         int64_t removed = 0;
         if (balance)
-        {
-            std::vector<MatrixClass> scaled;
-            removed = ScaleChannel<2>(ops, theta, reversed, scaled);
-            AccumulatePairChannel(scaled, reversed, theta, result);
-        }
+            removed = BalancedChannelProduct<2>(ops, theta, reversed, result);
         else
             AccumulatePairChannel(ops, reversed, theta, result);
 
@@ -2122,16 +2127,21 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             const TwoQubitsGateTensor E = GetTwoQubitsGateTensor(GetOperatorMatrix(op), reversed);
             for (IndexType ket1Out = 0; ket1Out < 2; ++ket1Out)
                 for (IndexType ket2Out = 0; ket2Out < 2; ++ket2Out)
-                    for (IndexType bra1Out = 0; bra1Out < 2; ++bra1Out)
-                        for (IndexType bra2Out = 0; bra2Out < 2; ++bra2Out)
-                            for (IndexType ket1In = 0; ket1In < 2; ++ket1In)
-                                for (IndexType ket2In = 0; ket2In < 2; ++ket2In)
+                    for (IndexType ket1In = 0; ket1In < 2; ++ket1In)
+                        for (IndexType ket2In = 0; ket2In < 2; ++ket2In)
+                        {
+                            // A zero ket entry removes all sixteen bra products.
+                            // Keep the input summation order for every output.
+                            const auto ket = E(ket1Out, ket2Out, ket1In, ket2In);
+                            if (ket == 0.)
+                                continue;
+                            for (IndexType bra1Out = 0; bra1Out < 2; ++bra1Out)
+                                for (IndexType bra2Out = 0; bra2Out < 2; ++bra2Out)
                                     for (IndexType bra1In = 0; bra1In < 2; ++bra1In)
                                         for (IndexType bra2In = 0; bra2In < 2; ++bra2In)
                                         {
                                             const std::complex<double> factor =
-                                                E(ket1Out, ket2Out, ket1In, ket2In) *
-                                                std::conj(E(bra1Out, bra2Out, bra1In, bra2In));
+                                                ket * std::conj(E(bra1Out, bra2Out, bra1In, bra2In));
                                             if (factor == std::complex<double>(0., 0.))
                                                 continue;
 
@@ -2140,6 +2150,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
                                                     result(l, r, ket1Out, ket2Out, bra1Out, bra2Out) +=
                                                         factor * theta(l, ket1In, bra1In, ket2In, bra2In, r);
                                         }
+                        }
         }
     }
 
@@ -2156,6 +2167,22 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             return left.truncated || last.truncated;
         }
     };
+
+    // With one occupied row the exact right isometry is that row
+    // normalized. SVD rotations can round a tiny entry to zero,
+    // which a later inverse filter would amplify to a full error.
+    static IndexType SingleOccupiedRow(const MatrixClass &theta)
+    {
+        IndexType row = -1;
+        for (IndexType i = 0; i < theta.size(); ++i)
+            if (theta.data()[i] != std::complex<double>{})
+            {
+                if (row >= 0 && row != i % theta.rows())
+                    return -1;
+                row = i % theta.rows();
+            }
+        return row;
+    }
 
     ThreeSite::Split SplitThreeSite(const MatrixClass &theta, IndexType leftDimension, const LambdaType *leftLambda,
                                     ThreeSiteSweep &sweep, IndexType bond, int step, int outerSlice = -1)
@@ -2220,7 +2247,10 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             sweep.retained *= values.head(kept).squaredNorm() / values.squaredNorm();
         ThreeSite::Split result;
         result.lambda = values.head(kept);
-        if (!projected)
+        const IndexType row = kept == 1 && rank == 1 && leftDimension == 1 ? SingleOccupiedRow(theta) : -1;
+        if (row >= 0)
+            result.right = theta.row(row) / theta.row(row).stableNorm();
+        else if (!projected)
             result.right = V.leftCols(kept).adjoint();
         else
         {
@@ -2252,11 +2282,18 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             const bool extremeGate = ThreeSite::NeedsColumnScaling(gate, scaleWindowExponent);
             MatrixClass theta = ThreeSite::Contract<4>(gammas[first], gammas[first + 1], gammas[first + 2]);
             auto ordered = ThreeSite::OrderedGate(gate, first, target, control1, control2);
-            const int gateExponent =
-                extremeGate ? ThreeSite::ScaleOnInputSupport<4>(ordered, theta, L, R, scaleWindowExponent) : 0;
-            int64_t removed = 2 * int64_t(gateExponent);
-            RescaleIfOutOfRange(theta, removed);
-            ThreeSite::ApplyOrdered<4>(theta, ordered, L, R);
+            int64_t removed = 0;
+            if (extremeGate)
+            {
+                MatrixClass result = MatrixClass::Zero(theta.rows(), theta.cols());
+                removed = BalancedChannelProduct<3>(std::array<MatrixClass, 1>{ordered}, theta, true, result);
+                theta.swap(result);
+            }
+            else
+            {
+                RescaleIfOutOfRange(theta, removed);
+                ThreeSite::ApplyOrdered<4>(theta, ordered, L, R);
+            }
             RescaleIfOutOfRange(theta, removed);
             const LambdaType *weights = canonicalWeights && first > 0 ? &lambdas[first - 1] : nullptr;
             auto split = [&](bool leftFirst, double best = 0.) {
@@ -2379,11 +2416,19 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         else
         {
             const auto theta = ContractTwoQubits(qubit1);
-            MatrixClass scaled;
-            removed = ScaleLocalOperator<2>(gate, theta, reversed, scaled);
-            const TwoQubitsGateTensor U = GetTwoQubitsGateTensor(scaled.size() ? scaled : gate, reversed);
-            thetaMatrix = limitSize || limitEntanglement ? ReshapeThetaBar(ConstructThetaBarConservative(theta, U))
-                                                         : ConstructThetaMatrix(theta, U);
+            if (NeedsLocalScaling(gate))
+            {
+                Eigen::Tensor<std::complex<double>, 6> result(theta.dimension(0), theta.dimension(5), 2, 2, 2, 2);
+                result.setZero();
+                removed = BalancedChannelProduct<2>(std::array<MatrixClass, 1>{gate}, theta, reversed, result);
+                thetaMatrix = ReshapeThetaBar(result);
+            }
+            else
+            {
+                const TwoQubitsGateTensor U = GetTwoQubitsGateTensor(gate, reversed);
+                thetaMatrix = limitSize || limitEntanglement ? ReshapeThetaBar(ConstructThetaBarConservative(theta, U))
+                                                             : ConstructThetaMatrix(theta, U);
+            }
         }
 
         const bool truncated = DecomposeAndSetGammas(thetaMatrix, qubit1, qubit2, true, canonicalWeights);
@@ -2585,7 +2630,13 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             expanded = MatrixClass::Zero(4 * R, sz);
             expanded.middleRows(slice * R, R) = VmatrixFull.leftCols(sz);
         }
-        const auto &V = slice < 0 ? VmatrixFull : expanded;
+        else if (L == 1 && sz == 1 && numericalRank == 1)
+        {
+            const IndexType row = SingleOccupiedRow(thetaMatrix);
+            if (row >= 0)
+                expanded = thetaMatrix.row(row).adjoint() / thetaMatrix.row(row).stableNorm();
+        }
+        const auto &V = expanded.size() ? expanded : VmatrixFull;
         const int64_t removed =
             SetNewGammas(thetaMatrix, V, L, sz, R, newLeft, newRight, limitSize || limitEntanglement);
         lambdas[qubit1] = std::move(newLambda);

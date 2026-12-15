@@ -182,12 +182,43 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     template <class SiteOf>
     static ChainOperator WideTableOperator(const Gates::StructuredGate &gate, const SiteOf &siteOf)
     {
+        ValidateUnitaryTable(gate);
+        return MakeChainOperator(gate, siteOf, maxChainOperatorRank);
+    }
+
+    static void ValidateUnitaryTable(const Gates::StructuredGate &gate)
+    {
         if (gate.kind == Gates::StructuredGate::Kind::Diagonal)
             for (const auto &value : gate.diagonal)
-                if (!(std::abs(std::norm(value) - 1.) <= 1E-12))
+                if (std::abs(value.real()) > 1. + 1E-12 || std::abs(value.imag()) > 1. + 1E-12 ||
+                    !(std::abs(std::norm(value) - 1.) <= 1E-12))
                     throw std::invalid_argument("MPS applies a diagonal on more than three qubits only when it is "
                                                 "unitary");
-        return MakeChainOperator(gate, siteOf, maxChainOperatorRank);
+    }
+
+    int BasisBit(IndexType site) const
+    {
+        const auto &gamma = gammas[site];
+        int bit = -1;
+        for (IndexType r = 0; r < gamma.dimension(2); ++r)
+            for (int p = 0; p < 2; ++p)
+                if (bit != p)
+                    for (IndexType l = 0; l < gamma.dimension(0); ++l)
+                        if (gamma(l, p, r) != std::complex<double>{})
+                        {
+                            if (bit >= 0)
+                                return -1;
+                            bit = p;
+                            break;
+                        }
+        return bit;
+    }
+
+    template <class SiteOf>
+    ChainOperator SupportedWideTable(const Gates::StructuredGate &gate, const SiteOf &siteOf) const
+    {
+        ValidateUnitaryTable(gate);
+        return MakeUnitaryTable(gate, siteOf, maxChainOperatorRank, [this](IndexType q) { return BasisBit(q); });
     }
 
     // A compact gate. A multi-controlled one-qubit unitary is applied in place for any number
@@ -221,7 +252,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         {
             if (gate.kind == Gates::StructuredGate::Kind::Controlled)
                 throw std::invalid_argument("MPS applies a multi-controlled gate in place only for a unitary target");
-            ApplyChainOperator(WideTableOperator(gate, [](size_t qubit) { return static_cast<IndexType>(qubit); }));
+            ApplyChainOperator(SupportedWideTable(gate, [](size_t qubit) { return static_cast<IndexType>(qubit); }));
             return;
         }
         const auto qubits = gate.OrderedQubits();
@@ -246,6 +277,12 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     // its left lambda and with the limits the user has set. Nothing outside the sites changes.
     void ApplyChainOperator(const ChainOperator &chain)
     {
+        if (!chain.local.empty())
+        {
+            for (const auto &[q, matrix] : chain.local)
+                ApplySingleQubitUnitary(q, matrix);
+            return;
+        }
         const IndexType first = chain.first, last = first + static_cast<IndexType>(chain.sites.size()) - 1;
         if (chain.sites.empty() || first < 0 || last >= static_cast<IndexType>(gammas.size()))
             throw std::invalid_argument("Qubit index out of bounds");
@@ -333,16 +370,52 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             if (role[control] != -1)
                 throw std::invalid_argument("Controls must be distinct and differ from the target");
             role[control] = controlValues[k] ? 1 : 0;
-            first = std::min(first, control);
-            last = std::max(last, control);
         }
         if (controls.empty())
         {
             ApplySingleQubitUnitary(target, u);
             return;
         }
-        if (u.isIdentity(0.))
+        if (u(0, 0) == 1. && u(1, 1) == 1. && u(0, 1) == 0. && u(1, 0) == 0.)
             return;
+
+        // Only a completely empty physical slice certifies a control.
+        // Validate every argument above before a mismatch can return early.
+        size_t freeControls = 0;
+        IndexType freeSite = 0;
+        for (const auto control : controls)
+        {
+            const int bit = BasisBit(control);
+            if (bit < 0)
+            {
+                ++freeControls;
+                freeSite = control;
+                first = std::min(first, control);
+                last = std::max(last, control);
+            }
+            else if (role[control] != bit)
+                return;
+            else
+                role[control] = -1;
+        }
+        if (first == last)
+        {
+            ApplySingleQubitUnitary(target, u);
+            return;
+        }
+        const int bit = BasisBit(target);
+        if (bit >= 0 && u(1 - bit, bit) == 0.)
+        {
+            if (u(bit, bit) == 1.)
+                return;
+            if (freeControls == 1)
+            {
+                MatrixClass phase = MatrixClass::Identity(2, 2);
+                phase(role[freeSite], role[freeSite]) = u(bit, bit);
+                ApplySingleQubitUnitary(freeSite, phase);
+                return;
+            }
+        }
 
         PrepareInterval(first, last);
         weakReads.Clear();
@@ -819,6 +892,23 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             rho = self->SiteDensity(qubit);
         });
         return ClampProbability(rho(zeroVal ? 0 : 1, zeroVal ? 0 : 1).real());
+    }
+
+    VectorClass getRegisterStorage() const override
+    {
+        if (gammas.size() >= 32 || gammas.size() > sizeof(size_t) * 4 || !HasWeakPair())
+            return MPSSimulatorBase::getRegisterStorage();
+        return ReadFilteredState(nullptr);
+    }
+
+    using MPSSimulatorBase::getBasisStateAmplitude;
+
+    std::complex<double> getBasisStateAmplitude(std::vector<bool> &state) const override
+    {
+        if (!HasWeakPair())
+            return MPSSimulatorBase::getBasisStateAmplitude(state);
+        state.resize(gammas.size(), false);
+        return ReadFilteredState(&state)[0];
     }
 
     // Saving must not switch the live trajectory to a different gauge. A
@@ -2126,6 +2216,38 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         return block(0, 0) == std::complex<double>{} && (block.array() == std::complex<double>{}).all();
     }
 
+    // A tall exterior can still fit the incoming bond without mixing rows. If
+    // at most that many basis rows are occupied, their coordinate vectors
+    // form an exact isometry. A Householder rotation here can contaminate a
+    // weak row with rounding from a different physical sector.
+    template <class Derived>
+    static bool DirectRowTransfer(const Eigen::MatrixBase<Derived> &matrix, MatrixClass &transfer,
+                                  MatrixClass *basis = nullptr)
+    {
+        if (matrix.rows() <= matrix.cols())
+            return false;
+        IndexType active = 0;
+        for (IndexType i = 0; i < matrix.rows(); ++i)
+            if (!EmptyPhysicalSlice(matrix.row(i)) && ++active > matrix.cols())
+                return false;
+        if (!active)
+            return false;
+
+        transfer.resize(active, matrix.cols());
+        if (basis)
+            basis->setZero(matrix.rows(), active);
+        IndexType row = 0;
+        for (IndexType i = 0; i < matrix.rows(); ++i)
+            if (!EmptyPhysicalSlice(matrix.row(i)))
+            {
+                transfer.row(row) = matrix.row(i);
+                if (basis)
+                    (*basis)(i, row) = 1.;
+                ++row;
+            }
+        return true;
+    }
+
     // The two physical slices occupy consecutive groups of rows. If one is absent, factor only the
     // other and embed Q back into its original rows. A full QR can introduce rounding noise or complete
     // a rank-deficient basis in the absent slice. Clearing that part of Q afterwards would lose orthogonality.
@@ -2144,6 +2266,12 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         {
             transfer = matrix;
             return MatrixClass::Identity(rows, rows);
+        }
+        if (direct)
+        {
+            MatrixClass basis;
+            if (DirectRowTransfer(matrix, transfer, &basis))
+                return basis;
         }
 #ifdef QCSIM_USE_LAPACKE
         // The usual transfer is tall and needs all its columns. Reuse the
@@ -2215,6 +2343,46 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                 }
                 output(i, j) = {real.value + real.error, imag.value + imag.error};
             }
+    }
+
+    // An attenuated physical slice on a two-dimensional bond can be
+    // smaller than a residual from a fused multiply-add in a dense read.
+    // Use the same compensated contraction as the next filter. The
+    // contrast only selects arithmetic and never drops a component.
+    bool HasWeakPair() const
+    {
+        if (!gaugeMode || gaugeForReads)
+            return false;
+        for (const auto &g : gammas)
+            if (g.dimension(0) == 2 || g.dimension(2) == 2)
+            {
+                const auto peak = [&](int bit) {
+                    const auto slice = Slice(g, bit);
+                    return std::max(slice.real().cwiseAbs().maxCoeff(), slice.imag().cwiseAbs().maxCoeff());
+                };
+                const double a = peak(0), b = peak(1);
+                if (a && b && std::min(a, b) <= 0x1p-16 * std::max(a, b))
+                    return true;
+            }
+        return false;
+    }
+
+    VectorClass ReadFilteredState(const std::vector<bool> *state) const
+    {
+        MatrixClass prefix = MatrixClass::Ones(1, 1), next;
+        for (size_t q = 0; q < gammas.size(); ++q)
+        {
+            const auto &g = gammas[q];
+            const IndexType L = g.dimension(0), R = g.dimension(2), rows = prefix.rows();
+            next.resize(state ? rows : 2 * rows, R);
+            Eigen::Map<MatrixClass> output(next.data(), rows, state ? R : 2 * R);
+            if (state)
+                TransferSite(output, prefix, Slice(g, (*state)[q]), L == 2);
+            else
+                TransferSite(output, prefix, Eigen::Map<const MatrixClass>(g.data(), L, 2 * R), L == 2);
+            prefix.swap(next);
+        }
+        return prefix;
     }
 
     // M = B_i reshaped as (L, 2R). QR of M^dagger gives M = R^dagger Q^dagger:
@@ -3199,6 +3367,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                 R.swap(block);
                 continue;
             }
+            if (direct && DirectRowTransfer(block, R))
+                continue;
             Eigen::HouseholderQR<MatrixClass> qr(block);
             R = qr.matrixQR().topRows(std::min(block.rows(), block.cols())).template triangularView<Eigen::Upper>();
         }

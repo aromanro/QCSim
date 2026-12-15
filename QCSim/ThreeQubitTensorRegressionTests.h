@@ -1217,6 +1217,66 @@ template <class Simulator> void CheckWeakTable()
     }
 }
 
+template <bool MPO, class Simulator> void CheckWideSupport()
+{
+    Simulator sim(5);
+    sim.ApplyGate(Gates::HadamardGate<>(), 0);
+    sim.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+    const Matrix before = Storage<MPO>(sim);
+    sim.setLimitBondDimension(1);
+    int cuts = 0;
+    sim.setCutObserver([&](const auto &) { ++cuts; });
+    const std::vector<size_t> wires{3, 0, 4, 1, 2};
+    for (int kind = 0; kind < 5; ++kind)
+    {
+        std::vector<Complex> table(32, 1.);
+        for (int i = 0; i < 32; ++i)
+        {
+            const int parity = i ^ (i >> 1) ^ (i >> 2) ^ (i >> 3) ^ (i >> 4);
+            if ((kind == 1 && (i & 4)) || (kind == 2 && (parity & 1)) || (kind == 3 && (i & 6) == 6) ||
+                (kind == 4 && i == 31))
+                table[i] = -1.;
+        }
+        sim.ApplyDiagonalGate(table, wires);
+        Close(Storage<MPO>(sim), before, "A wide table spent an unrelated bond");
+    }
+    sim.ApplyMCX(4, {0, 1, 2, 3});
+    sim.ApplyMCZ(4, {0, 1, 2, 3});
+    sim.ApplyMCZ(4, {0, 1, 2, 3}, 3); // live controls, target in |0>
+    sim.ApplyMultiplexedRY(std::vector<double>(16, .37), 4, {3, 0, 1, 2});
+    sim.ApplyGate(Gates::RyGate<>(-.37), 4);
+    // Exercise the product path without any fixed selector.
+    for (size_t q = 2; q < 5; ++q)
+        sim.ApplyGate(Gates::HadamardGate<>(), q);
+    std::vector<Complex> product(32, 1.);
+    for (int i = 0; i < 32; ++i)
+        for (int bit = 0; bit < 5; ++bit)
+            if (i & (1 << bit))
+                product[i] *= -1.;
+    sim.ApplyDiagonalGate(product, wires);
+    for (size_t q = 2; q < 5; ++q)
+    {
+        sim.ApplyGate(Gates::PauliZGate<>(), q);
+        sim.ApplyGate(Gates::HadamardGate<>(), q);
+    }
+    Close(Storage<MPO>(sim), before, "An idle selector or disabled control changed the state");
+    Require(cuts == 0, "A local product or disabled control emitted cuts");
+
+    // Both Bell inputs are live. A single conditional perturbation must
+    // reach the general split even when it is below roundoff in a norm.
+    sim.dontLimitBondDimension();
+    std::vector<Complex> almost(32, 1.);
+    almost[10] = Complex(1., 1E-17);
+    sim.ApplyDiagonalGate(almost, wires);
+    Require(cuts > 0, "A nonzero conditional phase was treated as a product");
+
+    Simulator weak(5);
+    weak.ApplyGate(Gates::RyGate<>(2E-15), 0);
+    weak.ApplyMCX(4, {0, 1, 2, 3}, 1);
+    const double p = weak.GetProbability(4, false);
+    Require(std::abs(p / 1E-30 - 1.) < .01, "A weak occupied control was treated as disabled");
+}
+
 template <bool MPO, class Simulator> void CheckRoutedCutRollback()
 {
     Simulator sim(4);
@@ -1307,6 +1367,7 @@ inline bool Run(bool mpo)
             CheckCompactGates<true, TensorNetworks::MPOSimulator>();
             CheckCompactGates<true, TensorNetworks::MPOSimulatorImpl>();
             CheckWideTables<true, TensorNetworks::MPOSimulator>();
+            CheckWideSupport<true, TensorNetworks::MPOSimulator>();
             CheckWideTables<true, TensorNetworks::MPOSimulatorImpl>();
             CheckWeakTable<TensorNetworks::MPOSimulator>();
             CheckIsolatedControls<TensorNetworks::MPOSimulator>();
@@ -1319,6 +1380,7 @@ inline bool Run(bool mpo)
             CheckCompactGates<false, TensorNetworks::MPSSimulator>();
             CheckCompactGates<false, TensorNetworks::MPSSimulatorImpl>();
             CheckWideTables<false, TensorNetworks::MPSSimulator>();
+            CheckWideSupport<false, TensorNetworks::MPSSimulator>();
             CheckWideTables<false, TensorNetworks::MPSSimulatorImpl>();
             CheckWeakTable<TensorNetworks::MPSSimulator>();
             CheckIsolatedControls<TensorNetworks::MPSSimulator>();

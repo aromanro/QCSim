@@ -40,6 +40,8 @@ struct ChainOperator
 
     Eigen::Index first = 0;
     std::vector<Site> sites;
+    // Exactly verified local factors need no virtual bonds.
+    std::vector<std::pair<Eigen::Index, Matrix>> local;
     Eigen::Index maxRank = 1;
 };
 
@@ -104,7 +106,8 @@ inline std::vector<std::array<Eigen::MatrixXcd, 2>> DecomposeTable(std::vector<s
 // The chain operator of a diagonal or of a multiplexed rotation. siteOf(qubit) is the position
 // of a qubit of the gate in the chain; the qubits must sit at distinct sites.
 template <class SiteOf>
-ChainOperator MakeChainOperator(const Gates::StructuredGate &gate, const SiteOf &siteOf, Eigen::Index rankLimit)
+ChainOperator MakeChainOperator(const Gates::StructuredGate &gate, const SiteOf &siteOf, Eigen::Index rankLimit,
+                                size_t fixed = 0, size_t ones = 0, bool localPhases = false)
 {
     using Complex = std::complex<double>;
     using Kind = Gates::StructuredGate::Kind;
@@ -135,10 +138,12 @@ ChainOperator MakeChainOperator(const Gates::StructuredGate &gate, const SiteOf 
         const size_t stride = size_t{1} << position.second;
         if (stride == selectors)
             return false; // rotation target
+        if (stride & fixed)
+            return true;
         for (size_t base = 0; base < selectors; base += 2 * stride)
             for (size_t i = base; i < base + stride; ++i)
-                if (multiplexed ? gate.angles[i] != gate.angles[i + stride]
-                                : gate.diagonal[i] != gate.diagonal[i + stride])
+                if ((i & fixed) == ones && (multiplexed ? gate.angles[i] != gate.angles[i + stride]
+                                                        : gate.diagonal[i] != gate.diagonal[i + stride]))
                     return false;
         return true;
     };
@@ -161,6 +166,7 @@ ChainOperator MakeChainOperator(const Gates::StructuredGate &gate, const SiteOf 
         size_t source = 0;
         for (size_t p = 0; p < tableBits; ++p)
             source |= ((index >> (tableBits - 1 - p)) & 1) << positions[p].second;
+        source = (source & ~fixed) | ones;
         if (!multiplexed)
             ordered[index] = gate.diagonal[source];
         else
@@ -171,9 +177,37 @@ ChainOperator MakeChainOperator(const Gates::StructuredGate &gate, const SiteOf 
             ordered[index | targetMask] = channel ? Complex(s) : Complex(c, s);
         }
     }
-    const auto cores = TableTrainDetail::DecomposeTable(std::move(ordered), tableBits, rankLimit);
-
     ChainOperator result;
+    if (localPhases && !multiplexed)
+    {
+        // Verify the exact table, not a numerically rank-one SVD. A tiny
+        // conditional phase must still follow the general path.
+        std::vector<Complex> factors(tableBits);
+        for (size_t p = 0; p < tableBits; ++p)
+            factors[p] = ordered[entries >> (p + 1)] / ordered[0];
+        bool product = true;
+        for (size_t i = 1; product && i < entries; ++i)
+        {
+            Complex value = ordered[0];
+            for (size_t p = 0; p < tableBits; ++p)
+                if (i & (entries >> (p + 1)))
+                    value *= factors[p];
+            product = value == ordered[i];
+        }
+        if (product || tableBits == 1)
+        {
+            for (size_t p = 0; p < tableBits; ++p)
+            {
+                ChainOperator::Matrix factor = ChainOperator::Matrix::Identity(2, 2);
+                factor(0, 0) = p == 0 ? ordered[0] : Complex(1.);
+                factor(1, 1) = p == 0 ? ordered[entries / 2] : factors[p];
+                result.local.emplace_back(positions[p].first, std::move(factor));
+            }
+            return result;
+        }
+    }
+
+    const auto cores = TableTrainDetail::DecomposeTable(std::move(ordered), tableBits, rankLimit);
     result.first = positions.front().first;
     const Eigen::Index last = positions.back().first;
     result.sites.resize(static_cast<size_t>(last - result.first + 1));
@@ -211,6 +245,26 @@ ChainOperator MakeChainOperator(const Gates::StructuredGate &gate, const SiteOf 
         ++next;
     }
     return result;
+}
+
+template <class SiteOf, class BitOf>
+ChainOperator MakeUnitaryTable(const Gates::StructuredGate &gate, const SiteOf &siteOf, Eigen::Index rankLimit,
+                               const BitOf &bitOf)
+{
+    size_t fixed = 0, ones = 0;
+    for (size_t j = 0; j < gate.qubits.size(); ++j)
+    {
+        const int bit = bitOf(siteOf(gate.qubits[j]));
+        if (bit < 0)
+            continue;
+        fixed |= size_t{1} << j;
+        ones |= size_t(bit) << j;
+    }
+    // Admission of a unitary table is independent of the current state.
+    // No unfolding can exceed the limit below this width.
+    if (fixed && (size_t{1} << (gate.Arity() / 2)) > static_cast<size_t>(rankLimit))
+        (void)MakeChainOperator(gate, siteOf, rankLimit);
+    return MakeChainOperator(gate, siteOf, rankLimit, fixed, ones, true);
 }
 
 } // namespace TensorNetworks

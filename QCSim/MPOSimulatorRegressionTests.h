@@ -1183,40 +1183,41 @@ inline void ComplexSliceContractions()
 
 inline void SharedBasisMixtures()
 {
-    for (int kind : {0, 1, 2})
-    {
-        std::vector<std::pair<size_t, double>> terms;
-        Matrix expected = Matrix::Zero(128, 128);
-        for (size_t i = 0; i < 32; ++i)
+    for (size_t count : {16, 32})
+        for (int kind : {0, 1, 2})
         {
-            const size_t key = kind == 0 ? i : kind == 1 ? i << 2 : (53 * i + 7) % 128;
-            const double weight = i == 0 ? std::ldexp(1., -350) : double(i);
-            terms.emplace_back(key, weight);
-            terms.emplace_back(key, weight / 2.);
-            expected(key, key) = weight * 1.5;
+            std::vector<std::pair<size_t, double>> terms;
+            Matrix expected = Matrix::Zero(128, 128);
+            for (size_t i = 0; i < count; ++i)
+            {
+                const size_t key = kind == 0 ? i : kind == 1 ? i << 2 : (53 * i + 7) % 128;
+                const double weight = i == 0 ? std::ldexp(1., -350) : double(i);
+                terms.emplace_back(key, weight);
+                terms.emplace_back(key, weight / 2.);
+                expected(key, key) = weight * 1.5;
+            }
+            expected /= expected.trace();
+            Simulator sim(7);
+            sim.ApplyGate(Gates::HadamardGate<>(), 2);
+            (void)sim.GetProbability(2);
+            sim.setLimitBondDimension(1);
+            sim.setToMixtureOfBasisStates(terms);
+            Require(sim.getMaxBondDimension() <= 8, "Shared mixture retained a full bond per term");
+            Close(sim.getUnnormalizedDensityMatrix(), expected, "Shared paths changed a diagonal mixture");
+            const auto key = terms.front().first;
+            Close(sim.getBasisStateMatrixElement(key, key) / expected(key, key), 1.,
+                  "Prefix sharing lost a weak path or failed to merge a repeated mask");
+            sim.dontLimitBondDimension();
+            for (Index q : {3, 0, 5})
+            {
+                const Gates::RyGate<> rotation(.29);
+                sim.ApplyGate(rotation, q);
+                expected = DenseApply(expected, rotation.getRawOperatorMatrix(), q);
+                sim.ApplyGate(Gates::CNOTGate<>(), q + 1, q);
+                expected = DenseApply(expected, Gates::CNOTGate<>().getRawOperatorMatrix(), q + 1, q);
+            }
+            Close(sim.getUnnormalizedDensityMatrix(), expected, "Moving the mixture center changed subsequent gates");
         }
-        expected /= expected.trace();
-        Simulator sim(7);
-        sim.ApplyGate(Gates::HadamardGate<>(), 2);
-        (void)sim.GetProbability(2);
-        sim.setLimitBondDimension(1);
-        sim.setToMixtureOfBasisStates(terms);
-        Require(sim.getMaxBondDimension() <= 8, "Shared mixture retained a full bond per term");
-        Close(sim.getUnnormalizedDensityMatrix(), expected, "Shared paths changed a diagonal mixture");
-        const auto key = terms.front().first;
-        Close(sim.getBasisStateMatrixElement(key, key) / expected(key, key), 1.,
-              "Prefix sharing lost a weak path or failed to merge a repeated mask");
-        sim.dontLimitBondDimension();
-        for (Index q : {3, 0, 5})
-        {
-            const Gates::RyGate<> rotation(.29);
-            sim.ApplyGate(rotation, q);
-            expected = DenseApply(expected, rotation.getRawOperatorMatrix(), q);
-            sim.ApplyGate(Gates::CNOTGate<>(), q + 1, q);
-            expected = DenseApply(expected, Gates::CNOTGate<>().getRawOperatorMatrix(), q + 1, q);
-        }
-        Close(sim.getUnnormalizedDensityMatrix(), expected, "Moving the mixture center changed subsequent gates");
-    }
 
     // Bit vectors need no machine-word limit, even with repeated high bits.
     Simulator wide(72);
@@ -1468,6 +1469,45 @@ inline void ExactSpectators()
 
 inline void LogicalWireOperations()
 {
+    // Three Bell pairs fit the original cap throughout a product channel.
+    // An unnecessary routing swap would cross two independent bonds.
+    for (bool direct : {false, true})
+    {
+        Simulator chain(6), reference(6);
+        for (auto *s : {&chain, &reference})
+        {
+            s->setLimitBondDimension(4);
+            for (int q : {0, 2, 4})
+            {
+                s->ApplyGate(Gates::HadamardGate<>(), q);
+                s->ApplyGate(Gates::CNOTGate<>(), q + 1, q);
+            }
+        }
+        int count = 0;
+        chain.setCutObserver([&](const auto &) { ++count; });
+        const auto placement = chain.getQubitsMap();
+        Matrix product = Matrix::Zero(4, 4);
+        for (int j = 0; j < 4; ++j)
+            product(j ^ 1, j) = (j & 2) ? std::complex<double>(0., 1.) : 1.;
+        if (direct)
+        {
+            Matrix channel = Matrix::Zero(16, 16);
+            for (int j = 0; j < 16; ++j)
+                channel(j ^ 5, j) = product((j & 3) ^ 1, j & 3) * std::conj(product((j >> 2) ^ 1, j >> 2));
+            chain.ApplySuperoperator(channel, 5, 0);
+        }
+        else
+            chain.ApplyKrausOperators(
+                std::vector<Matrix>{Matrix::Zero(4, 4), .6 * product, std::complex<double>(0., -.8) * product}, 5, 0);
+        Matrix local = Matrix::Identity(2, 2);
+        local(1, 1) = std::complex<double>(0., 1.);
+        reference.ApplyGate(Gates::SingleQubitGate<>(local), 0);
+        reference.ApplyGate(Gates::PauliXGate<>(), 5);
+        Close(chain.getUnnormalizedDensityMatrix(), reference.getUnnormalizedDensityMatrix(),
+              "Incorrect local product channel");
+        Require(!count && chain.getQubitsMap() == placement, "A product channel routed through a full bond");
+    }
+
     Simulator sim(3);
     sim.SetInitialQubitsMap({2, 0, 1});
     sim.ApplyGate(Gates::HadamardGate<>(), 0);
@@ -2373,6 +2413,83 @@ template <class Sim> void ScaledPostselection()
             }
 }
 
+template <class Sim> void BalancedFilterProducts()
+{
+    // Keep a known common attenuation separate from a cancelled trace.
+    // The operator, Kraus and direct representations agree even below epsilon.
+    const double factor = std::ldexp(1., -27);
+    Matrix attenuation = Matrix::Identity(2, 2);
+    attenuation(0, 0) = factor;
+    for (int mode = 0; mode < 4; ++mode)
+    {
+        Sim sim(2);
+        if (mode == 0)
+        {
+            Matrix map = Matrix::Identity(4, 4);
+            map(0, 0) = factor * factor;
+            map(1, 1) = map(2, 2) = factor;
+            sim.ApplySuperoperator(map, 0);
+        }
+        else if (mode == 1)
+            sim.ApplyOperator(Gates::AppliedGate<>(attenuation, 0));
+        else if (mode == 2)
+            sim.ApplyKrausOperators(std::vector<Matrix>{attenuation}, 0);
+        else
+            sim.ApplyKrausOperators(std::vector<Matrix>{.6 * attenuation, .8 * attenuation}, 0);
+        Close(std::ldexp(sim.Trace().real(), 54), 1., "Attenuation changed the raw trace");
+        Close(sim.GetProbability(0), 1., "Attenuation changed the probability");
+        Require(!sim.MeasureQubit(0), "Attenuation changed the measurement outcome");
+        Close(sim.Trace(), 1., "Attenuated projection did not normalize");
+    }
+
+    // The total map is identity. During the second update the two
+    // occupied columns differ by 2^(2e), but both final populations
+    // are representable after including the input powers.
+    for (int dim : {2, 4, 8})
+        for (Index q = 0; q < (dim == 8 ? 3 : 2); ++q)
+            for (double a : {std::ldexp(1.1, -268), std::ldexp(1., -300)})
+                for (int mode = 0; mode < 5; ++mode)
+                {
+                    if (dim == 8 && mode != 1 && mode != 4)
+                        continue;
+                    Sim sim(dim == 8 ? 3 : 2);
+                    sim.ApplyGate(Gates::HadamardGate<>(), q);
+                    sim.ApplyGate(Gates::SGate<>(), q);
+                    const auto initial = sim.getUnnormalizedDensityMatrix();
+                    for (int step = 0; step < 3; ++step)
+                    {
+                        Matrix k = Matrix::Identity(dim, dim);
+                        k(0, 0) = step == 0 ? 1. : step == 1 ? a : 1. / a;
+                        k(1, 1) = step == 0 ? a : step == 1 ? 1. / a : 1.;
+                        if (dim == 8)
+                        {
+                            const Gates::AppliedGate<> filter(k, q, (q + 1) % 3, (q + 2) % 3);
+                            if (mode == 1)
+                                sim.ApplyOperator(filter);
+                            else
+                                sim.ApplyOperatorAndNormalize(filter);
+                        }
+                        else if (mode == 0)
+                        {
+                            Matrix map = Matrix::Zero(dim * dim, dim * dim);
+                            for (int i = 0; i < dim * dim; ++i)
+                                map(i, i) = k(i % dim, i % dim) * std::conj(k(i / dim, i / dim));
+                            sim.ApplySuperoperator(map, q, 1 - q);
+                        }
+                        else if (mode == 1)
+                            sim.ApplyOperator(Gates::AppliedGate<>(k, q, 1 - q));
+                        else if (mode == 2)
+                            sim.ApplyKrausOperators(std::vector<Matrix>{k}, q, 1 - q);
+                        else if (mode == 3)
+                            sim.ApplyKrausOperators(std::vector<Matrix>{.6 * k, .8 * k}, q, 1 - q);
+                        else
+                            sim.ApplyOperatorAndNormalize(Gates::AppliedGate<>(k, q, 1 - q));
+                        Close(sim.Trace(), mode == 4 || step == 2 ? 1. : .5, "Incorrect balanced filter trace");
+                    }
+                    Close(sim.getUnnormalizedDensityMatrix(), initial, "Balanced filter lost an occupied product");
+                }
+}
+
 inline void ScaledOperatorRange()
 {
     // Do not materialize the intermediate trace: its exponent can lie outside
@@ -2606,6 +2723,8 @@ inline bool Run()
         {"direct controlled filters on fixed input bits", ControlledFilterSupport<Implementation>},
         {"wide diagonal on fixed input bits", WideDiagonalSupport<Simulator>},
         {"direct wide diagonal on fixed input bits", WideDiagonalSupport<Implementation>},
+        {"balanced filter products", BalancedFilterProducts<Simulator>},
+        {"direct balanced filter products", BalancedFilterProducts<Implementation>},
         {"scaled operator range", ScaledOperatorRange},
         {"repeated raw filters", RepeatedRawFilters},
         {"scaled normalized filters", ScaledPostselection<Simulator>},

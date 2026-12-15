@@ -354,8 +354,7 @@ class MPSSimulator : public MPSSimulatorInterface,
         {
             // A wide diagonal or multiplexed table is applied where its qubits are, as the
             // chain operator of the table: no routing.
-            impl.ApplyChainOperator(
-                MPSSimulatorImpl::WideTableOperator(gate, [this](size_t qubit) { return qubitsMap[qubit]; }));
+            impl.ApplyChainOperator(impl.SupportedWideTable(gate, [this](size_t qubit) { return qubitsMap[qubit]; }));
             if (bondDimensionCallback || bondDimensionSummaryCallback)
                 NotifyBondDimensions();
             return;
@@ -649,6 +648,57 @@ class MPSSimulator : public MPSSimulatorInterface,
         return true;
     }
 
+    // For K_i = c_i (U_i x V_i), the weight is independent of the state.
+    // Validate the entire family before drawing. Only the winning factors
+    // act on the state, including their phase and logical wire order.
+    bool TryProductTrajectory(const std::vector<MatrixClass> &kraus, double random, IndexType first, IndexType second,
+                              size_t &chosen)
+    {
+        MatrixClass unit, factors[3];
+        std::vector<double> gains;
+        double peak = 0.;
+        chosen = kraus.size();
+        for (size_t i = 0; i < kraus.size(); ++i)
+        {
+            double gain;
+            // Renormalizing an already unitary product can change one
+            // coefficient by an ulp and defeat exact reconstruction.
+            if (kraus.size() == 1 && kraus[i].rows() == 4 && kraus[i].cols() == 4 &&
+                detail::ExactLocalProduct(kraus[i], factors))
+                gain = 1.;
+            else if (!detail::NormalizePair(kraus[i], gain, unit) ||
+                     (gain && !detail::ExactLocalProduct(unit, factors)))
+                return false;
+            if (gain && chosen == kraus.size())
+                chosen = i;
+            peak = std::max(peak, gain);
+            if (kraus.size() > 1)
+                gains.push_back(gain);
+        }
+        if (!peak)
+            return false;
+        if (!gains.empty())
+        {
+            if (random != 0.)
+            {
+                double total = 0.;
+                for (auto &value : gains)
+                {
+                    const double relative = value / peak;
+                    value = relative * relative;
+                    total += value;
+                }
+                MPSSimulatorImpl::DrawOperator(gains.data(), gains.size(), total, 0., random, chosen);
+            }
+            double gain;
+            if (!detail::NormalizePair(kraus[chosen], gain, unit) || !detail::ExactLocalProduct(unit, factors))
+                return false;
+        }
+        impl.ApplySingleQubitUnitary(qubitsMap[first], factors[0]);
+        impl.ApplySingleQubitUnitary(qubitsMap[second], factors[1]);
+        return true;
+    }
+
     size_t ApplyPairKraus(const std::vector<MatrixClass> &kraus, double random, IndexType qubit,
                           IndexType controllingQubit1, bool *committed)
     {
@@ -687,6 +737,14 @@ class MPSSimulator : public MPSSimulatorInterface,
                     NotifyBondDimensions();
                 return chosen;
             }
+        if (TryProductTrajectory(kraus, random, qubit, controllingQubit1, chosen))
+        {
+            if (committed)
+                *committed = true;
+            if (bondDimensionCallback || bondDimensionSummaryCallback)
+                NotifyBondDimensions();
+            return chosen;
+        }
         if (abs(qubitsMap[qubit] - qubitsMap[controllingQubit1]) > 1)
         {
             MPSSimulatorImpl::RequireTwoQubitKrausOperators(kraus);

@@ -355,8 +355,92 @@ inline void CheckCappedCircuit()
     check("MPS routed gate disagrees with compressed physical swaps");
 }
 
+inline void CheckRectangularFilter()
+{
+    // The extra copy makes the filtered exterior 4 by 2. Test either
+    // orientation and check the actual amplitudes before amplification.
+    for (bool positive : {false, true})
+        for (int witness : {1, 2})
+            for (int exponent : {44, 52})
+            {
+                const int target = 3 - witness, copy = witness == 1 ? 0 : 3, other = 3 - copy;
+                MPSSimulator sim(4);
+                sim.setKeepNonzeroSingularValues(positive);
+                sim.ApplyGate(Gates::HadamardGate<>(), witness);
+                sim.ApplyGate(Gates::CNOTGate<>(), target, witness);
+                sim.ApplyGate(Gates::HadamardGate<>(), witness);
+                sim.ApplyGate(Gates::HadamardGate<>(), target);
+                sim.ApplyGate(Gates::CNOTGate<>(), copy, witness);
+                sim.ApplyGate(Gates::HadamardGate<>(), other);
+                const double eta = std::ldexp(1., -exponent), draw = eta * eta;
+                Matrix attenuate = Matrix::Identity(2, 2);
+                attenuate(0, 0) = eta;
+                sim.ApplyKrausOperator({attenuate}, .2, witness);
+                const Vector before = sim.getRegisterStorage();
+                const double weight = std::norm(before[0]) + std::norm(before[1 << other]);
+                Close(weight / draw, 1., "Rectangular filter lost the weak input");
+                Close(sim.GetProbability(target) / weight, 1., "Rectangular marginal disagrees with the stored state");
+
+                // A dark output inside a sector is still dark. A failed
+                // attempt must not consume the weak input or change its gauge.
+                Matrix dark = Matrix::Zero(4, 4);
+                dark(0, 0) = 1.;
+                dark(0, 2) = -std::nextafter(1., 0.);
+                bool refused = false;
+                try
+                {
+                    sim.ApplyKrausOperator({dark}, .2, target, other);
+                }
+                catch (const std::domain_error &)
+                {
+                    refused = true;
+                }
+                Require(refused, "A cancellation residual became a rectangular branch");
+                Close(sim.getRegisterStorage(), before, "A rejected rectangular branch changed the input");
+
+                Matrix k = Matrix::Identity(4, 4), c = Matrix::Zero(4, 4);
+                k(1, 1) = eta;
+                k(3, 3) = -eta;
+                c(1, 1) = c(3, 3) = std::sqrt(1. - draw);
+                const Vector expected = ApplyDense(before, k, {target, other}).normalized();
+                Require(sim.ApplyKrausOperator({k, c}, draw, target, other) == 0,
+                        "A rectangular exterior changed the weak draw");
+                Close(sim.getRegisterStorage(), expected, "A rectangular exterior changed the conditional state");
+            }
+}
+
 inline void CheckLogicalPermutations()
 {
+    // Exchanging sites to apply local factors would cut through three
+    // independent Bell pairs even though the state fits this fixed cap.
+    for (bool seeded : {false, true})
+    {
+        MPSSimulator chain(6);
+        chain.setLimitBondDimension(2);
+        for (int q : {0, 2, 4})
+        {
+            chain.ApplyGate(Gates::HadamardGate<>(), q);
+            chain.ApplyGate(Gates::CNOTGate<>(), q + 1, q);
+        }
+        Matrix product = Matrix::Zero(4, 4);
+        for (int j = 0; j < 4; ++j)
+            product(j ^ 3, j) = (j & 2) ? Complex(0, 1) : Complex(1, 0);
+        const auto initial = chain.getRegisterStorage();
+        const auto placement = chain.getQubitsMap();
+        int cuts = 0;
+        chain.setCutObserver([&](const auto &) { ++cuts; });
+        const Matrix identity = Matrix::Identity(4, 4);
+        const std::vector<Matrix> ops{Matrix::Zero(4, 4), .6 * identity, Complex(0, -.8) * product};
+        const auto chosen =
+            seeded ? chain.ApplyKrausOperatorSeeded(ops, 5, 0) : chain.ApplyKrausOperator(ops, .55, 5, 0);
+        Require(chosen == 2 || (seeded && chosen == 1), "Product trajectory chose the wrong index");
+        const Vector expected = chosen == 1 ? initial : ApplyDense(initial, Complex(0, -1) * product, {5, 0});
+        Close(chain.getRegisterStorage(), expected, "Product trajectory lost its phase or wire order");
+        chain.ApplyKrausOperator({product}, 0., 5, 0);
+        Close(chain.getRegisterStorage(), ApplyDense(expected, product, {5, 0}), "Singleton product used a split");
+        Require(!cuts && chain.getQubitsMap() == placement, "Product trajectory routed logical wires");
+    }
+
     // Both cyclic shifts, padded single-site gates and full tensor products
     // should preserve old entanglement even when the new cap is lower.
     for (int kind = 0; kind < 4; ++kind)
@@ -654,6 +738,7 @@ inline bool Run()
         CheckDisjointCuts();
         CheckWeakDirections();
         CheckGaugeSupport();
+        CheckRectangularFilter();
         CheckCutObserver();
         CheckRoutedObserverAssignment();
         CheckLogicalPermutations();
