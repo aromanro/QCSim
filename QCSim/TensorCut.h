@@ -23,7 +23,6 @@ namespace detail
 struct CutObserver
 {
     TensorCutObserver callback;
-    std::vector<TensorCut> *pending = nullptr;
 
     CutObserver() = default;
     CutObserver(const CutObserver &other) : callback(other.callback)
@@ -32,6 +31,8 @@ struct CutObserver
 
     CutObserver &operator=(const CutObserver &other)
     {
+        // The destination may be collecting tentative events. Only its
+        // RoutedCuts scope can detach that buffer, including on rollback.
         callback = other.callback;
         return *this;
     }
@@ -48,6 +49,10 @@ struct CutObserver
         else
             callback(cut);
     }
+
+  private:
+    friend class RoutedCuts;
+    std::vector<TensorCut> *pending = nullptr;
 };
 } // namespace detail
 

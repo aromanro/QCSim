@@ -2454,14 +2454,10 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     {
         const IndexType first = std::min({target, control1, control2});
         const auto &op = gate.getRawOperatorMatrix();
-        const double maximum = std::max(op.real().cwiseAbs().maxCoeff(), op.imag().cwiseAbs().maxCoeff());
-        if (!(maximum > 0.))
-            throw std::domain_error("A zero three-qubit operator cannot produce a normalized MPS");
+        // The entry points already reject the zero operator. A unitary has
+        // a norm-one vector in each column, so only filters need this scan.
+        const bool extremeScale = !unitary && ThreeSite::NeedsColumnScaling(op, 256);
         weakReads.Clear();
-        int exponent = 0;
-        std::frexp(maximum, &exponent);
-        const bool extremeScale = exponent < -256 || exponent > 256;
-        MatrixClass scaledGate;
         // Environments kept only for reads end with them, as for a two-qubit gate,
         // unless this update is asked to refresh its own (see below).
         if (gaugeForReads && unitary && !refreshThreeSiteEnvironments)
@@ -2510,17 +2506,10 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             }
             const IndexType L = gammas[first].dimension(0), R = gammas[first + 2].dimension(2);
             MatrixClass theta = ThreeSite::Contract<2>(gammas[first], gammas[first + 1], gammas[first + 2]);
+            auto ordered = ThreeSite::OrderedGate(op, first, target, control1, control2);
             if (extremeScale)
-            {
-                scaledGate = op;
-                ThreeSite::RestrictToInputSupport<2>(scaledGate, theta, first, target, control1, control2, L, R);
-                const double activeMaximum =
-                    std::max(scaledGate.real().cwiseAbs().maxCoeff(), scaledGate.imag().cwiseAbs().maxCoeff());
-                int activeExponent = 0;
-                std::frexp(activeMaximum, &activeExponent);
-                ThreeSite::ScalePowerOfTwo(scaledGate, -activeExponent);
-            }
-            ThreeSite::Apply<2>(theta, extremeScale ? scaledGate : op, first, target, control1, control2, L, R);
+                ThreeSite::ScaleOnInputSupport<2>(ordered, theta, L, R, 0);
+            ThreeSite::ApplyOrdered<2>(theta, ordered, L, R);
             const LambdaType *weights = canonicalWeights && first > 0 ? &lambdas[first - 1] : nullptr;
             // Preserve the usual right-first sweep unless explicitly overridden.
             const bool compare = getOptimizeThreeQubitCuts();

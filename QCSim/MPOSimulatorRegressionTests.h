@@ -1501,6 +1501,39 @@ template <class Sim> void WideDiagonalSupport()
 
 inline void ScaledOperatorRange()
 {
+    // Do not materialize the intermediate trace: its exponent can lie outside
+    // double even though the operator after the second filter is ordinary.
+    // Unused columns of size one must not set the common scale.
+    for (int order = 0; order <= 3; ++order)
+        for (int exponent : {-550, 550})
+            for (bool coherent : {false, true})
+            {
+                Simulator block(3);
+                block.setLimitBondDimension(128);
+                block.setKeepNonzeroSingularValues(true);
+                block.setThreeQubitCutOrder(order);
+                if (coherent)
+                    block.ApplyGate(Gates::HadamardGate<>(), 2);
+                for (int e : {exponent, -exponent})
+                {
+                    Matrix diagonal = Matrix::Identity(8, 8);
+                    diagonal(0, 0) = std::ldexp(1., e);
+                    if (coherent)
+                        diagonal(1, 1) = e == exponent ? std::complex<double>(0., std::ldexp(1., e)) : diagonal(0, 0);
+                    block.ApplyOperator(Gates::AppliedGate<>(diagonal, 2, 0, 1));
+                }
+                Matrix expected = Matrix::Zero(8, 8);
+                expected(0, 0) = coherent ? .5 : 1.;
+                if (coherent)
+                {
+                    expected(4, 4) = .5;
+                    expected(4, 0) = std::complex<double>(0., .5);
+                    expected(0, 4) = std::conj(expected(4, 0));
+                }
+                Close(block.Trace(), 1., "Reciprocal three-site filters lost the raw trace");
+                Close(block.getUnnormalizedDensityMatrix(), expected, "Three-site scaling lost coherence");
+            }
+
     for (bool compress : {false, true})
         for (int arity : {1, 2})
             for (int target : {0, 1})

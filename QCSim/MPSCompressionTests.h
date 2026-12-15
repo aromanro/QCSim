@@ -354,6 +354,46 @@ inline void CheckCutObserver()
     Require(!sim.Clone()->getUseGramSplit(), "MPS clone lost the direct solver selection");
 }
 
+inline void CheckRoutedObserverAssignment()
+{
+    using TensorNetworks::detail::CutObserver;
+    using TensorNetworks::detail::RoutedCuts;
+    std::vector<Eigen::Index> seen;
+    CutObserver source, destination;
+    source.callback = [&](const auto &cut) { seen.push_back(cut.bond); };
+    const auto emit = [](const CutObserver &observer, Eigen::Index bond) {
+        TensorNetworks::TensorCut cut{};
+        cut.bond = bond;
+        cut.retainedRank = 1;
+        observer(cut);
+    };
+    {
+        RoutedCuts active(source);
+        destination = source;
+        emit(destination, 1);
+        emit(CutObserver(source), 2);
+        emit(source, 3);
+    }
+    Require(seen == std::vector<Eigen::Index>{1, 2}, "Copy shared the source's tentative route");
+    for (bool commit : {false, true})
+    {
+        RoutedCuts outer(destination);
+        emit(destination, 4);
+        {
+            RoutedCuts inner(destination);
+            destination = source;
+            emit(destination, 5);
+            inner.Commit();
+        }
+        emit(destination, 6);
+        Require(seen.size() == 2, "Assignment published tentative cuts before outer commit");
+        if (commit)
+            outer.Commit();
+    }
+    emit(destination, 7);
+    Require(seen == std::vector<Eigen::Index>{1, 2, 4, 5, 6, 7}, "Observer lost rollback or commit order");
+}
+
 inline void CheckMeetingPolicy()
 {
     MPSSimulator sim(6);
@@ -379,6 +419,7 @@ inline bool Run()
         CheckDisjointCuts();
         CheckWeakDirections();
         CheckCutObserver();
+        CheckRoutedObserverAssignment();
         CheckStagedPairs();
         CheckMeetingPolicy();
         CheckCappedCircuit();

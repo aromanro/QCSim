@@ -114,23 +114,47 @@ inline Eigen::Matrix<std::complex<double>, 8, 8> OrderedGate(const Matrix &gate,
     return ordered;
 }
 
-// Used only before rescaling an extreme operator. Coefficients in unoccupied
-// input columns cannot contribute, but their magnitude must not determine the
-// scale of the occupied columns (for example 1e-310 beside an unused 1e300).
-// Support is exact: no small amplitude or matrix coefficient is thresholded.
+// As in IsUnitary, the 8 complex entries are 16 interleaved components.
+inline double ColumnMaximum(const std::complex<double> *column)
+{
+    using Components = Eigen::Matrix<double, 16, 1>;
+    const Eigen::Map<const Components> values(reinterpret_cast<const double *>(column));
+    return values.cwiseAbs().maxCoeff();
+}
+
+// A unit coefficient outside the input support can mask a tiny occupied
+// column in a global maximum. Zero columns need no rescaling. The bounds
+// match frexp's exponent window without evaluating it for ordinary columns.
+inline bool NeedsColumnScaling(const Matrix &gate, int window)
+{
+    const double upper = std::ldexp(1., window), lower = std::ldexp(.5, -window);
+    for (Index col = 0; col < 8; ++col)
+    {
+        const double maximum = ColumnMaximum(gate.col(col).data());
+        if (maximum >= upper || (maximum > 0. && maximum < lower))
+            return true;
+    }
+    return false;
+}
+
+// Work directly on the gate in physical order. Only occupied columns
+// determine the common scale (for example 1e-310 beside an unused 1e300).
+// Support is exact. A zero window always extracts the exponent for MPS.
 template <int D>
-void RestrictToInputSupport(Matrix &gate, const Matrix &theta, Index first, Index target, Index control1,
-                            Index control2, Index L, Index R)
+int ScaleOnInputSupport(Eigen::Matrix<std::complex<double>, 8, 8> &ordered, const Matrix &theta, Index L, Index R,
+                        int window)
 {
     std::array<bool, 8> occupied{};
     for (int physical = 0; physical < D * D * D; ++physical)
     {
+        if (L == 1 && R == 1 && theta.data()[physical] == std::complex<double>(0.))
+            continue;
         const int p1 = physical % D, p2 = (physical / D) % D, p3 = physical / (D * D);
         const int ket = (p1 & 1) + 2 * (p2 & 1) + 4 * (p3 & 1);
         const int bra = D == 2 ? ket : (p1 >> 1) + 2 * (p2 >> 1) + 4 * (p3 >> 1);
         if (occupied[ket] && occupied[bra])
             continue;
-        bool found = false;
+        bool found = L == 1 && R == 1;
         for (Index r = 0; r < R && !found; ++r)
             for (Index l = 0; l < L; ++l)
                 if (theta(l + L * (p1 + D * p2), p3 + D * r) != std::complex<double>(0.))
@@ -141,13 +165,23 @@ void RestrictToInputSupport(Matrix &gate, const Matrix &theta, Index first, Inde
         if (found)
             occupied[ket] = occupied[bra] = true;
     }
-    for (int physical = 0; physical < 8; ++physical)
-        if (!occupied[physical])
+    double maximum = 0.;
+    for (int i = 0; i < 8; ++i)
+        if (occupied[i])
+            maximum = std::max(maximum, ColumnMaximum(ordered.col(i).data()));
+        else
+            ordered.col(i).setZero();
+    int exponent = 0;
+    std::frexp(maximum, &exponent);
+    if (std::abs(exponent) <= window)
+        return 0;
+    for (int i = 0; i < 8; ++i)
+        if (occupied[i])
         {
-            const int column = ((physical >> (target - first)) & 1) | (((physical >> (control1 - first)) & 1) << 1) |
-                               (((physical >> (control2 - first)) & 1) << 2);
-            gate.col(column).setZero();
+            auto column = ordered.col(i);
+            ScalePowerOfTwo(column, -exponent);
         }
+    return exponent;
 }
 
 inline int OperatorPhysicalIndex(int ket, int bra)
@@ -250,10 +284,8 @@ void ApplySlices(Matrix &theta, const Eigen::Matrix<std::complex<double>, 8, 8> 
 }
 
 template <int D>
-void Apply(Matrix &theta, const Matrix &gate, Index first, Index target, Index control1, Index control2, Index L,
-           Index R)
+void ApplyOrdered(Matrix &theta, const Eigen::Matrix<std::complex<double>, 8, 8> &ordered, Index L, Index R)
 {
-    const auto ordered = OrderedGate(gate, first, target, control1, control2);
     std::array<std::array<int, 8>, 8> sources{};
     std::array<int, 8> counts{};
     int nonzeros = 0;
@@ -350,6 +382,13 @@ void Apply(Matrix &theta, const Matrix &gate, Index first, Index target, Index c
                     }
             }
         }
+}
+
+template <int D>
+void Apply(Matrix &theta, const Matrix &gate, Index first, Index target, Index control1, Index control2, Index L,
+           Index R)
+{
+    ApplyOrdered<D>(theta, OrderedGate(gate, first, target, control1, control2), L, R);
 }
 
 struct Split

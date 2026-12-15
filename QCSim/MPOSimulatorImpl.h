@@ -1622,21 +1622,14 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             // rho transforms with two factors of the operator. Keep their common
             // scale out of the contractions, even when its square is outside the
             // floating-point range; the existing MPO exponent stores it exactly.
-            int gateExponent = OutOfRangeExponent(MaxAbs(gate));
-            const bool extremeGate = gateExponent != 0;
+            const bool extremeGate = ThreeSite::NeedsColumnScaling(gate, scaleWindowExponent);
             MatrixClass theta = ThreeSite::Contract<4>(gammas[first], gammas[first + 1], gammas[first + 2]);
-            MatrixClass scaledGate;
-            if (extremeGate)
-            {
-                scaledGate = gate;
-                ThreeSite::RestrictToInputSupport<4>(scaledGate, theta, first, target, control1, control2, L, R);
-                gateExponent = OutOfRangeExponent(MaxAbs(scaledGate));
-                ThreeSite::ScalePowerOfTwo(scaledGate, -gateExponent);
-            }
-            const MatrixClass &operation = extremeGate ? scaledGate : gate;
+            auto ordered = ThreeSite::OrderedGate(gate, first, target, control1, control2);
+            const int gateExponent =
+                extremeGate ? ThreeSite::ScaleOnInputSupport<4>(ordered, theta, L, R, scaleWindowExponent) : 0;
             int64_t removed = 2 * int64_t(gateExponent);
             RescaleIfOutOfRange(theta, removed);
-            ThreeSite::Apply<4>(theta, operation, first, target, control1, control2, L, R);
+            ThreeSite::ApplyOrdered<4>(theta, ordered, L, R);
             RescaleIfOutOfRange(theta, removed);
             const LambdaType *weights = canonicalWeights && first > 0 ? &lambdas[first - 1] : nullptr;
             auto split = [&](bool leftFirst, double best = 0.) {

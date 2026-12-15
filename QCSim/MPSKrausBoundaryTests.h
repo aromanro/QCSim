@@ -16,6 +16,22 @@ inline void ScaledChannels()
     using Simulator = TensorNetworks::MPSSimulator;
     using Mode = Simulator::TruncationMode;
 
+    // The selected amplitude is weak. Its subnormal coefficient would
+    // disappear before normalization if unused unit columns set the scale.
+    for (int order = 0; order <= 3; ++order)
+    {
+        Simulator sim(3);
+        sim.setThreeQubitCutOrder(order);
+        sim.ApplyGate(Gates::RyGate<>(2E-8), 2);
+        Matrix op = Matrix::Identity(8, 8);
+        op(0, 0) = 0.;
+        op(1, 1) = Complex(0., std::numeric_limits<double>::denorm_min());
+        sim.ApplyGate(Gate(op, 2, 0, 1));
+        Matrix expected = Matrix::Zero(8, 1);
+        expected(4, 0) = Complex(0., 1.);
+        Close(sim.getRegisterStorage(), expected, "Weak three-site filter lost its supported column");
+    }
+
     // The logical low bit is occupied. Column zero is unreachable, even
     // when it is larger than every occupied coefficient by 600 decades.
     for (double scale : {std::numeric_limits<double>::denorm_min(), 0x1p-650, 0x1p600})

@@ -346,6 +346,12 @@ Using the same factor for every Kraus branch preserves their relative
 probabilities. An exactly empty input slice can be excluded when a large
 unused column would otherwise hide a small active coefficient.
 
+Three-site MPS and MPO filters check each input column for extreme scales.
+Only occupied columns determine the common exponent. For example, on
+`|000>`, a diagonal filter with first entry 2⁻⁵⁵⁰ and seven ones followed
+by its inverse restores the MPO trace to one. The intermediate trace
+underflows when read as a double. The MPO retains its exponent internally.
+
 For wide nonunitary MPO diagonals, a site with only the 00 or 11 tensor
 slice occupied fixes that input bit on both legs. The simulator removes
 these bits before checking the table's rank limit of 16. For example, on
