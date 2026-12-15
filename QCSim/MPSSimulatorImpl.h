@@ -247,6 +247,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                 ApplyMultiControlledSites(u, static_cast<IndexType>(gate.target), controls, values);
                 return;
             }
+            if (InactiveControl(gate, [this](size_t q) { return BasisBit(static_cast<IndexType>(q)); }))
+                return;
         }
         if (gate.Arity() > 3)
         {

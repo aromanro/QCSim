@@ -327,6 +327,16 @@ class MPOSimulator : public MPOSimulatorInterface,
     void ApplyStructuredGate(const Gates::StructuredGate &gate)
     {
         gate.Validate(impl.getNrQubits());
+        if (gate.kind == Gates::StructuredGate::Kind::Controlled && gate.Arity() <= 3 &&
+            InactiveControl(gate, [this](size_t q) {
+                const int slice = impl.ProjectedSlice(impl.gammas[qubitsMap[q]]);
+                return slice < 0 ? -1 : slice / 3;
+            }))
+        {
+            if (bondDimensionCallback || bondDimensionSummaryCallback)
+                NotifyBondDimensions();
+            return;
+        }
         if (gate.kind == Gates::StructuredGate::Kind::Controlled && gate.Arity() > 3)
         {
             MatrixClass u(2, 2);
@@ -368,6 +378,12 @@ class MPOSimulator : public MPOSimulatorInterface,
 
     void ApplyGate(const GateClass &gate, IndexType qubit, IndexType controllingQubit1 = 0) override
     {
+        if (gate.getQubitsNumber() == 1)
+        {
+            ValidateLogicalQubit(qubit);
+            impl.ApplyGate(gate, qubitsMap[qubit]);
+            return;
+        }
         ApplyOperator(gate, qubit, controllingQubit1);
     }
 
@@ -378,6 +394,16 @@ class MPOSimulator : public MPOSimulatorInterface,
         {
             ThreeSite::Validate(gate.getRawOperatorMatrix(), static_cast<IndexType>(impl.getNrQubits()), qubit,
                                 controllingQubit1, controllingQubit2);
+            const IndexType sites[] = {qubit, controllingQubit1, controllingQubit2};
+            if (gate.isControlled() && InactiveControlledTriple(gate.getRawOperatorMatrix(), [&](int j) {
+                    const int slice = impl.ProjectedSlice(impl.gammas[qubitsMap[sites[j]]]);
+                    return slice < 0 ? -1 : slice / 3;
+                }))
+            {
+                if (bondDimensionCallback || bondDimensionSummaryCallback)
+                    NotifyBondDimensions();
+                return;
+            }
             if (TryFactoredOperator(gate, qubit, controllingQubit1, false, controllingQubit2))
                 return;
             BringThreeQubitsTogether(qubit, controllingQubit1, controllingQubit2);
@@ -1358,13 +1384,106 @@ class MPOSimulator : public MPOSimulatorInterface,
             }
         // A joint filter can suppress a large column before it contributes.
         // Keep extreme scales together until joint support is known.
-        if (!detail::FactorPairMap(map, intermediate, local) || MPOSimulatorImpl::NeedsMapScaling(intermediate) ||
-            MPOSimulatorImpl::NeedsMapScaling(local))
+        if (!detail::FactorPairMap(map, intermediate, local))
+            return TryCorrelatedPaulis(map, qubitsMap[first], qubitsMap[second]);
+        if (MPOSimulatorImpl::NeedsMapScaling(intermediate) || MPOSimulatorImpl::NeedsMapScaling(local))
             return false;
         impl.WithStateRollback([&] {
             impl.ApplyValidatedSuperoperator(intermediate, qubitsMap[first], 0, false);
             impl.ApplyValidatedSuperoperator(local, qubitsMap[second], 0, false);
         });
+        return true;
+    }
+
+    bool PreferTwoPaths(IndexType a, IndexType b) const
+    {
+        const auto [first, last] = std::minmax(a, b);
+        if (last == first + 1 || !impl.limitSize || impl.limitEntanglement || meetingPositionCallback)
+            return false;
+        IndexType peak = 1;
+        for (IndexType q = first; q < last; ++q)
+            peak = std::max(peak, impl.lambdas[q].size());
+        // A routing swap can multiply a neighboring bond by four. Use
+        // the direct sum only when it fits and that bound does not.
+        return peak <= impl.chi / 2 && peak > impl.chi / 4;
+    }
+
+    // Two Pauli products with different flip masks can share a single
+    // classical label across the interval. Keep the two paths separate,
+    // including on coherences, so there are no cross terms.
+    bool TryCorrelatedPaulis(const MatrixClass &map, IndexType a, IndexType b)
+    {
+        if (!PreferTwoPaths(a, b))
+            return false;
+        const auto [first, last] = std::minmax(a, b);
+        int flip[2], phase[2], count = 0;
+        double weight[2];
+        for (int mask = 0; mask < 4; ++mask)
+        {
+            const int row = 5 * mask;
+            const double p = map(row, 0).real();
+            if (!p)
+                continue;
+            if (count == 2 || p < 0x1p-32 || p > 1.)
+                return false;
+            weight[count] = p;
+            flip[count] = mask;
+            phase[count++] = int(map(row ^ 1, 1).real() < 0.) + 2 * int(map(row ^ 2, 2).real() < 0.);
+        }
+        if (count != 2 || std::abs(weight[0] + weight[1] - 1.) > 32 * std::numeric_limits<double>::epsilon())
+            return false;
+        for (int col = 0; col < 16; ++col)
+            for (int row = 0; row < 16; ++row)
+            {
+                double expected = 0.;
+                for (int k = 0; k < 2; ++k)
+                    if ((row ^ col) == 5 * flip[k])
+                    {
+                        const int odd = (col ^ (col >> 2)) & phase[k];
+                        expected = odd == 1 || odd == 2 ? -weight[k] : weight[k];
+                    }
+                if (map(row, col) != expected)
+                    return false;
+            }
+
+        std::vector<TensorType> sites;
+        std::vector<LambdaType> bonds;
+        sites.reserve(last - first + 1);
+        bonds.reserve(last - first);
+        for (IndexType q = first; q <= last; ++q)
+        {
+            const auto &src = impl.gammas[q];
+            const IndexType L = src.dimension(0), R = src.dimension(3);
+            auto &dst = sites.emplace_back(q == first ? L : 2 * L, 2, 2, q == last ? R : 2 * R);
+            dst.setZero();
+            if (q < last)
+                bonds.push_back(LambdaType::Ones(2 * R));
+            const int mask = q == a ? 1 : q == b ? 2 : 0;
+            for (int k = 0; k < 2; ++k)
+            {
+                const int x = (flip[k] & mask) != 0;
+                for (int ket = 0; ket < 2; ++ket)
+                    for (int bra = 0; bra < 2; ++bra)
+                    {
+                        const double sign = ket != bra && (phase[k] & mask) ? -1. : 1.;
+                        const double scale = q == first ? sign * weight[k] : sign;
+                        for (IndexType r = 0; r < R; ++r)
+                            for (IndexType l = 0; l < L; ++l)
+                                dst(l + (q == first ? 0 : k * L), ket ^ x, bra ^ x, r + (q == last ? 0 : k * R)) =
+                                    scale * src(l, ket, bra, r);
+                    }
+            }
+        }
+        for (IndexType q = first; q <= last; ++q)
+        {
+            impl.gammas[q] = std::move(sites[q - first]);
+            if (q < last)
+            {
+                impl.lambdas[q] = std::move(bonds[q - first]);
+                impl.bondDimensions.Update(q, impl.lambdas[q].size());
+            }
+        }
+        impl.InvalidateCanonicalForm(first, last);
         return true;
     }
 
@@ -1427,9 +1546,19 @@ class MPOSimulator : public MPOSimulatorInterface,
                 }
 
             MatrixClass local[3];
+            double gain = 1.;
             if (!detail::ExactLocalProduct(matrix, local))
-                return false;
+            {
+                MatrixClass unit;
+                if (!detail::NormalizeLocalProduct(matrix, 1 << n, gain, unit, true) || !gain ||
+                    !detail::ExactLocalProduct(unit, local))
+                    return false;
+            }
             const auto apply = [&] {
+                // Keep the common squared gain outside the local unitaries.
+                // Postselection must also include it in the rollback scope.
+                if (gain != 1.)
+                    impl.ApplyScalarChannel(gain, qubitsMap[first]);
                 for (int i = 0; i < n; ++i)
                 {
                     const IndexType q = qubitsMap[sites[i]];
@@ -1534,17 +1663,77 @@ class MPOSimulator : public MPOSimulatorInterface,
             !TryProductChannel(ops, qubit, controllingQubit1))
         {
             const bool balance = MPOSimulatorImpl::NeedsChannelScaling<2>(ops);
-            const auto apply = [&] {
-                const auto [first, second] = RouteOperatorQubits(qubit, controllingQubit1, 2);
-                impl.ApplyTwoQubitChannel(ops, first, second, balance);
-            };
-            if (balance && std::abs(qubitsMap[qubit] - qubitsMap[controllingQubit1]) > 1)
-                WithRoutingRollback(apply);
-            else
-                apply();
+            if (balance || ops.size() == 1 || !TrySummedChannel(ops, qubit, controllingQubit1))
+            {
+                const auto apply = [&] {
+                    const auto [first, second] = RouteOperatorQubits(qubit, controllingQubit1, 2);
+                    impl.ApplyTwoQubitChannel(ops, first, second, balance);
+                };
+                if (balance && std::abs(qubitsMap[qubit] - qubitsMap[controllingQubit1]) > 1)
+                    WithRoutingRollback(apply);
+                else
+                    apply();
+            }
         }
         if (bondDimensionCallback || bondDimensionSummaryCallback)
             NotifyBondDimensions();
+    }
+
+    // For a product of local channels, the Choi ranks multiply. With
+    // fewer than four Kraus operators at least one local rank must be
+    // one. Every member must then share that factor. Test just the
+    // first occupied output and one minor on each wire to reject
+    // common correlated errors without assembling a 16 by 16 map.
+    static bool MayShareFactor(const MatrixClass &a, const MatrixClass &b)
+    {
+        int i = 0, j = 0;
+        while (i < 4 && a(i, 0) == 0.)
+            ++i;
+        while (j < 4 && b(j, 0) == 0.)
+            ++j;
+        if (i == 4 || j == 4)
+            return true;
+        for (int bit : {1, 2})
+            if (!((i ^ j) & bit))
+            {
+                const auto x = a(i, 0) * b(j ^ bit, bit), y = b(j, 0) * a(i ^ bit, bit);
+                constexpr double tolerance = 64. * std::numeric_limits<double>::epsilon();
+                if (std::norm(x - y) <= tolerance * tolerance * std::max(std::norm(x), std::norm(y)))
+                    return true;
+            }
+        return false;
+    }
+
+    // Independent local channels can have nonproportional Kraus members.
+    // Test the whole physical map, with ket bits below bra bits, before
+    // any swap can truncate a bond that the actual channel leaves alone.
+    template <class OperatorsContainer>
+    EIGEN_DONT_INLINE bool TrySummedChannel(const OperatorsContainer &ops, IndexType first, IndexType second)
+    {
+        if (ops.size() < 4 &&
+            !MayShareFactor(KrausOperatorMatrix(ops.front()), KrausOperatorMatrix(*std::next(ops.begin()))) &&
+            !PreferTwoPaths(qubitsMap[first], qubitsMap[second]))
+            return false;
+        MatrixClass map = MatrixClass::Zero(16, 16);
+        for (const auto &op : ops)
+        {
+            const auto &k = KrausOperatorMatrix(op);
+            for (int j = 0; j < 16; ++j)
+            {
+                const auto bra = std::conj(k.data()[j]);
+                if (bra == 0.)
+                    continue;
+                for (int i = 0; i < 16; ++i)
+                {
+                    const auto ket = k.data()[i];
+                    const auto product = ket * bra;
+                    if (product == 0. && ket != 0.)
+                        return false;
+                    map((i & 3) + 4 * (j & 3), (i >> 2) + 4 * (j >> 2)) += product;
+                }
+            }
+        }
+        return TryLocalMap(map, first, second);
     }
 
     // A common product may be applied once with the sum of squared gains.

@@ -17,6 +17,52 @@ namespace QC
 namespace TensorNetworks
 {
 
+// A narrow controlled operation can otherwise incur several routing cuts
+// before its dense matrix ever reaches the target. Call after validation.
+// Only exact tensor support certifies a bit. A rounded probability cannot.
+template <class BitOf> bool InactiveControl(const Gates::StructuredGate &gate, const BitOf &bitOf)
+{
+    const auto &u = gate.matrix;
+    const bool fixesZero = u[0] == 1. && u[2] == 0.;
+    const bool fixesOne = u[3] == 1. && u[1] == 0.;
+    if (fixesZero && fixesOne)
+        return true;
+    if ((fixesZero || fixesOne) && bitOf(gate.target) == int(fixesOne))
+        return true;
+    for (size_t j = 0; j < gate.qubits.size(); ++j)
+    {
+        const int bit = bitOf(gate.qubits[j]);
+        if (bit >= 0 && bit != int((gate.controlState >> j) & 1))
+            return true;
+    }
+    return false;
+}
+
+// Named three-site gates (including Toffoli and Fredkin) expose a dense
+// matrix. Check all supported input columns rather than assuming an
+// ordering or a particular number of controls from the gate's name.
+template <class Matrix, class BitOf> bool InactiveControlledTriple(const Matrix &matrix, const BitOf &bitOf)
+{
+    int fixed = 0, ones = 0;
+    for (int j = 0; j < 3; ++j)
+    {
+        const int bit = bitOf(j);
+        if (bit >= 0)
+        {
+            fixed |= 1 << j;
+            ones |= bit << j;
+        }
+    }
+    if (!fixed)
+        return false;
+    for (int col = 0; col < 8; ++col)
+        if ((col & fixed) == ones)
+            for (int row = 0; row < 8; ++row)
+                if (matrix(row, col) != double(row == col))
+                    return false;
+    return true;
+}
+
 // The operator of a diagonal or multiplexed gate on many qubits, as a chain of site matrices.
 //
 // A table with one two-valued index per position is a product of matrices,
@@ -178,18 +224,28 @@ ChainOperator MakeChainOperator(const Gates::StructuredGate &gate, const SiteOf 
         }
     }
     ChainOperator result;
-    if (localPhases && !multiplexed)
+    if (localPhases && !multiplexed && ordered[0] != Complex{})
     {
-        // Verify the exact table, not a numerically rank-one SVD. A tiny
-        // conditional phase must still follow the general path.
+        // The first factor carries the common (possibly nonunit) scale.
+        // Verify every remaining phase and reconstruct the exact table.
+        // Even a tiny conditional phase must follow the general path.
         std::vector<Complex> factors(tableBits);
-        for (size_t p = 0; p < tableBits; ++p)
-            factors[p] = ordered[entries >> (p + 1)] / ordered[0];
         bool product = true;
+        for (size_t p = 0; product && p < tableBits; ++p)
+        {
+            const auto v = ordered[entries >> (p + 1)];
+            if (std::abs(v) > 2. * std::abs(ordered[0]))
+                product = false;
+            else
+            {
+                factors[p] = v / ordered[0];
+                product = std::abs(std::norm(factors[p]) - 1.) <= 1E-12;
+            }
+        }
         for (size_t i = 1; product && i < entries; ++i)
         {
-            Complex value = ordered[0];
-            for (size_t p = 0; p < tableBits; ++p)
+            Complex value = ordered[i & (entries / 2)];
+            for (size_t p = 1; p < tableBits; ++p)
                 if (i & (entries >> (p + 1)))
                     value *= factors[p];
             product = value == ordered[i];

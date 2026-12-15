@@ -148,27 +148,41 @@ inline bool ExactLocalProduct(const Eigen::MatrixXcd &matrix, Eigen::MatrixXcd l
     return true;
 }
 
-// Extract the positive magnitude of a scaled two-site unitary. Its
+// Extract the positive magnitude of a scaled local unitary. Its
 // phase stays in the factors. Require an exact reconstruction even for
 // tiny matrix entries. A zero member is allowed but can never be chosen.
-inline bool NormalizePair(const Eigen::MatrixXcd &matrix, double &gain, Eigen::MatrixXcd &unit)
+inline bool NormalizeLocalProduct(const Eigen::MatrixXcd &matrix, int dim, double &gain, Eigen::MatrixXcd &unit,
+                                  bool skipUnitGain = false)
 {
-    if (matrix.rows() != 4 || matrix.cols() != 4 || !matrix.allFinite())
+    if (matrix.rows() != dim || matrix.cols() != dim)
+        return false;
+    if (skipUnitGain)
+    {
+        // A common scalar cannot remove entanglement in the first
+        // column. Reject a clear nonzero minor before normalizing an
+        // already tested, usually dense, two- or three-site gate.
+        const auto x = matrix(0, 0) * matrix(3, 0), y = matrix(1, 0) * matrix(2, 0);
+        const double scale = std::max(std::norm(x), std::norm(y));
+        constexpr double tolerance = 64. * std::numeric_limits<double>::epsilon();
+        if (scale >= std::numeric_limits<double>::min() && std::norm(x - y) > tolerance * tolerance * scale)
+            return false;
+    }
+    if (!matrix.allFinite())
         return false;
     double peak = 0.;
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < dim; ++i)
         peak = std::max({peak, std::abs(matrix(i, 0).real()), std::abs(matrix(i, 0).imag())});
     gain = 0.;
     if (!peak)
         return (matrix.array() == std::complex<double>{}).all();
     double length = 0.;
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < dim; ++i)
         length += std::norm(matrix(i, 0) / peak);
     gain = peak * std::sqrt(length);
-    if (!std::isfinite(gain))
+    if (!std::isfinite(gain) || (skipUnitGain && gain == 1.))
         return false;
-    unit.resize(4, 4);
-    for (int i = 0; i < 16; ++i)
+    unit.resize(dim, dim);
+    for (int i = 0; i < dim * dim; ++i)
     {
         const auto z = matrix.data()[i];
         auto &u = unit.data()[i];
@@ -177,6 +191,11 @@ inline bool NormalizePair(const Eigen::MatrixXcd &matrix, double &gain, Eigen::M
             return false;
     }
     return true;
+}
+
+inline bool NormalizePair(const Eigen::MatrixXcd &matrix, double &gain, Eigen::MatrixXcd &unit)
+{
+    return NormalizeLocalProduct(matrix, 4, gain, unit);
 }
 
 // A nonzero two-row minor disproves proportionality. Use this only

@@ -1467,6 +1467,70 @@ inline void ExactSpectators()
     Require(cuts == 1, "A nonzero spectator coupling was silently dropped");
 }
 
+inline void SeparatedNoiseChannels()
+{
+    // Choi rank two can still be a product. X on the low bit is common
+    // to both Kraus members while the high bit is randomly flipped.
+    {
+        Simulator sim(6);
+        const auto initial = sim.getQubitsMap();
+        std::vector<Matrix> ops(2, Matrix::Zero(4, 4));
+        for (int i = 0; i < 4; ++i)
+        {
+            ops[0](i ^ 1, i) = std::sqrt(.5);
+            ops[1](i ^ 3, i) = std::sqrt(.5);
+        }
+        sim.ApplyKrausOperators(ops, 5, 0);
+        Require(sim.getQubitsMap() == initial, "Two-member local channel was routed");
+        Close(sim.getBasisStateMatrixElement(32, 32), .5, "Common X was lost");
+        Close(sim.getBasisStateMatrixElement(33, 33), .5, "Independent flip was lost");
+    }
+
+    for (bool correlated : {false, true})
+        for (bool direct : {false, true})
+            for (int first : {0, 5})
+            {
+                Simulator sim(6), reference(6);
+                sim.setLimitBondDimension(correlated ? 8 : 4);
+                for (auto *s : {&sim, &reference})
+                    for (int q : {0, 2, 4})
+                    {
+                        s->ApplyGate(Gates::HadamardGate<>(), q);
+                        s->ApplyGate(Gates::CNOTGate<>(), q + 1, q);
+                    }
+                // Independent I/Y and I/X choices or a single shared I/ YX draw.
+                // The imaginary factor checks conjugation and the signs of coherences.
+                std::vector<Matrix> ops;
+                Matrix map = Matrix::Zero(16, 16);
+                for (int mask : {0, 1, 2, 3})
+                {
+                    if (correlated && mask != 0 && mask != 3)
+                        continue;
+                    const double c = correlated ? (mask ? .8 : .6) : .5;
+                    auto &k = ops.emplace_back(Matrix::Zero(4, 4));
+                    for (int i = 0; i < 4; ++i)
+                        k(i ^ mask, i) = (mask & 1) ? std::complex<double>(0., (i & 1) ? -c : c) : c;
+                    for (int i = 0; i < 16; ++i)
+                        map(i ^ (5 * mask), i) += k((i & 3) ^ mask, i & 3) * std::conj(k((i >> 2) ^ mask, i >> 2));
+                }
+                int cuts = 0;
+                sim.setCutObserver([&](const auto &) { ++cuts; });
+                const auto initial = sim.getQubitsMap();
+                if (direct)
+                    sim.ApplySuperoperator(map, first, 5 - first);
+                else
+                    sim.ApplyKrausOperators(ops, first, 5 - first);
+                reference.ApplySuperoperator(map, first, 5 - first);
+                Require(!cuts && initial == sim.getQubitsMap(), "Unexpected routing of a separable or shared draw");
+                Close(sim.getUnnormalizedDensityMatrix(), reference.getUnnormalizedDensityMatrix(),
+                      "Wrong independent or correlated channel");
+                for (auto *s : {&sim, &reference})
+                    s->ApplyGate(Gates::CNOTGate<>(), 1, 0);
+                Close(sim.getUnnormalizedDensityMatrix(), reference.getUnnormalizedDensityMatrix(),
+                      "Incorrect gauge after channel");
+            }
+}
+
 inline void LogicalWireOperations()
 {
     // Three Bell pairs fit the original cap throughout a product channel.
@@ -2490,6 +2554,63 @@ template <class Sim> void BalancedFilterProducts()
                 }
 }
 
+inline void WeakFilterDirections()
+{
+    // A cached trace cannot certify the range of a Kraus contribution.
+    Simulator channel(1);
+    (void)channel.GetProbability(0);
+    Matrix weak = Matrix::Identity(2, 2);
+    weak(1, 0) = std::ldexp(1.1, -550);
+    Throws<std::runtime_error>([&] { channel.ApplyKrausOperators(std::vector<Matrix>{.6 * weak, .8 * weak}, 0); },
+                               "A cached trace hid an unrepresentable population");
+    Close(channel.GetProbability(0), 1., "Rejected Kraus family changed the state");
+    // The off-diagonals now cancel in K* K. Both diagonal corrections
+    // underflow, so the computed Gram matrix is exactly the identity.
+    weak(0, 1) = -weak(1, 0);
+    const auto original = channel.getUnnormalizedDensityMatrix();
+    Throws<std::runtime_error>([&] { channel.ApplyOperator(Gates::AppliedGate<>(weak, 0)); },
+                               "A rounded identity Gram hid an unrepresentable filter population");
+    Close(channel.getUnnormalizedDensityMatrix(), original, "Rejected rotation filter changed the state");
+
+    // The tiny population t^2 is independent of the two coherences. A
+    // reciprocal filter makes any missing direction visible at unit scale.
+    for (int n : {1, 2, 3})
+        for (bool keep : {false, true})
+            for (int order = 0; order <= (n == 3 ? 1 : 0); ++order)
+            {
+                Simulator sim(n);
+                sim.setKeepNonzeroSingularValues(keep);
+                sim.setThreeQubitCutOrder(order);
+                const int d = 1 << n;
+                const std::complex<double> phase = keep ? std::complex<double>(0., 1.) : 1.;
+                const int first = keep ? n - 1 : 0, last = n - 1 - first;
+                const auto apply = [&](const Matrix &k) {
+                    if (n == 3)
+                        sim.ApplyOperator(Gates::AppliedGate<>(k, first, 1, last));
+                    else if (n == 2)
+                        sim.ApplyOperator(Gates::AppliedGate<>(k, first, last));
+                    else
+                        sim.ApplyOperator(Gates::AppliedGate<>(k, 0));
+                };
+                Matrix k = Matrix::Identity(d, d);
+                k(d - 1, 0) = std::ldexp(1.1, -550);
+                const auto initial = sim.getUnnormalizedDensityMatrix();
+                Throws<std::runtime_error>([&] { apply(k); }, "Unrepresentable population was silently dropped");
+                Close(sim.getUnnormalizedDensityMatrix(), initial, "Rejected filter changed the state");
+                const double t = std::ldexp(1.1, -300);
+                k(d - 1, 0) = phase * t;
+                apply(k);
+                k(d - 1, 0) = 0.;
+                k(d - 1, d - 1) = 1. / t;
+                apply(k);
+                Matrix expected = Matrix::Zero(d, d);
+                expected(0, 0) = expected(d - 1, d - 1) = 1.;
+                expected(0, d - 1) = std::conj(phase);
+                expected(d - 1, 0) = phase;
+                Close(sim.getUnnormalizedDensityMatrix(), expected, "Filter lost a supported weak direction");
+            }
+}
+
 inline void ScaledOperatorRange()
 {
     // Do not materialize the intermediate trace: its exponent can lie outside
@@ -2711,6 +2832,7 @@ inline bool Run()
         {"balanced Kraus channels", BalancedKrausChannels<Simulator>},
         {"direct balanced Kraus channels", BalancedKrausChannels<Implementation>},
         {"exact spectators", ExactSpectators},
+        {"separated noise channels", SeparatedNoiseChannels},
         {"logical wire operations", LogicalWireOperations},
         {"equivalent identity channels", EquivalentIdentityChannels},
         {"scalar permutation channels", ScalarPermutationChannels},
@@ -2724,6 +2846,7 @@ inline bool Run()
         {"wide diagonal on fixed input bits", WideDiagonalSupport<Simulator>},
         {"direct wide diagonal on fixed input bits", WideDiagonalSupport<Implementation>},
         {"balanced filter products", BalancedFilterProducts<Simulator>},
+        {"weak filter directions", WeakFilterDirections},
         {"direct balanced filter products", BalancedFilterProducts<Implementation>},
         {"scaled operator range", ScaledOperatorRange},
         {"repeated raw filters", RepeatedRawFilters},

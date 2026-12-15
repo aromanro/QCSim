@@ -141,7 +141,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
     template <class SiteOf>
     static ChainOperator WideTableOperator(const Gates::StructuredGate &gate, const SiteOf &siteOf)
     {
-        return MakeChainOperator(gate, siteOf, maxChainOperatorRank);
+        return MakeChainOperator(gate, siteOf, maxChainOperatorRank, 0, 0, true);
     }
 
     // A multiplexed rotation is unitary; a diagonal is when every entry has modulus one.
@@ -259,7 +259,9 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
     // (the higher level MPOSimulator swaps qubits around to satisfy this)
     void ApplyGate(const GateClass &gate, IndexType qubit, IndexType controllingQubit1 = 0) override
     {
-        ApplyOperator(gate, qubit, controllingQubit1);
+        const size_t arity = ValidateOperator(gate);
+        ValidateQubits(arity, qubit, controllingQubit1);
+        ApplyValidatedOperator(gate.getRawOperatorMatrix(), arity, qubit, controllingQubit1, true);
     }
 
     void ApplyGate(const GateClass &gate, IndexType qubit, IndexType controllingQubit1,
@@ -1028,7 +1030,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         double threshold;
     };
 
-    RightSpectrum FactorRight(const MatrixClass &input)
+    RightSpectrum SolveRight(const MatrixClass &input)
     {
         const auto result = [](const auto &solver) -> RightSpectrum {
             if (solver.info() != Eigen::Success)
@@ -1046,6 +1048,68 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         return result(jacobiSVD);
     }
 
+    // A rectangular SVD first reduces the tall orientation by QR. A
+    // supported column can be normal while the squares used to build its
+    // Householder reflector underflow. Stop scanning each ordinary column
+    // on the first appreciable entry.
+    template <class Matrix> static bool NeedsScaledQR(const Matrix &tall)
+    {
+        // Eigen divides by the matrix maximum first. Both the local
+        // block and its optional Schmidt weights can reach the window.
+        const double limit = std::ldexp(0x1p-511, 2 * scaleWindowExponent);
+        for (IndexType j = 0; j < tall.cols(); ++j)
+        {
+            double peak = 0.;
+            for (IndexType i = 0; i < tall.rows() && peak < limit; ++i)
+            {
+                const auto z = tall(i, j);
+                peak = std::max({peak, std::abs(z.real()), std::abs(z.imag())});
+            }
+            if (peak > 0. && peak < limit)
+                return true;
+        }
+        return false;
+    }
+
+    RightSpectrum FactorRight(const MatrixClass &input, MatrixClass &rightBasis)
+    {
+        const bool wide = input.rows() < input.cols();
+        if (input.rows() == input.cols() || !(wide ? NeedsScaledQR(input.transpose()) : NeedsScaledQR(input)))
+            return SolveRight(input);
+
+        // Factor A D = Q R, then undo the column powers on R before
+        // measuring singular values. The physical metric is unchanged.
+        MatrixClass tall;
+        if (wide)
+            tall = input.adjoint();
+        else
+            tall = input;
+        const IndexType n = tall.cols();
+        std::vector<int> powers(n);
+        for (IndexType j = 0; j < n; ++j)
+        {
+            auto column = tall.col(j);
+            const double peak = MaxAbs(column);
+            powers[j] = peak > 0. ? std::ilogb(peak) : 0;
+            ThreeSite::ScalePowerOfTwo(column, -powers[j]);
+        }
+        const Eigen::HouseholderQR<MatrixClass> qr(tall);
+        MatrixClass reduced = qr.matrixQR().topRows(n).template triangularView<Eigen::Upper>();
+        for (IndexType j = 0; j < n; ++j)
+        {
+            auto column = reduced.col(j);
+            ThreeSite::ScalePowerOfTwo(column, powers[j]);
+        }
+        if (!wide)
+            return SolveRight(reduced);
+        reduced.adjointInPlace();
+        const auto spectrum = SolveRight(reduced);
+        rightBasis = MatrixClass::Zero(tall.rows(), n);
+        rightBasis.topRows(n) = spectrum.vectors;
+        rightBasis.applyOnTheLeft(qr.householderQ());
+        return {rightBasis, spectrum.values, spectrum.nonzero, spectrum.threshold};
+    }
+
     // Both exteriors are isometries, so this site's singular values are
     // the Schmidt weights of the whole operator. Carry U*S to the left
     // as input*V. Neither a neighboring lambda nor its inverse is needed.
@@ -1060,7 +1124,8 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         else
             input = MapSiteSlice(gamma, slice / 2, slice % 2);
 
-        const auto spectrum = FactorRight(input);
+        MatrixClass rightBasis;
+        const auto spectrum = FactorRight(input, rightBasis);
         const auto &values = spectrum.values;
         const IndexType rank = std::max<IndexType>(1, PositiveRank(values, L));
         const auto V = spectrum.vectors.leftCols(rank);
@@ -1242,8 +1307,19 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
     static bool NeedsLocalScaling(const MatrixClass &op)
     {
         for (IndexType col = 0; col < op.cols(); ++col)
-            if (NeedsColumnScaling(MaxAbs(op.col(col))))
+        {
+            double peak = 0.;
+            for (IndexType row = 0; row < op.rows(); ++row)
+            {
+                const auto z = op(row, col);
+                const double x = std::max(std::abs(z.real()), std::abs(z.imag()));
+                if (x != 0. && x < 0x1p-511)
+                    return true; // Squaring even one coefficient can lose a population.
+                peak = std::max(peak, x);
+            }
+            if (NeedsColumnScaling(peak))
                 return true;
+        }
         return false;
     }
 
@@ -1258,7 +1334,10 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
                 for (int row = 0; row < dim; ++row)
                 {
                     const auto z = matrix(row, col);
-                    peaks[col] = std::max(peaks[col], std::max(std::abs(z.real()), std::abs(z.imag())));
+                    const double x = std::max(std::abs(z.real()), std::abs(z.imag()));
+                    if (x != 0. && x < 0x1p-511)
+                        return true;
+                    peaks[col] = std::max(peaks[col], x);
                 }
         }
         return std::any_of(peaks.begin(), peaks.end(), NeedsColumnScaling);
@@ -1311,21 +1390,39 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         return true;
     }
 
-    LocalUpdate ApplyLocalOperator(TensorType &gamma, const MatrixClass &op)
+    LocalUpdate ApplyLocalOperator(TensorType &gamma, const MatrixClass &op, bool gate = false)
     {
         // Check a single fixed-size Gram for both the gauge and the stricter
         // trace-cache criterion. Do not square extreme operator coefficients.
         LocalUpdate update;
         const Eigen::Map<const Eigen::Matrix2cd> u(op.data());
-        if (MaxAbs(u) <= 1. + 1E-12)
+        // A scalar outside the unitary range has no competing column
+        // scales. Remove its exponent before inspecting individual entries.
+        if (u(0, 0) == u(1, 1) && u(1, 0) == 0. && u(0, 1) == 0.)
+        {
+            const double peak = std::max(std::abs(u(0, 0).real()), std::abs(u(0, 0).imag()));
+            if ((peak < .5 || peak > 1. + 1E-12) && ApplyScalarOnSupport(gamma, op, update))
+            {
+                if (!update.preservesGauge)
+                    BalanceLocalResult(gamma, update.removed);
+                return update;
+            }
+        }
+        const bool balance = NeedsLocalScaling(op);
+        if ((!balance || gate) && MaxAbs(u) <= 1. + 1E-12)
         {
             const Eigen::Matrix2cd gram = u.adjoint() * u;
-            update.preservesGauge = gram.isIdentity(1E-12);
-            update.preservesTrace = !boundaries.prefix.empty() && gram.isIdentity(traceTolerance);
+            // A gate rotation can carry support in its coherences even
+            // when its population rounds to zero. A raw filter can later
+            // amplify that population, so even a rounded identity Gram
+            // cannot exempt it from the range check.
+            update.preservesGauge = balance ? gram == Eigen::Matrix2cd::Identity() : gram.isIdentity(1E-12);
+            update.preservesTrace =
+                !boundaries.prefix.empty() && update.preservesGauge && gram.isIdentity(traceTolerance);
         }
         if (update.preservesGauge || !ApplyScalarOnSupport(gamma, op, update))
         {
-            if (!update.preservesGauge && NeedsLocalScaling(op))
+            if (!update.preservesGauge && balance)
             {
                 TensorType result(gamma.dimensions());
                 result.setZero();
@@ -1356,11 +1453,11 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
     }
 
     void ApplyValidatedOperator(const MatrixClass &op, size_t operatorQubits, IndexType qubit,
-                                IndexType controllingQubit1)
+                                IndexType controllingQubit1, bool gate = false)
     {
         if (operatorQubits == 1)
         {
-            const auto update = ApplyLocalOperator(gammas[qubit], op);
+            const auto update = ApplyLocalOperator(gammas[qubit], op, gate);
             scaleExponent += update.removed;
             if (!update.preservesGauge)
                 InvalidateCanonicalForm(qubit, qubit);
@@ -2015,7 +2112,8 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             ApplyValidatedOperator(GetOperatorMatrix(ops.front()), 1, qubit, 0);
             return;
         }
-        const bool preservesTrace = PreservesLocalTrace(ops);
+        const bool balance = NeedsChannelScaling<1>(ops);
+        const bool preservesTrace = !balance && PreservesLocalTrace(ops);
         const TensorType &original = gammas[qubit];
         const IndexType L = original.dimension(0);
         const IndexType R = original.dimension(3);
@@ -2023,7 +2121,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         result.setZero();
 
         int64_t removed = 0;
-        if (!preservesTrace && NeedsChannelScaling<1>(ops))
+        if (balance)
             removed = BalancedChannelProduct<1>(ops, original, true, result);
         else
             AccumulateSiteChannel(ops, original, result);
@@ -2110,6 +2208,43 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         InvalidateCanonicalForm(qubit1, qubit2);
     }
 
+    // A scaled permutation has one input per output. A pair of these
+    // indices determines the entire ket/bra contribution of this member.
+    // Read in physical site order and retain the Kraus summation order.
+    static bool AccumulatePermutation(const MatrixClass &op, bool reversed,
+                                      const Eigen::Tensor<std::complex<double>, 6> &theta,
+                                      Eigen::Tensor<std::complex<double>, 6> &result)
+    {
+        int rows[4], seen = 0;
+        std::complex<double> values[4];
+        const auto physical = [reversed](int i) { return reversed ? i : ((i & 1) << 1) | (i >> 1); };
+        for (int col = 0; col < 4; ++col)
+        {
+            int row = 0;
+            while (row < 4 && op(row, col) == 0.)
+                ++row;
+            if (row == 4 || (seen & (1 << row)))
+                return false;
+            for (int i = row + 1; i < 4; ++i)
+                if (op(i, col) != 0.)
+                    return false;
+            seen |= 1 << row;
+            rows[physical(col)] = physical(row);
+            values[physical(col)] = op(row, col);
+        }
+        const IndexType L = theta.dimension(0), R = theta.dimension(5);
+        for (int k = 0; k < 4; ++k)
+            for (int b = 0; b < 4; ++b)
+            {
+                const auto factor = values[k] * std::conj(values[b]);
+                for (IndexType r = 0; r < R; ++r)
+                    for (IndexType l = 0; l < L; ++l)
+                        result(l, r, rows[k] & 1, rows[k] >> 1, rows[b] & 1, rows[b] >> 1) +=
+                            factor * theta(l, k & 1, b & 1, k >> 1, b >> 1, r);
+            }
+        return true;
+    }
+
     template <class OperatorsContainer>
     void AccumulatePairChannel(const OperatorsContainer &ops, bool reversed,
                                const Eigen::Tensor<std::complex<double>, 6> &theta,
@@ -2124,6 +2259,8 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
 
         for (const auto &op : ops)
         {
+            if (AccumulatePermutation(GetOperatorMatrix(op), reversed, theta, result))
+                continue;
             const TwoQubitsGateTensor E = GetTwoQubitsGateTensor(GetOperatorMatrix(op), reversed);
             for (IndexType ket1Out = 0; ket1Out < 2; ++ket1Out)
                 for (IndexType ket2Out = 0; ket2Out < 2; ++ket2Out)
@@ -2226,7 +2363,8 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
                 compact.col(i) = full.col(column(i));
         }
         const MatrixClass &input = projected ? compact : full;
-        const auto [V, raw, nonzero, threshold] = FactorRight(input);
+        MatrixClass rightBasis;
+        const auto [V, raw, nonzero, threshold] = FactorRight(input, rightBasis);
         const int exponent = OutOfRangeExponent(raw.size() > 0 ? raw[0] : 0.);
         LambdaType scaled;
         if (exponent)
@@ -2279,7 +2417,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             // rho transforms with two factors of the operator. Keep their common
             // scale out of the contractions, even when its square is outside the
             // floating-point range; the existing MPO exponent stores it exactly.
-            const bool extremeGate = ThreeSite::NeedsColumnScaling(gate, scaleWindowExponent);
+            const bool extremeGate = NeedsLocalScaling(gate);
             MatrixClass theta = ThreeSite::Contract<4>(gammas[first], gammas[first + 1], gammas[first + 2]);
             auto ordered = ThreeSite::OrderedGate(gate, first, target, control1, control2);
             int64_t removed = 0;
@@ -2591,7 +2729,8 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             compact = full.middleCols(slice * R, R);
         const MatrixClass &svdMatrix = slice < 0 ? full : compact;
 
-        const auto [VmatrixFull, SvaluesFull, nonzeroValues, rankThreshold] = FactorRight(svdMatrix);
+        MatrixClass rightBasis;
+        const auto [VmatrixFull, SvaluesFull, nonzeroValues, rankThreshold] = FactorRight(svdMatrix, rightBasis);
         // The singular values carry the norm of the operator (2^-n/2 for a maximally mixed
         // chain): squared weights and Eigen's DBL_MIN rank floor would fail far from 1. Rank
         // decisions use them scaled by a power of two, which changes nothing in ordinary ranges.

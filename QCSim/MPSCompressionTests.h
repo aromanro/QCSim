@@ -441,6 +441,35 @@ inline void CheckLogicalPermutations()
         Require(!cuts && chain.getQubitsMap() == placement, "Product trajectory routed logical wires");
     }
 
+    // A scaled product is still local. Routing it through the middle
+    // Bell pair would truncate a state that fits the original ordering.
+    for (int n : {2, 3})
+    {
+        MPSSimulator chain(6);
+        chain.setLimitBondDimension(2);
+        for (int q : {0, 2, 4})
+        {
+            chain.ApplyGate(Gates::HadamardGate<>(), q);
+            chain.ApplyGate(Gates::CNOTGate<>(), q + 1, q);
+        }
+        std::vector<int> sites{0, 5, 3};
+        sites.resize(n);
+        const auto placement = chain.getQubitsMap();
+        int cuts = 0;
+        chain.setCutObserver([&](const auto &) { ++cuts; });
+        const int d = 1 << n;
+        Matrix unit = Matrix::Zero(d, d);
+        for (int j = 0; j < d; ++j)
+            unit(j ^ (d - 1), j) = Complex(0, -1);
+        for (const double gain : {.5, 0x1p-600, 0x1p600})
+        {
+            const auto expected = ApplyDense(chain.getRegisterStorage(), unit, sites);
+            chain.ApplyGate(Gate(gain * unit, 0, 5, 3));
+            Close(chain.getRegisterStorage(), expected, "A scaled product changed the conditional state");
+            Require(!cuts && chain.getQubitsMap() == placement, "Scaled product routed logical wires");
+        }
+    }
+
     // Both cyclic shifts, padded single-site gates and full tensor products
     // should preserve old entanglement even when the new cap is lower.
     for (int kind = 0; kind < 4; ++kind)

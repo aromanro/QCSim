@@ -1254,6 +1254,27 @@ template <bool MPO, class Simulator> void CheckWideSupport()
             if (i & (1 << bit))
                 product[i] *= -1.;
     sim.ApplyDiagonalGate(product, wires);
+    if constexpr (MPO)
+    {
+        const Matrix phased = Storage<true>(sim);
+        auto scaled = product;
+        for (auto &value : scaled)
+            value *= Complex(0., .5);
+        sim.ApplyDiagonalGate(scaled, wires);
+        Close(sim.Trace(), .25, "The common coefficient of a phase product was lost");
+        for (auto &value : scaled)
+            value *= -4.;
+        sim.ApplyDiagonalGate(scaled, wires);
+        Close(Storage<true>(sim), phased, "Reciprocal phase products did not recover the density");
+        for (int exponent : {-600, 600})
+        {
+            scaled = product;
+            for (auto &value : scaled)
+                value *= std::ldexp(1., exponent);
+            sim.ApplyDiagonalGate(scaled, wires);
+        }
+        Close(Storage<true>(sim), phased, "Extreme phase products lost the binary scale");
+    }
     for (size_t q = 2; q < 5; ++q)
     {
         sim.ApplyGate(Gates::PauliZGate<>(), q);
@@ -1269,6 +1290,16 @@ template <bool MPO, class Simulator> void CheckWideSupport()
     almost[10] = Complex(1., 1E-17);
     sim.ApplyDiagonalGate(almost, wires);
     Require(cuts > 0, "A nonzero conditional phase was treated as a product");
+    if constexpr (MPO)
+    {
+        cuts = 0;
+        for (auto &value : almost)
+            value *= .5;
+        sim.ApplyDiagonalGate(almost, wires);
+        Require(cuts > 0, "A scaled conditional phase was treated as a product");
+        sim.ApplyDiagonalGate(std::vector<Complex>(32), wires);
+        Close(sim.Trace(), 0., "A zero diagonal filter left nonzero weight");
+    }
 
     Simulator weak(5);
     weak.ApplyGate(Gates::RyGate<>(2E-15), 0);
@@ -1335,6 +1366,58 @@ template <bool MPO, class Simulator> void CheckRoutedCutRollback()
     Close(Storage<MPO>(sim), before, "Committing a normalized scalar changed the state");
 }
 
+template <bool MPO, class Simulator> void CheckDisabledControls()
+{
+    for (int order : {0, 2})
+    {
+        Simulator sim(7);
+        sim.setLimitBondDimension(MPO ? 4 : 2);
+        sim.setThreeQubitCutOrder(order);
+        sim.SetInitialQubitsMap({6, 5, 4, 3, 2, 1, 0});
+        for (int q : {0, 2, 4})
+        {
+            sim.ApplyGate(Gates::HadamardGate<>(), q);
+            sim.ApplyGate(Gates::CNOTGate<>(), q + 1, q);
+        }
+        const Matrix before = Storage<MPO>(sim);
+        const auto map = sim.getQubitsMap();
+        int cuts = 0;
+        sim.setCutObserver([&](const auto &) { ++cuts; });
+        sim.ApplyMCX(5, {0, 6});
+        sim.ApplyMCX(5, {6, 0}, 1);
+        sim.ApplyMCZ(6, {0, 1});
+        sim.ApplyMCZ(6, {0});
+        sim.ApplyGate(Gates::ToffoliGate<>(), 5, 6, 0);
+        sim.ApplyGate(Gates::CCZGate<>(), 0, 1, 6);
+        Matrix filter = Matrix::Identity(2, 2);
+        filter(1, 1) = .5;
+        sim.ApplyMultiControlledGate(filter, 6, {1, 0}, 0);
+        sim.ApplyGate(Gates::PauliXGate<>(), 6);
+        sim.ApplyMCX(5, {6, 0}, 2); // open control on a one bit
+        sim.ApplyGate(Gates::PauliXGate<>(), 6);
+        Require(!cuts && map == sim.getQubitsMap(), "An inactive control changed the placement or issued a cut");
+        Close(Storage<MPO>(sim), before, "Routing an inactive control damaged a Bell pair");
+        if constexpr (MPO)
+            for (int n : {2, 3})
+            {
+                const int d = 1 << n;
+                Matrix product = Matrix::Zero(d, d);
+                for (int j = 0; j < d; ++j)
+                    product(d - 1 - j, j) = Complex(0., .5);
+                const Gate gate(product, 0, 5, 3);
+                sim.ApplyOperator(gate);
+                Close(sim.Trace(), .25, "A scaled product lost its raw weight");
+                sim.ApplyOperatorAndNormalize(gate);
+                Close(Storage<true>(sim), before, "Product postselection lost the initial weight or coherence");
+                Require(!cuts && map == sim.getQubitsMap(), "A scaled local product triggered routing");
+            }
+    }
+    Simulator weak(3);
+    weak.ApplyGate(Gates::RyGate<>(2E-8), 0);
+    weak.ApplyMCX(2, {1, 0}, 2);
+    Require(std::abs(weak.GetProbability(2, false) / 1E-16 - 1.) < .01, "Skipped a weak open control");
+}
+
 template <class Simulator> void CheckIsolatedControls()
 {
     for (bool on : {false, true})
@@ -1371,6 +1454,7 @@ inline bool Run(bool mpo)
             CheckWideTables<true, TensorNetworks::MPOSimulatorImpl>();
             CheckWeakTable<TensorNetworks::MPOSimulator>();
             CheckIsolatedControls<TensorNetworks::MPOSimulator>();
+            CheckDisabledControls<true, TensorNetworks::MPOSimulator>();
             CheckRoutedCutRollback<true, TensorNetworks::MPOSimulator>();
         }
         else
@@ -1384,6 +1468,7 @@ inline bool Run(bool mpo)
             CheckWideTables<false, TensorNetworks::MPSSimulatorImpl>();
             CheckWeakTable<TensorNetworks::MPSSimulator>();
             CheckIsolatedControls<TensorNetworks::MPSSimulator>();
+            CheckDisabledControls<false, TensorNetworks::MPSSimulator>();
             CheckRoutedCutRollback<false, TensorNetworks::MPSSimulator>();
         }
         std::cout << "Three-qubit tensor routing, contractions, splits and lifecycle: passed\n";

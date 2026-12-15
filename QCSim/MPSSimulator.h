@@ -333,6 +333,13 @@ class MPSSimulator : public MPSSimulatorInterface,
     void ApplyStructuredGate(const Gates::StructuredGate &gate)
     {
         gate.Validate(impl.getNrQubits());
+        if (gate.kind == Gates::StructuredGate::Kind::Controlled && gate.Arity() <= 3 &&
+            InactiveControl(gate, [this](size_t q) { return impl.BasisBit(qubitsMap[q]); }))
+        {
+            if (bondDimensionCallback || bondDimensionSummaryCallback)
+                NotifyBondDimensions();
+            return;
+        }
         if (gate.kind == Gates::StructuredGate::Kind::Controlled && gate.Arity() > 3)
         {
             MatrixClass u(2, 2);
@@ -516,7 +523,15 @@ class MPSSimulator : public MPSSimulatorInterface,
                 return true;
             }
         if (!detail::ExactLocalProduct(matrix, local))
-            return false;
+        {
+            // A common positive gain cancels when normalizing this gate.
+            // Retain its phase and require the factors to reconstruct exactly.
+            MatrixClass unit;
+            double gain;
+            if (!detail::NormalizeLocalProduct(matrix, 1 << n, gain, unit, true) || !gain ||
+                !detail::ExactLocalProduct(unit, local))
+                return false;
+        }
         for (int i = 0; i < n; ++i)
             impl.ApplySingleQubitUnitary(qubitsMap[sites[i]], local[i]);
         return true;
@@ -560,7 +575,10 @@ class MPSSimulator : public MPSSimulatorInterface,
         if ((matrix.array() == std::complex<double>{}).all())
             throw std::domain_error("A zero three-qubit operator cannot produce a normalized MPS");
         bool delegatedPair = false;
-        if (TryFactoredGate(matrix, qubit, controllingQubit1, controllingQubit2, &delegatedPair))
+        const IndexType sites[] = {qubit, controllingQubit1, controllingQubit2};
+        if ((gate.isControlled() &&
+             InactiveControlledTriple(matrix, [&](int j) { return impl.BasisBit(qubitsMap[sites[j]]); })) ||
+            TryFactoredGate(matrix, qubit, controllingQubit1, controllingQubit2, &delegatedPair))
         {
             if (!delegatedPair && (bondDimensionCallback || bondDimensionSummaryCallback))
                 NotifyBondDimensions();
