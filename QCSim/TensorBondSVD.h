@@ -4,10 +4,10 @@
 #include <Eigen/SVD>
 #include <algorithm>
 #include <cmath>
+#include <complex>
 #include <limits>
 
 #ifdef QCSIM_USE_LAPACKE
-#include <complex>
 #include <stdexcept>
 
 // Netlib's C interface permits C++ callers to specify its compatible complex types.

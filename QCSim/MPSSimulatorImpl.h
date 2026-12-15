@@ -2396,10 +2396,37 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         constexpr auto full = std::numeric_limits<IndexType>::max();
         TensorCut trialCuts[2]{};
         double initialRequired, trialRequired, initialMass = 1., trialMass = 1.;
-        const auto initial = SplitThreeSite(block, L, weights, initialRequired, compare ? &initialMass : nullptr, full,
-                                            cuts ? trialCuts : nullptr);
+        auto initial = SplitThreeSite(block, L, weights, initialRequired, compare ? &initialMass : nullptr, full,
+                                      cuts ? trialCuts : nullptr);
         if (compare && initialMass <= currentMass)
             return; // the second projection cannot increase the retained mass
+        const double tolerance = 64. * std::numeric_limits<double>::epsilon();
+        // With one retained direction the first site is already a normalized
+        // factor. Splitting its right vector alone has the same nonzero
+        // spectrum as splitting the full projection. The first bond cannot
+        // change, so neither the outer product nor a repair SVD is needed.
+        if (compare && limitSize && chi == 1 && !limitEntanglement)
+        {
+            for (IndexType j = 0; j < block.cols(); ++j)
+                if (EmptyPhysicalSlice(block.col(j)))
+                    initial.right(0, j) = 0.;
+            initial.right.resize(2, theta.cols());
+            auto tail = SplitThreeSite(initial.right, 1, nullptr, trialRequired, &trialMass, full,
+                                       cuts ? trialCuts + 1 : nullptr);
+            if (initialMass * trialMass <= currentMass * (1. + tolerance))
+                return;
+            if (cuts)
+            {
+                trialCuts[1].bond = 1;
+                std::copy_n(trialCuts, 2, cuts);
+            }
+            initial.right = std::move(tail.left);
+            left = std::move(initial);
+            last = std::move(tail);
+            leftRequired = initialRequired;
+            lastRequired = trialRequired;
+            return;
+        }
         MatrixClass projected = initial.left * initial.right;
         // Numerical singular vectors must not introduce support on a
         // previously absent combination of the two remaining sites.
@@ -2409,7 +2436,6 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         projected.resize(theta.rows(), theta.cols());
         auto trialLast = SplitThreeSite(projected, L, weights, trialRequired, compare ? &trialMass : nullptr, full,
                                         cuts ? trialCuts + 1 : nullptr);
-        const double tolerance = 64. * std::numeric_limits<double>::epsilon();
         if (compare && initialMass * trialMass <= currentMass * (1. + tolerance))
             return;
 
@@ -2743,7 +2769,11 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                 left = SplitThreeSite(last.left, L, weights, leftRequired, compare ? &leftMass : nullptr, full,
                                       cutObserver ? cuts + 1 : nullptr);
             }
-            if (threeQubitCutOrder == 1 || (compare && (left.truncated || last.truncated)))
+            // The best rank-chi approximation across the first cut is an
+            // upper bound for either order. If the second cut costs nothing
+            // we already attain it, with the preferred right-first tie.
+            const bool optimal = limitSize && last.lambda.size() == chi && !left.truncated && leftRequired == 0.;
+            if (threeQubitCutOrder == 1 || (compare && !optimal && (left.truncated || last.truncated)))
                 TryLeftFirst(theta, L, weights, lastMass * leftMass, left, last, leftRequired, lastRequired,
                              cutObserver ? cuts : nullptr);
             const IndexType lastBond = last.lambda.size();

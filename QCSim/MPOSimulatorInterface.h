@@ -136,8 +136,8 @@ class MPOSimulatorInterface
     // Applies the configured bond cap and/or singular-value threshold to the existing state.
     virtual void Trim() = 0;
     // Restores the canonical form (right orthonormal B tensors, operator Schmidt values on the bonds)
-    // by a non-truncating QR sweep followed by two-site SVDs. Does not apply setLimitBondDimension or
-    // setLimitEntanglement. Only the selected SVD rank policy applies.
+    // by QR followed by two-site SVDs. Keeps positive singular values up to the current bond
+    // dimension, bypassing the numerical rank threshold and user limits. Use Trim for compression.
     virtual void ReCanonicalize() = 0;
 
     virtual bool setKrausCompletenessCheck(KrausCompletenessCheck mode) = 0;
@@ -187,10 +187,9 @@ class MPOSimulatorInterface
     // MPOSimulator/MPOSimulatorImpl). Applies rho -> A rho A^dagger.
     // If A is not unitary the trace is generally not preserved; the normalized variants
     // condition on the operation succeeding by dividing the resulting state by its trace.
-    // They throw, and leave the state as it was, when that trace is zero, negative, not
-    // finite, or below 1e-12 of the trace before the operator: such a weight is the rounding
-    // of the contractions, not a branch. The comparison is relative, so an operator that is
-    // not normalized keeps its branches of ordinary probability.
+    // They throw and leave the state unchanged for invalid traces or when the real part
+    // of the resulting trace is at most 1e-12 times the magnitude of the prior trace.
+    // Scaled arithmetic allows finite filters whose squared gain exceeds double range.
     virtual void ApplyOperator(const Gates::AppliedGate<MatrixClass> &op) = 0;
     virtual void ApplyOperator(const GateClass &op, IndexType qubit, IndexType controllingQubit1 = 0) = 0;
 

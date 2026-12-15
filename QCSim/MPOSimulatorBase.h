@@ -1282,8 +1282,8 @@ class MPOSimulatorBase : public MPOSimulatorInterface
     }
 
     // Compare Re(post) > DensityRounding * |prior| without forming either
-    // absolute trace. The contraction keeps the two mantissas in range.
-    // A negative branch must never flip the sign of the operator.
+    // absolute trace or their ratio. A large finite filter can have a
+    // squared gain beyond double range. Its exponent cancels on normalization.
     static bool HasResolvedWeight(const ScaledScalar &weight, const ScaledScalar &traceBefore)
     {
         const double prior = std::abs(traceBefore.value);
@@ -1292,15 +1292,9 @@ class MPOSimulatorBase : public MPOSimulatorInterface
         const double cutoff = DensityRounding * prior;
         if (weight.exponent == traceBefore.exponent)
             return weight.value.real() > cutoff;
-        int w = 0, c = 0, p = 0;
+        int w = 0, c = 0;
         const double fraction = std::frexp(weight.value.real(), &w), limit = std::frexp(cutoff, &c);
         const auto power = weight.exponent + w, bound = traceBefore.exponent + c;
-        // Keep the rejection of a nonrepresentable relative gain, such as
-        // (1e200 I) rho (1e200 I). A large common input scale cancels.
-        const double before = std::frexp(prior, &p);
-        const auto overflow = traceBefore.exponent + p + std::numeric_limits<double>::max_exponent;
-        if (power > overflow || (power == overflow && fraction >= before))
-            return false;
         return power > bound || (power == bound && fraction > limit);
     }
 

@@ -472,7 +472,8 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         });
 
         // With orthonormal right environments, the left-to-right SVDs now see the
-        // actual operator Schmidt weights. Only the selected rank policy applies.
+        // actual operator Schmidt weights. The gauge sweep keeps all positive
+        // directions up to the existing bond dimension.
         for (IndexType bond = 0; bond < nrBonds; ++bond)
             ResplitBond(bond, false);
         canonicalFormValid = true;
@@ -1812,7 +1813,11 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
                 return sweep;
             };
             auto chosen = split(threeQubitCutOrder == 1);
-            if (threeQubitCutOrder == 3 && chosen.Truncated())
+            // When the right cut uses the full cap and the left cut keeps
+            // its entire support, the right cut already attains the best
+            // possible Hilbert-Schmidt weight for either sweep.
+            const bool optimal = limitSize && chosen.last.lambda.size() == chi && !chosen.left.truncated;
+            if (threeQubitCutOrder == 3 && chosen.Truncated() && !optimal)
             {
                 const double best = chosen.retained * (1. + 128. * std::numeric_limits<double>::epsilon());
                 auto trial = split(true, best);
@@ -2106,12 +2111,18 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         if (valuesExponent)
             ThreeSite::ScalePowerOfTwo(Svalues, -valuesExponent);
 
-        // Rank policy is applied before the user limits. Only an additional cut by a
-        // user limit triggers the optional post-truncation patches.
-        IndexType numericalRank = NumericalRank(Svalues, nonzeroValues, rankThreshold);
-        // A contraction of an existing pair without a gate cannot exceed the
-        // joining bond. Do not grow it on roundoff during gauge repair or Trim.
-        numericalRank = std::min<IndexType>(SupportedRank(svdMatrix, Svalues, numericalRank), rankBound);
+        // ReCanonicalize only changes the gauge. A positive direction below
+        // the numerical threshold may become important after a later filter.
+        // Its rank cannot exceed the old joining bond, even if roundoff
+        // gives the contracted pair extra positive singular values.
+        IndexType numericalRank;
+        if (!applyUserCompression && rankBound != std::numeric_limits<IndexType>::max())
+            numericalRank = PositiveRank(SvaluesFull, rankBound);
+        else
+        {
+            numericalRank = NumericalRank(Svalues, nonzeroValues, rankThreshold);
+            numericalRank = std::min<IndexType>(SupportedRank(svdMatrix, Svalues, numericalRank), rankBound);
+        }
 
         // If user-requested compression is enabled, further reduce the rank according to
         // the configured truncation mode, applied on the (still descending-sorted) singular values.
@@ -2160,6 +2171,14 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         return truncated;
     }
 
+    static IndexType PositiveRank(const LambdaType &values, IndexType bound)
+    {
+        IndexType count = std::min<IndexType>(values.size(), bound);
+        while (count > 0 && values[count - 1] == 0.)
+            --count;
+        return count;
+    }
+
     // See MPSSimulatorImpl::ComputeCompressedRank for the full explanation of both modes -
     // identical logic, duplicated here per this codebase's per-file convention (no shared
     // header between the MPS and MPO impls today). Always keeps at least the largest
@@ -2170,12 +2189,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         if (sortedDescendingSVs.size() == 0)
             return 0;
         if (keepNonzeroSingularValues)
-        {
-            IndexType count = sortedDescendingSVs.size();
-            while (count > 0 && sortedDescendingSVs[count - 1] == 0.)
-                --count;
-            return count;
-        }
+            return PositiveRank(sortedDescendingSVs, sortedDescendingSVs.size());
         const double premultipliedThreshold =
             std::max(sortedDescendingSVs[0] * threshold, std::numeric_limits<double>::min());
         IndexType i = std::min<IndexType>(nonzero, sortedDescendingSVs.size()) - 1;

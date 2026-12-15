@@ -353,10 +353,10 @@ template <class Sim> void CheckSingleQubitNormalization()
 
             Matrix expected = sim.getUnnormalizedDensityMatrix();
             const auto bonds = sim.getBondDimensions();
-            // Zero, below-epsilon, and overflowing relative weights must
-            // leave both the represented state and tensor storage unchanged.
+            // Zero and unresolved relative weights must leave both the
+            // represented state and tensor storage unchanged.
             const auto before = std::dynamic_pointer_cast<TensorNetworks::MPOSimulatorBaseState>(sim.getState());
-            for (double factor : {0., 1E-9, 1E200})
+            for (double factor : {0., 1E-9, 1E-200})
             {
                 const Matrix bad = factor * Matrix::Identity(2, 2);
                 Throws<std::runtime_error>([&] { sim.ApplyOperatorAndNormalize(Gates::SingleQubitGate<>(bad), 2); },
@@ -1373,12 +1373,38 @@ inline void WeakOperatorDirections()
             Close(sim.GetProbability(0, false), .5, "Postselection lost a Bell outcome");
             Close(sim.Purity(), 1., "Postselection changed Bell purity");
         }
-    Simulator product(6);
-    product.setKeepNonzeroSingularValues(true);
-    for (int q = 0; q < 6; ++q)
-        product.ApplyGate(Gates::RyGate<>(.31 + q), q);
-    product.ReCanonicalize();
-    Require(product.getMaxBondDimension() == 1, "An identity split introduced spurious bond growth");
+}
+
+inline void GaugeOnlyRank()
+{
+    for (bool keep : {false, true})
+    {
+        // (I + t ZZ)/4 has a resolved correlation but no small row or
+        // column. Numerical rank treats the second direction as rounding.
+        const double t = 2. * std::numeric_limits<double>::epsilon();
+        Simulator sim(2);
+        sim.setToMixtureOfBasisStates(
+            std::vector<std::pair<size_t, double>>{{0, 1. + t}, {1, 1. - t}, {2, 1. - t}, {3, 1. + t}});
+        sim.setKeepNonzeroSingularValues(keep);
+        sim.setLimitBondDimension(1);
+        sim.setLimitEntanglement(.1);
+        int cuts = 0;
+        sim.setCutObserver([&](const auto &) { ++cuts; });
+        sim.ReCanonicalize();
+        const Matrix rho = sim.getUnnormalizedDensityMatrix();
+        const auto zz = (rho(0, 0) - rho(1, 1)) + (rho(3, 3) - rho(2, 2));
+        Require(zz.real() > .25 * t && sim.getMaxBondDimension() >= 2 && cuts == 0,
+                "Gauge repair removed a weak MPO correlation or reported a cut");
+        sim.Trim();
+        Require(sim.getMaxBondDimension() == 1 && cuts == 1, "Gauge repair disabled explicit MPO compression");
+
+        Simulator product(6);
+        product.setKeepNonzeroSingularValues(keep);
+        for (int q = 0; q < 6; ++q)
+            product.ApplyGate(Gates::RyGate<>(.31 + q), q);
+        product.ReCanonicalize();
+        Require(product.getMaxBondDimension() == 1, "A gauge sweep introduced spurious bond growth");
+    }
 }
 
 inline void RepeatedNormalizedFilters()
@@ -1628,17 +1654,38 @@ template <class Sim> void ScaledPostselection()
             sim.ApplyOperator(gain, 2);
             Throws<std::runtime_error>([&] { select(Matrix::Zero(dim, dim)); }, "Scaled zero branch accepted");
             Throws<std::runtime_error>([&] { select(1E-7 * identity); }, "Scaled unresolved branch accepted");
-            Throws<std::runtime_error>([&] { select(1E200 * identity); }, "Unrepresentable relative gain accepted");
             select(identity);
             Close(sim.Trace(), 1., "The normalized identity retained an extreme input scale");
             Close(sim.getUnnormalizedDensityMatrix(), before, "Scaled postselection lost the input coherence");
+            // The input trace and the relative gain can independently exceed
+            // double range. Neither scale belongs in the conditioned state.
+            sim.ApplyOperator(gain, 2);
+            select(1E200 * identity);
+            Close(sim.Trace(), 1., "A large relative gain survived normalization");
+            Close(sim.getUnnormalizedDensityMatrix(), before, "A large relative gain changed coherence");
             sim.ApplyOperator(gain, 2);
             Matrix one = Matrix::Zero(dim, dim);
             for (int j = 1; j < dim; j += 2)
                 one(j, j) = 1.;
-            select(one);
-            Close(sim.Trace(), 1., "Scaled projection did not normalize");
-            Close(sim.getBasisStateMatrixElement(3, 3), 1., "Scaled projection selected the wrong state");
+            const auto prior = sim.getState();
+            for (double factor : {1., 1E200})
+            {
+                if (factor != 1.)
+                    sim.setState(prior);
+                select(factor * one);
+                Close(sim.Trace(), 1., "Scaled projection did not normalize");
+                Close(sim.getBasisStateMatrixElement(3, 3), 1., "Scaled projection selected the wrong state");
+            }
+            if (e == 0)
+            {
+                const Matrix inactive = 1E200 * (identity - one);
+                Throws<std::runtime_error>([&] { select(inactive); }, "An unsupported large filter was accepted");
+                Close(sim.getBasisStateMatrixElement(3, 3), 1., "Refused large filter changed the state");
+                sim.ApplyOperator(Gates::AppliedGate<>(Matrix(1E200 * identity), 0, 1, 2));
+                Require(std::isinf(sim.Trace().real()), "Raw gain was normalized");
+                sim.ApplyOperator(Gates::AppliedGate<>(Matrix(1E-200 * identity), 0, 1, 2));
+                Close(sim.getBasisStateMatrixElement(3, 3), 1., "Raw reciprocal gain was lost");
+            }
         }
 
     // A cap-one cut changes the trace. The weight test must precede
@@ -1849,6 +1896,7 @@ inline bool Run()
     std::cout << "\nMPO regression tests (sampling seeds 0x4D504F01 to 0x4D504F04)" << std::endl;
     const std::pair<const char *, void (*)()> tests[] = {
         {"weak operator directions", WeakOperatorDirections},
+        {"gauge-only rank preservation", GaugeOnlyRank},
         {"three-site cut orders", ThreeSiteCutOrders},
         {"meeting-position policy", CheckMeetingPolicy},
         {"repeated normalized filters", RepeatedNormalizedFilters},
