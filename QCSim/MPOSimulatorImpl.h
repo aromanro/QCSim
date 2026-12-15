@@ -1813,10 +1813,11 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
                 return sweep;
             };
             auto chosen = split(threeQubitCutOrder == 1);
-            // When the right cut uses the full cap and the left cut keeps
-            // its entire support, the right cut already attains the best
-            // possible Hilbert-Schmidt weight for either sweep.
-            const bool optimal = limitSize && chosen.last.lambda.size() == chi && !chosen.left.truncated;
+            // A single binding cut that fills the cap already attains
+            // the maximum Hilbert-Schmidt weight across that cut. This
+            // also applies when the first projection is lossless.
+            const bool optimal = limitSize && ((chosen.last.lambda.size() == chi && !chosen.left.truncated) ||
+                                               (chosen.left.lambda.size() == chi && !chosen.last.truncated));
             if (threeQubitCutOrder == 3 && chosen.Truncated() && !optimal)
             {
                 const double best = chosen.retained * (1. + 128. * std::numeric_limits<double>::epsilon());
@@ -1976,10 +1977,10 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
     // Applies the configured limits to every bond that needs it. Returns whether anything was cut.
     bool Compress()
     {
-        if (!limitSize && !limitEntanglement)
-            return false;
-        if (!limitEntanglement && std::all_of(lambdas.begin(), lambdas.end(),
-                                              [this](const LambdaType &lambda) { return lambda.size() <= chi; }))
+        // A zero cutoff requests no threshold cut. Even a sweep without
+        // user cuts can change weak directions under numerical rank.
+        const bool threshold = limitEntanglement && singularValueThreshold > 0.;
+        if (!threshold && (!limitSize || getMaxBondDimension() <= chi))
             return false;
 
         bool truncated = false;
@@ -1987,7 +1988,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         {
             // After a cut, update each intervening bond's environment even when it
             // already fits the cap; a later cut must not reuse its old Schmidt weights.
-            if (!limitEntanglement && lambdas[qubit1].size() <= chi && !truncated)
+            if (!threshold && lambdas[qubit1].size() <= chi && !truncated)
                 continue;
 
             truncated = ResplitBond(qubit1) || truncated;

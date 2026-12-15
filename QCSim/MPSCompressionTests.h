@@ -57,6 +57,34 @@ inline void CheckWeakDirections()
     check(sim);
 }
 
+inline void CheckGaugeSupport()
+{
+    // Both rows and columns are large after the Hadamards. Numerical
+    // compression could mistake the |--> component for roundoff.
+    for (bool positive : {false, true})
+    {
+        MPSSimulator sim(2);
+        sim.setKeepNonzeroSingularValues(true);
+        sim.ApplyGate(Gates::RyGate<>(4.E-16), 0);
+        sim.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+        for (int q : {0, 1})
+            sim.ApplyGate(Gates::HadamardGate<>(), q);
+        sim.setKeepNonzeroSingularValues(positive);
+        sim.setLimitBondDimension(1);
+        sim.setLimitEntanglement(.1);
+        int cuts = 0;
+        sim.setCutObserver([&](const auto &) { ++cuts; });
+        sim.RepairGauge();
+        const auto v = sim.getRegisterStorage();
+        const auto weak = ((v(0) - v(1)) + (v(3) - v(2))) * .5;
+        Require(weak.real() > 0. && sim.getMaxBondDimension() == 2 && cuts == 0,
+                "Gauge repair removed the weak MPS direction or reported a cut");
+        Require(sim.getKeepNonzeroSingularValues() == positive, "Gauge repair changed the rank policy");
+        sim.Trim();
+        Require(sim.getMaxBondDimension() == 1 && cuts == 1, "An explicit MPS trim failed after repair");
+    }
+}
+
 inline void CheckDisjointCuts()
 {
     const Matrix identity = Matrix::Identity(4, 4);
@@ -400,6 +428,16 @@ inline void CheckMeetingPolicy()
     sim.ApplyGate(Gates::HadamardGate<>(), 4);
     sim.ApplyGate(Gates::CNOTGate<>(), 5, 4);
     Require(sim.GetUseBondCostRouting(), "The MPS default routing cost model changed");
+    Require(sim.GetPairRoutingMode() == 1 && sim.SetPairRoutingMode(2) && !sim.SetPairRoutingMode(-1) &&
+                !sim.SetPairRoutingMode(3) && sim.Clone()->GetPairRoutingMode() == 2,
+            "The MPS cap-aware routing policy was not preserved");
+    // The usual minimum-cost choice meets at 2. At 3 all swaps and
+    // the final gate provably fit, using only the two exterior ranks.
+    const int ranks[] = {2, 4, 2, 1, 1, 2, 1};
+    const auto bond = [&](int i) -> double { return i < 0 || i >= 7 ? 1 : ranks[i]; };
+    Require(TensorNetworks::detail::EstimateMeetingPosition(bond, 2, 7, 2, 4) == 3 &&
+                TensorNetworks::detail::EstimateMeetingPosition(bond, 2, 7, 2, 2) == 2,
+            "The MPS cost policy failed to prefer a route that fits or fall back when none fits");
     sim.SetUseBondCostRouting(false);
     auto smallest = sim.Clone();
     Require(!smallest->GetUseBondCostRouting(), "A MPS clone lost the routing policy");
@@ -418,6 +456,7 @@ inline bool Run()
     {
         CheckDisjointCuts();
         CheckWeakDirections();
+        CheckGaugeSupport();
         CheckCutObserver();
         CheckRoutedObserverAssignment();
         CheckStagedPairs();

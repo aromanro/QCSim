@@ -268,6 +268,25 @@ inline void ThresholdTrim()
     for (auto mode : {Interface::TruncationMode::RelativeToMax, Interface::TruncationMode::DiscardedWeight})
         for (bool cap : {false, true})
         {
+            // A zero threshold must not factor a direct sum that already
+            // fits the cap. A later cap violation must still be compressed.
+            Simulator unchanged(2);
+            unchanged.setToMixtureOfBasisStates(std::vector<std::pair<size_t, double>>{{0, .5}, {1, .2}, {3, .3}});
+            unchanged.setTruncationMode(mode);
+            unchanged.setLimitEntanglement(0.);
+            if (cap)
+                unchanged.setLimitBondDimension(3);
+            int cuts = 0;
+            unchanged.setCutObserver([&](const auto &) { ++cuts; });
+            const auto before = unchanged.getUnnormalizedDensityMatrix();
+            unchanged.Trim();
+            Require(cuts == 0 && unchanged.getMaxBondDimension() == 3 &&
+                        unchanged.getUnnormalizedDensityMatrix() == before,
+                    "A zero MPO cutoff triggered an unnecessary sweep");
+            unchanged.setLimitBondDimension(1);
+            unchanged.Trim();
+            Require(cuts == 1 && unchanged.getMaxBondDimension() == 1, "A zero MPO cutoff disabled the bond cap");
+
             Simulator mpo(2);
             mpo.ApplyGate(Gates::RyGate<>(0.2), 0);
             mpo.ApplyGate(Gates::CNOTGate<>(), 1, 0);
@@ -509,10 +528,54 @@ inline void StableHermiticity()
     Close(wide.HermiticityResidual(), std::sqrt(.02), "Zero-trace raw Hermiticity query was normalized");
 }
 
+inline void AutomaticSampling()
+{
+    using Mode = Interface::SamplingMode;
+    Simulator sim(32);
+    Require(sim.getSamplingMode() == Mode::Automatic, "Automatic MPO sampling is not the default");
+    Throws<std::invalid_argument>([&] { sim.setSamplingMode(static_cast<Mode>(-1)); },
+                                  "Unknown MPO sampling mode accepted");
+    std::vector<long long int> map(32);
+    std::iota(map.rbegin(), map.rend(), 0);
+    sim.SetInitialQubitsMap(map);
+    for (int q = 0; q < 32; ++q)
+        sim.ApplyGate(Gates::HadamardGate<>(), q);
+
+    // Compare both the sampled bits and the subsequent RNG state. A
+    // remapped subset with repeated positions must use the same policy
+    // for scalar draws, packed batches, wide batches and clones.
+    const auto check = [&](const std::vector<size_t> &qubits, bool sparse) {
+        sim.SetSeed(412);
+        auto reference = sim.CloneWithRandomState();
+        Require(reference->getSamplingMode() == Mode::Automatic, "Clone lost automatic MPO sampling");
+        reference->setSparseSampling(sparse);
+        const auto mode = sparse ? Mode::Sparse : Mode::Dense;
+        Require(reference->getSamplingMode() == mode && reference->Clone()->getSamplingMode() == mode,
+                "Explicit MPO sampling mode did not survive cloning");
+        const std::set<Index> sites(qubits.begin(), qubits.end());
+        Require(sim.MeasureNoCollapse(sites) == reference->MeasureNoCollapse(sites),
+                "Automatic MPO scalar sampling chose a different draw order");
+        Require(sim.SampleCounts(qubits, 129) == reference->SampleCounts(qubits, 129),
+                "Automatic MPO packed sampling chose a different draw order");
+        std::vector<size_t> wide(83);
+        for (size_t i = 0; i < wide.size(); ++i)
+            wide[i] = qubits[i % qubits.size()];
+        Require(sim.SampleCountsMany(wide, 129) == reference->SampleCountsMany(wide, 129) &&
+                    sim.MeasureNoCollapse() == reference->MeasureNoCollapse(),
+                "Automatic MPO wide sampling changed the RNG stream");
+        reference->setSamplingMode(Mode::Automatic);
+        Require(reference->getSamplingMode() == Mode::Automatic, "Could not restore automatic sampling");
+    };
+    check({0, 29, 11, 0}, true);
+    check({24, 27, 30, 30}, false);
+    check({31, 30, 29, 28, 27, 26, 25, 24, 0}, true);
+    check({31, 30, 29, 28, 27, 26, 25, 24, 23, 15}, false);
+}
+
 inline void SparseSampling()
 {
     Simulator sim(8), reduced(3);
-    Require(!sim.getSparseSampling(), "Sparse sampling changed the default draw order");
+    Require(!sim.getSparseSampling(), "Sparse sampling should not be forced by default");
     // Trace sites other than 1, 4 and 7 analytically. Unobserved sites carry
     // random bits correlated with the measured ones and with one another.
     std::vector<std::pair<size_t, double>> full, marginal;
@@ -531,7 +594,7 @@ inline void SparseSampling()
     const Matrix before = sim.PartialTrace({2, 5, 0});
     Close(before, reduced.getDensityMatrix(), "Sparse marginal fixture has the wrong ordering");
 
-    // The original path still consumes draws for all physical sites through 7.
+    // This short prefix still consumes draws for all physical sites through 7.
     auto legacy = sim.Clone();
     sim.SetSeed(412);
     legacy->SetSeed(412);
@@ -1879,6 +1942,16 @@ inline void CheckMeetingPolicy()
     sim.ApplyGate(Gates::HadamardGate<>(), 4);
     sim.ApplyGate(Gates::CNOTGate<>(), 5, 4);
     Require(sim.GetUseBondCostRouting(), "The MPO default routing cost model changed");
+    Require(sim.GetPairRoutingMode() == 1 && sim.SetPairRoutingMode(2) && !sim.SetPairRoutingMode(-1) &&
+                !sim.SetPairRoutingMode(3) && sim.Clone()->GetPairRoutingMode() == 2,
+            "The MPO cap-aware routing policy was not preserved");
+    // The usual minimum-cost choice meets at 2. At 3 all swaps and
+    // the final gate provably fit, using only the two exterior ranks.
+    const int ranks[] = {4, 16, 4, 1, 1, 4, 1};
+    const auto bond = [&](int i) -> double { return i < 0 || i >= 7 ? 1 : ranks[i]; };
+    Require(TensorNetworks::detail::EstimateMeetingPosition(bond, 2, 7, 4, 16) == 3 &&
+                TensorNetworks::detail::EstimateMeetingPosition(bond, 2, 7, 4, 4) == 2,
+            "The MPO cost policy failed to prefer a route that fits or fall back when none fits");
     sim.SetUseBondCostRouting(false);
     auto smallest = sim.Clone();
     Require(!smallest->GetUseBondCostRouting(), "A MPO clone lost the routing policy");
@@ -1922,6 +1995,7 @@ inline bool Run()
         {"stable raw Hermiticity", StableHermiticity},
         {"sampling cache and saved-state cloning", SamplingCacheAndSavedStates},
         {"sparse noncollapsing sampling", SparseSampling},
+        {"automatic subset sampling", AutomaticSampling},
         {"scaled trace boundaries and mapped collapse", TraceBoundariesAndCollapse},
         {"transactional routing notifications", TransactionalNotifications},
         {"patch exception recovery", PatchExceptionRecovery},

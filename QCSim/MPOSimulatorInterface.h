@@ -83,6 +83,16 @@ class MPOSimulatorInterface
         DiscardedWeight
     };
 
+    // Noncollapsing subset sampling on the concrete simulator. Dense draws
+    // through the last requested physical site, Sparse traces over gaps.
+    // Automatic picks one of these from the distinct physical sites.
+    enum class SamplingMode
+    {
+        Automatic,
+        Dense,
+        Sparse
+    };
+
     // Whether ApplyKrausOperators checks Σ_i K_i^dagger K_i = I.
     // Ignore (default) allows leaky / non-TP maps. Warn prints to stderr and still
     // applies the map. Strict throws std::invalid_argument if the residual exceeds
@@ -133,7 +143,8 @@ class MPOSimulatorInterface
     // different threads, to avoid having too many threads. It affects only this simulator (see RunSingleThreaded).
     virtual void SetMultithreading(bool enable = true) = 0;
     virtual bool GetMultithreading() const = 0;
-    // Applies the configured bond cap and/or singular-value threshold to the existing state.
+    // Applies the configured bond cap and/or positive singular-value threshold to the existing state.
+    // With a zero threshold and all bonds within the cap, leaves the tensors unchanged.
     virtual void Trim() = 0;
     // Restores the canonical form (right orthonormal B tensors, operator Schmidt values on the bonds)
     // by QR followed by two-site SVDs. Keeps positive singular values up to the current bond
@@ -303,9 +314,9 @@ class MPOSimulatorInterface
     // exponentially small probabilities of complete outcomes do not bias subsequent bits.
     virtual std::unordered_map<IndexType, bool> MeasureNoCollapse() = 0;
 
-    // Reports only the given subset without collapse. By default the simulator
-    // draws through the last requested physical site. setSparseSampling(true)
-    // on the concrete simulator traces over gaps and uses one draw per requested site.
+    // Reports only the given subset without collapse. The concrete simulator
+    // chooses automatically by default. Call setSparseSampling(false) for the
+    // historical dense draw sequence, true for one draw per requested site.
     virtual std::unordered_map<IndexType, bool> MeasureNoCollapse(const std::set<IndexType> &qubits) = 0;
 
     // moves the given qubits at the beginning of the chain (helps with sampling a subset of qubits faster).

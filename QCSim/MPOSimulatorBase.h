@@ -829,16 +829,35 @@ class MPOSimulatorBase : public MPOSimulatorInterface
         return MeasureNoCollapseUpTo(n - 1);
     }
 
-    // By default sample every site through the last requested one. In sparse
-    // mode trace over gaps and consume one draw per distinct requested site.
+    bool setSamplingMode(SamplingMode mode)
+    {
+        switch (mode)
+        {
+        case SamplingMode::Automatic:
+        case SamplingMode::Dense:
+        case SamplingMode::Sparse:
+            samplingMode = mode;
+            return true;
+        default:
+            throw std::invalid_argument("Unrecognized MPO sampling mode");
+        }
+    }
+
+    SamplingMode getSamplingMode() const
+    {
+        return samplingMode;
+    }
+
+    // Both values explicitly select a draw order. The boolean getter
+    // reports a forced sparse mode, not the result of an automatic choice.
     void setSparseSampling(bool enable)
     {
-        sparseSampling = enable;
+        samplingMode = enable ? SamplingMode::Sparse : SamplingMode::Dense;
     }
 
     bool getSparseSampling() const
     {
-        return sparseSampling;
+        return samplingMode == SamplingMode::Sparse;
     }
 
     std::unordered_map<IndexType, bool> MeasureNoCollapse(const std::set<IndexType> &qubits) override
@@ -850,7 +869,7 @@ class MPOSimulatorBase : public MPOSimulatorInterface
                 throw std::invalid_argument("Qubit index out of bounds");
 
         std::unordered_map<IndexType, bool> res;
-        if (sparseSampling && qubits.size() < static_cast<size_t>(*qubits.crbegin()) + 1)
+        if (UseSparseSampling(qubits.size(), static_cast<size_t>(*qubits.rbegin()) + 1))
         {
             const std::vector<size_t> sites(qubits.begin(), qubits.end());
             ForEachSample(sites.size(), 1, sites.data(), [&](const auto &bits) {
@@ -1381,6 +1400,17 @@ class MPOSimulatorBase : public MPOSimulatorInterface
         std::cerr << message.str() << std::endl;
     }
 
+    // Decide from the number of distinct physical sites and the length
+    // of their prefix. A batch consumes the same draws as scalar calls.
+    bool UseSparseSampling(size_t requested, size_t span) const
+    {
+        if (samplingMode != SamplingMode::Automatic)
+            return samplingMode == SamplingMode::Sparse && requested < span;
+        // Gap transfers still visit the intervening tensors. Amortize
+        // subset indexing and packing over a substantial number of skips.
+        return requested <= span / 2 && span - requested >= 8;
+    }
+
     // The shared tree indexes only the sites that draw a bit. Each visited
     // prefix traces its intervening sites once, in O(sum of L*R) work with
     // two scratch rows. No dense transfer matrix or reduced state is needed.
@@ -1405,7 +1435,10 @@ class MPOSimulatorBase : public MPOSimulatorInterface
                     int64_t exponent = 0;
                     for (size_t q = selected[i - 1] + 1; q < site; ++q)
                     {
-                        ContractPauliSite(q, 'I', *row, gapStep);
+                        // The prefix is a single contiguous row. Expose its
+                        // unit stride so Eigen can vectorize the contraction.
+                        const Eigen::Map<const Eigen::RowVectorXcd> prefix(row->data(), row->size());
+                        ContractPauliSite(gammas[q], 'I', prefix, gapStep);
                         RescaleIfOutOfRange(gapStep, exponent);
                         current.swap(gapStep);
                         row = &current;
@@ -1615,7 +1648,8 @@ class MPOSimulatorBase : public MPOSimulatorInterface
         ContractPauliSite(gammas[q], p, left, next);
     }
 
-    static void ContractPauliSite(const TensorType &gamma, char p, const MatrixClass &left, MatrixClass &next)
+    template <class Row>
+    static void ContractPauliSite(const TensorType &gamma, char p, const Row &left, MatrixClass &next)
     {
         const IndexType L = gamma.dimension(0), R = gamma.dimension(3);
         const int first = p == 'I' || p == 'Z' ? 0 : p == 'Y' ? 2 : 1;
@@ -1850,7 +1884,7 @@ class MPOSimulatorBase : public MPOSimulatorInterface
     // (that is a separate, unrelated choice made to keep Tr(rho) stable - see the class
     // comment above and DecomposeAndSetGammas in MPOSimulatorImpl.h).
     TruncationMode truncationMode = TruncationMode::DiscardedWeight;
-    bool sparseSampling = false;
+    SamplingMode samplingMode = SamplingMode::Automatic;
     KrausCompletenessCheck krausCompletenessCheck = KrausCompletenessCheck::Ignore;
     // if false, the SVDs and the matrix products are done single threaded, see SetMultithreading
     bool enableMultithreading = true;

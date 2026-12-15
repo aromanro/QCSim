@@ -294,7 +294,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             for (IndexType bond = first; bond < last; ++bond)
             {
                 const MatrixClass theta = ReshapeTheta(ContractTwoQubits(bond));
-                DecomposeAndSetGammasImpl(theta, bond, bond + 1, true);
+                DecomposeAndSetGammasImpl(theta, bond, bond + 1);
             }
         });
     }
@@ -382,7 +382,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             for (IndexType bond = first; bond < last; ++bond)
             {
                 const MatrixClass theta = ReshapeTheta(ContractTwoQubits(bond));
-                DecomposeAndSetGammasImpl(theta, bond, bond + 1, true);
+                DecomposeAndSetGammasImpl(theta, bond, bond + 1);
             }
         });
     }
@@ -566,7 +566,9 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                 for (IndexType bond = 0; bond < static_cast<IndexType>(lambdas.size()); ++bond)
                 {
                     const MatrixClass theta = ReshapeTheta(ContractTwoQubits(bond));
-                    DecomposeAndSetGammasImpl(theta, bond, bond + 1, applyUserCompression, lambdas[bond].size());
+                    DecomposeAndSetGammasImpl(theta, bond, bond + 1,
+                                              applyUserCompression ? SplitPurpose::Update : SplitPurpose::Gauge,
+                                              lambdas[bond].size());
                 }
 
                 // Truncation can stale earlier Schmidt spectra. Refresh until a pass
@@ -695,7 +697,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         // conditional weights up to the next requested site without spending
         // a compression budget or applying a newly lowered cap.
         const auto refresh = [&](IndexType q) {
-            DecomposeAndSetGammasImpl(ConstructTheta(projOp, q, true, false, false), q, q + 1, false,
+            DecomposeAndSetGammasImpl(ConstructTheta(projOp, q, true, false, false), q, q + 1, SplitPurpose::Projection,
                                       lambdas[q].size());
         };
         RunMaybeSingleThreaded(enableMultithreading, [&]() {
@@ -1110,7 +1112,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                 applied.block(row(a), col(a), left, right) = slice;
         }
         if (dim == 4)
-            DecomposeAndSetGammasImpl(applied, site, site + 1, true);
+            DecomposeAndSetGammasImpl(applied, site, site + 1);
         RestoreCanonicalForm(false);
         return chosen;
     }
@@ -1300,14 +1302,12 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         if (std::abs(qubit - controllingQubit1) != 1)
             throw std::invalid_argument("Two-qubit Kraus operators need to act on adjacent qubits");
         RequireKrausDraw(random);
-        std::vector<MatrixClass> balanced;
         const bool extreme = InspectChannel<4>(operators);
-        const auto &kraus = extreme ? balanced : operators;
         const IndexType qubit1 = std::min(qubit, controllingQubit1), qubit2 = qubit1 + 1;
         // The left site is the high bit of the operators' index, unless it is `qubit`.
         const bool reversed = qubit < controllingQubit1;
         size_t chosen = 0;
-        double weight = 0.;
+        Eigen::Matrix4cd drawnOp;
         bool decomposed = false, projects = false;
         RunKrausStep([&]() {
             const bool canonicalInput = !gaugeMode && CanReuseCanonicalGrams();
@@ -1341,10 +1341,12 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             // Where the block of one state of the pair starts, the state given in the index of the operators.
             const auto row = [&](int index) { return (reversed ? index % 2 : index / 2) * szl; };
             const auto col = [&](int index) { return (reversed ? index / 2 : index % 2) * szr; };
+            std::vector<MatrixClass> balanced;
             if (extreme)
                 balanced = BalancedChannel(operators, [&](int index) {
                     return EmptyPhysicalSlice(theta.block(row(index), col(index), szl, szr));
                 });
+            const auto &kraus = extreme ? balanced : operators;
 
             // rho(a, b) = <a| rho |b> = sum conj(theta_b) (G theta_a H^T), with G and H the environments
             Eigen::Matrix4cd rho;
@@ -1458,7 +1460,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                         ThrowNoProbability(largest, cutoffOfLargest);
                     DrawOperator(weights.data(), kraus.size(), total, 0., random, chosen);
                     const Eigen::Matrix4cd drawn = kraus[chosen] / std::sqrt(weights[chosen]);
-                    DecomposeAndSetGammasImpl(applyTo(drawn), qubit1, qubit2, true);
+                    DecomposeAndSetGammasImpl(applyTo(drawn), qubit1, qubit2);
                     // What was a small part of the state may now be most of it, and the lambdas knew it only to the
                     // rounding of the largest: the form is rebuilt once more, which normalizes from the tensors.
                     RestoreCanonicalForm(false);
@@ -1466,23 +1468,22 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                 });
                 return;
             }
-            weight = weights[chosen];
-
-            const Eigen::Matrix4cd op = kraus[chosen] / std::sqrt(weight);
+            drawnOp = kraus[chosen] / std::sqrt(weights[chosen]);
             MatrixClass applied = MatrixClass::Zero(theta.rows(), theta.cols());
             for (int a = 0; a < 4; ++a)
                 for (int b = 0; b < 4; ++b)
-                    if (op(a, b) != std::complex<double>{})
-                        applied.block(row(a), col(a), szl, szr) += op(a, b) * theta.block(row(b), col(b), szl, szr);
-            decomposed = DecomposeWithEnvironments(applied, qubit1, qubit2, (op.adjoint() * op).isIdentity(1e-10));
+                    if (drawnOp(a, b) != std::complex<double>{})
+                        applied.block(row(a), col(a), szl, szr) +=
+                            drawnOp(a, b) * theta.block(row(b), col(b), szl, szr);
+            decomposed =
+                DecomposeWithEnvironments(applied, qubit1, qubit2, (drawnOp.adjoint() * drawnOp).isIdentity(1e-10));
             gaugeForReads = false;
             projects = ProjectionLike(Eigen::Matrix4cd(kraus[chosen]));
         });
         if (!decomposed)
         {
             // An environment has lost rank: the gate path restores the canonical form for this update.
-            const Gates::AppliedGate<MatrixClass> gate(MatrixClass(kraus[chosen] / std::sqrt(weight)), qubit,
-                                                       controllingQubit1);
+            const Gates::AppliedGate<MatrixClass> gate(MatrixClass(drawnOp), qubit, controllingQubit1);
             ApplyTwoQubitGate(gate, qubit, controllingQubit1);
         }
         // As for one site: after an operator that nearly projects, the canonical form is rebuilt from the tensors.
@@ -2267,9 +2268,10 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         IndexType rank;
     };
 
-    template <class Solver> IndexType SolverRank(const Solver &solver, const MatrixClass &input) const
+    template <class Solver>
+    IndexType SolverRank(const Solver &solver, const MatrixClass &input, bool preserveSupport = false) const
     {
-        if (!keepNonzeroSingularValues)
+        if (!preserveSupport && !keepNonzeroSingularValues)
             return SupportedRank(input, solver.singularValues(), solver.rank());
         const auto &values = solver.singularValues();
         IndexType rank = values.size();
@@ -2278,7 +2280,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         return rank;
     }
 
-    SplitFactors ComputeSplitSVD(const MatrixClass &input)
+    SplitFactors ComputeSplitSVD(const MatrixClass &input, bool preserveSupport = false)
     {
 #ifdef USE_FAST_SVD
         if (input.rows() >= blockSizeLimit || input.cols() >= blockSizeLimit)
@@ -2286,13 +2288,13 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             ComputeTensorBondSVD(SVD, input, enableMultithreading);
             if (SVD.info() != Eigen::Success)
                 throw std::runtime_error("MPS bond SVD failed (non-finite or numerically invalid input)");
-            return {SVD.matrixV(), SVD.singularValues(), SolverRank(SVD, input)};
+            return {SVD.matrixV(), SVD.singularValues(), SolverRank(SVD, input, preserveSupport)};
         }
 #endif
         jacobiSVD.compute(input);
         if (jacobiSVD.info() != Eigen::Success)
             throw std::runtime_error("MPS bond SVD failed (non-finite or numerically invalid input)");
-        return {jacobiSVD.matrixV(), jacobiSVD.singularValues(), SolverRank(jacobiSVD, input)};
+        return {jacobiSVD.matrixV(), jacobiSVD.singularValues(), SolverRank(jacobiSVD, input, preserveSupport)};
     }
 
     // Measurement or routing can leave one physical slice of the right site exactly zero. The left
@@ -2301,7 +2303,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     // occupied columns and embed V with exact zeros, preserving orthogonality even for small singular
     // values. The metric factors never mix the two physical slices.
     SplitFactors SplitWithSupport(const MatrixClass &theta, const MatrixClass &weighted, MatrixClass &expandedV,
-                                  bool interleaved = false)
+                                  bool interleaved = false, bool preserveSupport = false)
     {
         // Pair splits pack columns as s*R+r. Three-site splits use s+2*r.
         const IndexType R = theta.cols() / 2, stride = interleaved ? 2 : 1;
@@ -2311,11 +2313,11 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         const IndexType second = interleaved ? 1 : R;
         const bool absent0 = EmptyPhysicalSlice(slice(theta, 0)), absent1 = EmptyPhysicalSlice(slice(theta, second));
         if (absent0 == absent1)
-            return ComputeSplitSVD(weighted);
+            return ComputeSplitSVD(weighted, preserveSupport);
 
         const IndexType start = absent0 ? second : 0;
         const MatrixClass compact = slice(weighted, start);
-        auto factors = ComputeSplitSVD(compact);
+        auto factors = ComputeSplitSVD(compact, preserveSupport);
         expandedV.setZero(2 * R, factors.V.cols());
         for (IndexType r = 0; r < R; ++r)
             expandedV.row(start + stride * r) = factors.V.row(r);
@@ -2324,7 +2326,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         // reduced the solver's diagonal size. Its rank already includes the absolute floor.
         const double cutoff =
             std::min(theta.rows(), theta.cols()) * std::numeric_limits<double>::epsilon() * factors.values[0];
-        if (!keepNonzeroSingularValues && factors.rank > 0 && factors.values[factors.rank - 1] < cutoff)
+        if (!preserveSupport && !keepNonzeroSingularValues && factors.rank > 0 &&
+            factors.values[factors.rank - 1] < cutoff)
         {
             while (factors.rank > 0 && factors.values[factors.rank - 1] < cutoff)
                 --factors.rank;
@@ -2755,7 +2758,12 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             ThreeSite::ApplyOrdered<2>(theta, ordered, L, R);
             const LambdaType *weights = canonicalWeights && first > 0 ? &lambdas[first - 1] : nullptr;
             // Preserve the usual right-first sweep unless explicitly overridden.
-            const bool compare = getOptimizeThreeQubitCuts();
+            // With a fixed cap either outside dimension can prove that
+            // one of the two projections must be exact. Save the norm
+            // reductions as well as the trial when this is known up front.
+            const bool compare =
+                getOptimizeThreeQubitCuts() &&
+                (limitEntanglement || (limitSize && (!keepNonzeroSingularValues || chi < 2 * std::min(L, R))));
             TensorCut cuts[2]{};
             ThreeSite::Split last, left;
             double lastRequired = 0., leftRequired = 0., lastMass = 1., leftMass = 1.;
@@ -2769,10 +2777,11 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                 left = SplitThreeSite(last.left, L, weights, leftRequired, compare ? &leftMass : nullptr, full,
                                       cutObserver ? cuts + 1 : nullptr);
             }
-            // The best rank-chi approximation across the first cut is an
-            // upper bound for either order. If the second cut costs nothing
-            // we already attain it, with the preferred right-first tie.
-            const bool optimal = limitSize && last.lambda.size() == chi && !left.truncated && leftRequired == 0.;
+            // If only one projection drops weight and fills the cap, it
+            // attains the best rank-chi approximation of the original
+            // block across that cut, whichever projection came first.
+            const bool optimal = limitSize && ((last.lambda.size() == chi && !left.truncated && leftRequired == 0.) ||
+                                               (left.lambda.size() == chi && !last.truncated && lastRequired == 0.));
             if (threeQubitCutOrder == 1 || (compare && !optimal && (left.truncated || last.truncated)))
                 TryLeftFirst(theta, L, weights, lastMass * leftMass, left, last, leftRequired, lastRequired,
                              cutObserver ? cuts : nullptr);
@@ -2880,8 +2889,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         }
         // Both the contraction and the decomposition may start Eigen workers.
         const auto split = [&]() {
-            DecomposeAndSetGammasImpl(ConstructTheta(gate, qubit1, dontApplyGate, isSwapGate, reversed), qubit1, qubit2,
-                                      true);
+            DecomposeAndSetGammasImpl(ConstructTheta(gate, qubit1, dontApplyGate, isSwapGate, reversed), qubit1,
+                                      qubit2);
         };
         if (gaugeMode)
         {
@@ -3889,10 +3898,17 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         return weighted;
     }
 
+    enum class SplitPurpose
+    {
+        Update,
+        Gauge,
+        Projection
+    };
+
     // SVD the (already built) theta matrix and write back the two new B tensors and the lambda
     // in between. Shared by two-qubit gates, Trim, and ReCanonicalize. User-requested
-    // chi / entanglement cuts are applied only when applyUserCompression is true (the
-    // default); ReCanonicalize disables them during its final gauge refresh (except relative-cutoff cleanup).
+    // cuts are applied only to updates. ReCanonicalize disables them during its
+    // final gauge refresh (except relative-cutoff cleanup).
     //
     // This is Hastings' method: theta = B1 B2 (with the gate applied) does not contain the left lambda.
     // The SVD is done on lambda_left * theta = U S V^dagger, which is the two site tensor in the Schmidt basis of the
@@ -3900,9 +3916,10 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     // the new left B is theta * V (which is lambda_left^-1 * U * S, but computed without dividing). U is not needed at
     // all.
     void DecomposeAndSetGammasImpl(const MatrixClass &thetaMatrix, IndexType qubit1, IndexType qubit2,
-                                   bool applyUserCompression,
+                                   SplitPurpose purpose = SplitPurpose::Update,
                                    IndexType maxBondDimension = std::numeric_limits<IndexType>::max())
     {
+        const bool applyUserCompression = purpose == SplitPurpose::Update;
         const IndexType szl = qubit1 == 0 ? 1 : lambdas[qubit1 - 1].size();
         const IndexType szr = qubit2 == static_cast<IndexType>(lambdas.size()) ? 1 : lambdas[qubit2].size();
 
@@ -3929,8 +3946,12 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                 return;
             }
         }
+        // A gauge change preserves positive support up to the old bond.
+        // Projection can remove entire sectors. Apply the configured rank
+        // policy there so numerical null vectors do not spoil the next basis.
         FinishSplit(thetaMatrix, qubit1, qubit2, applyUserCompression, maxBondDimension,
-                    SplitWithSupport(thetaMatrix, qubit1 == 0 ? thetaMatrix : weightedTheta, expandedV));
+                    SplitWithSupport(thetaMatrix, qubit1 == 0 ? thetaMatrix : weightedTheta, expandedV, false,
+                                     purpose == SplitPurpose::Gauge));
     }
 
     void FinishSplit(const MatrixClass &thetaMatrix, IndexType qubit1, IndexType qubit2, bool applyUserCompression,
@@ -3978,7 +3999,10 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         if (!useGramSplit)
             return false;
         const IndexType n = weighted.cols(), cap = n / 2;
-        if (EmptyPhysicalSlice(weighted.leftCols(cap)) || EmptyPhysicalSlice(weighted.rightCols(cap)))
+        // A fixed physical bit on either side bounds the rank by the
+        // cap. The Gram solver would always reject its first omitted value.
+        if (EmptyPhysicalSlice(weighted.leftCols(cap)) || EmptyPhysicalSlice(weighted.rightCols(cap)) ||
+            EmptyPhysicalSlice(weighted.topRows(cap)) || EmptyPhysicalSlice(weighted.bottomRows(cap)))
             return false;
 #ifdef QCSIM_USE_LAPACKE
         if (n <= std::numeric_limits<lapack_int>::max() && TensorBondSVD::UseLapack(weighted, enableMultithreading))

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "MPOSimulatorImpl.h"
+#include "TensorRouting.h"
 
 #include <algorithm>
 #include <functional>
@@ -561,9 +562,20 @@ class MPOSimulator : public MPOSimulatorInterface,
         return res;
     }
 
-    // Sparse noncollapsing sampling draws once per distinct requested qubit,
-    // in physical order. This changes seeded results for subsets with gaps.
-    // The default keeps the original draw sequence through the last site.
+    // Automatic uses the same physical-subset rule for scalar and batched
+    // noncollapsing measurements. Pin a mode to fix the draw order.
+    bool setSamplingMode(SamplingMode mode)
+    {
+        return impl.setSamplingMode(mode);
+    }
+
+    SamplingMode getSamplingMode() const
+    {
+        return impl.getSamplingMode();
+    }
+
+    // True forces one draw per distinct requested physical site, false
+    // restores the historical dense stream through the last requested site.
     void setSparseSampling(bool enable)
     {
         impl.setSparseSampling(enable);
@@ -973,7 +985,7 @@ class MPOSimulator : public MPOSimulatorInterface,
         sim->impl.setKeepNonzeroSingularValues(impl.getKeepNonzeroSingularValues());
         sim->impl.setThreeQubitCutOrder(impl.getThreeQubitCutOrder());
         sim->impl.cutObserver = impl.cutObserver;
-        sim->impl.setSparseSampling(impl.getSparseSampling());
+        sim->impl.setSamplingMode(impl.getSamplingMode());
         sim->impl.krausCompletenessCheck = impl.krausCompletenessCheck;
         sim->impl.restoreTraceAfterTruncation = impl.restoreTraceAfterTruncation;
         sim->impl.hermitizeAfterTruncation = impl.hermitizeAfterTruncation;
@@ -985,7 +997,7 @@ class MPOSimulator : public MPOSimulatorInterface,
         sim->savedCanonicalMetadata = savedCanonicalMetadata;
 
         sim->useOptimalMeetingPosition = useOptimalMeetingPosition;
-        sim->useBondCostRouting = useBondCostRouting;
+        sim->pairRoutingMode = pairRoutingMode;
         sim->meetingPositionCallback = meetingPositionCallback;
         sim->bondDimensionCallback = bondDimensionCallback;
         sim->bondDimensionSummaryCallback = bondDimensionSummaryCallback;
@@ -1049,12 +1061,27 @@ class MPOSimulator : public MPOSimulatorInterface,
     // An explicit meeting-position callback still has priority.
     void SetUseBondCostRouting(bool enable)
     {
-        useBondCostRouting = enable;
+        pairRoutingMode = enable ? 1 : 0;
     }
 
     bool GetUseBondCostRouting() const
     {
-        return useBondCostRouting;
+        return pairRoutingMode != 0;
+    }
+
+    // 0 chooses the minimum bond, 1 estimates cost, and 2 prefers
+    // routes whose SWAPs and gate are guaranteed to fit the cap.
+    bool SetPairRoutingMode(int mode)
+    {
+        if (mode < 0 || mode > 2)
+            return false;
+        pairRoutingMode = mode;
+        return true;
+    }
+
+    int GetPairRoutingMode() const
+    {
+        return pairRoutingMode;
     }
 
     // Set a callback for external lookahead-based meeting position.
@@ -1083,14 +1110,18 @@ class MPOSimulator : public MPOSimulatorInterface,
         // callback and packs in caller order, including repeated positions.
         return TensorSampleCounts<Key>(qubitsMap, qubits, shots, [&](size_t sites, const auto &emit) {
             std::vector<size_t> selected;
-            if (getSparseSampling())
+            // Strictly increasing logical indices are already distinct.
+            // Dense requests can then bypass the physical sort entirely.
+            if (impl.UseSparseSampling(1, sites) &&
+                (impl.UseSparseSampling(qubits.size(), sites) ||
+                 std::adjacent_find(qubits.begin(), qubits.end(), std::greater_equal<size_t>()) != qubits.end()))
             {
                 selected.reserve(qubits.size());
                 for (size_t q : qubits)
                     selected.push_back(static_cast<size_t>(qubitsMap[q]));
                 std::sort(selected.begin(), selected.end());
                 selected.erase(std::unique(selected.begin(), selected.end()), selected.end());
-                if (selected.size() == sites)
+                if (!impl.UseSparseSampling(selected.size(), sites))
                     selected.clear();
             }
             const bool sparse = !selected.empty();
@@ -1691,7 +1722,7 @@ class MPOSimulator : public MPOSimulatorInterface,
         const IndexType span = realq2 - realq1;
         if (span <= 1)
             return realq1;
-        if (!useBondCostRouting)
+        if (!pairRoutingMode)
         {
             IndexType best = realq1;
             for (IndexType i = realq1 + 1; i < realq2; ++i)
@@ -1700,85 +1731,12 @@ class MPOSimulator : public MPOSimulatorInterface,
             return best;
         }
 
-        const IndexType nrQubits = static_cast<IndexType>(qubitsMap.size());
-        constexpr IndexType kMaxStackSpan = 128;
-        std::array<double, kMaxStackSpan + 2> bondsStack{};
-        std::array<double, kMaxStackSpan> prefixCutStack{};
-        std::array<double, kMaxStackSpan> suffixCutStack{};
-        std::vector<double> heapBuf;
-
-        double *bonds = bondsStack.data();
-        double *prefixCut = prefixCutStack.data();
-        double *suffixCut = suffixCutStack.data();
-        if (span > kMaxStackSpan)
-        {
-            heapBuf.resize(static_cast<size_t>(span) * 3 + 2, 0.0);
-            bonds = heapBuf.data();
-            prefixCut = bonds + span + 2;
-            suffixCut = prefixCut + span;
-        }
-
-        // bonds[k] stores the bond dimension at bond index (realq1 - 1 + k)
-        bonds[0] = (realq1 > 0) ? static_cast<double>(impl.getBondDimension(realq1 - 1)) : 1.0;
-        for (IndexType i = 0; i < span; ++i)
-            bonds[i + 1] = static_cast<double>(impl.getBondDimension(realq1 + i));
-        bonds[span + 1] = (realq2 < nrQubits - 1) ? static_cast<double>(impl.getBondDimension(realq2)) : 1.0;
-
-        const double E1 = std::max(bonds[0], bonds[1]);
-        const double E2 = std::max(bonds[span], bonds[span + 1]);
-
-        prefixCut[0] = 0.0;
-        for (IndexType i = 0; i < span - 1; ++i)
-        {
-            const double bDim = bonds[i + 1];
-            double dmg = 0.0;
-            if (E1 > bDim)
-            {
-                const double inflated = std::min(E1, 4.0 * bDim);
-                dmg = inflated * inflated * inflated - bDim * bDim * bDim;
-            }
-            prefixCut[i + 1] = prefixCut[i] + dmg;
-        }
-
-        suffixCut[span - 1] = 0.0;
-        for (IndexType i = span - 1; i > 0; --i)
-        {
-            const double bDim = bonds[i + 1];
-            double dmg = 0.0;
-            if (E2 > bDim)
-            {
-                const double inflated = std::min(E2, 4.0 * bDim);
-                dmg = inflated * inflated * inflated - bDim * bDim * bDim;
-            }
-            suffixCut[i - 1] = suffixCut[i] + dmg;
-        }
-
-        const double c1 = bonds[0] * bonds[1];
-        const double c2 = bonds[span] * bonds[span + 1];
-
-        IndexType bestPos = realq1;
-        double bestScore = std::numeric_limits<double>::infinity();
-
-        for (IndexType i = 0; i < span; ++i)
-        {
-            const double bLeft = bonds[i];
-            const double bMid = bonds[i + 1];
-            const double bRight = bonds[i + 2];
-            const double localBond3 = bMid * bMid * bMid;
-            const double cutDamage = 0.5 * (prefixCut[i] + suffixCut[i]);
-            const double outerContext = 0.05 * (bLeft * bMid * bRight);
-            const double tieBreak =
-                (c2 > c1) ? (1e-6 * static_cast<double>(span - 1 - i)) : (1e-6 * static_cast<double>(i));
-            const double score = localBond3 + cutDamage + outerContext + tieBreak;
-
-            if (score < bestScore)
-            {
-                bestScore = score;
-                bestPos = realq1 + i;
-            }
-        }
-
-        return bestPos;
+        const auto bond = [&](IndexType i) -> double {
+            return i < 0 || i + 1 >= static_cast<IndexType>(qubitsMap.size()) ? 1. : double(impl.getBondDimension(i));
+        };
+        return detail::EstimateMeetingPosition(
+            bond, realq1, realq2, 4,
+            pairRoutingMode == 2 && impl.limitSize ? double(impl.chi) : std::numeric_limits<double>::infinity());
     }
 
     MPOSimulatorImpl impl;
@@ -1787,7 +1745,7 @@ class MPOSimulator : public MPOSimulatorInterface,
     QC::Gates::SwapGate<MatrixClass> swapGate;
 
     bool useOptimalMeetingPosition = true;
-    bool useBondCostRouting = true;
+    int pairRoutingMode = 1;
 
     MeetingPositionCallback meetingPositionCallback;
     BondDimensionCallback bondDimensionCallback;

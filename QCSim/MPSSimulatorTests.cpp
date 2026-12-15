@@ -1601,6 +1601,28 @@ bool CanonicalFormTestMPS()
 {
     std::cout << "\nMPS simulator canonical form test (after gates, measurements and ReCanonicalize)" << std::endl;
 
+    // A dense basis obscures the rank drop at the cut next to a
+    // projection. Keeping its numerical null space can spoil isometry.
+    for (int site : {2, 3})
+    {
+        QC::TensorNetworks::MPSSimulatorImpl chain(6);
+        chain.SetSeed(137);
+        for (int layer = 0; layer < 8; ++layer)
+        {
+            for (int i = 0; i < 6; ++i)
+                chain.ApplyGate(QC::Gates::RyGate<>(.31 + .19 * i + .07 * layer), i);
+            for (int i = layer % 2; i < 5; i += 2)
+                chain.ApplyGate(QC::Gates::CNOTGate<>(), i + 1, i);
+        }
+        chain.MeasureQubit(site);
+        double error = 0.;
+        if (!CheckCanonicalFormMPS(chain, 1E-10, error))
+        {
+            std::cout << "Projection did not restore the canonical form at site " << site << std::endl;
+            return false;
+        }
+    }
+
     std::vector<std::shared_ptr<QC::Gates::QuantumGateWithOp<>>> gates;
     FillOneQubitGates(gates);
     FillTwoQubitGates(gates);
