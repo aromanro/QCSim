@@ -167,6 +167,46 @@ class MPSSimulator : public MPSSimulatorInterface,
         return impl.getKeepNonzeroSingularValues();
     }
 
+    void SetEnvironmentCacheBytes(size_t bytes)
+    {
+        impl.SetEnvironmentCacheBytes(bytes);
+    }
+
+    size_t GetEnvironmentCacheBytes() const
+    {
+        return impl.GetEnvironmentCacheBytes();
+    }
+
+    size_t GetEnvironmentCacheUsageBytes() const
+    {
+        return impl.GetEnvironmentCacheUsageBytes();
+    }
+
+    void setCutObserver(TensorCutObserver observer)
+    {
+        impl.setCutObserver(std::move(observer));
+    }
+
+    void setOptimizeThreeQubitCuts(bool enable)
+    {
+        impl.setOptimizeThreeQubitCuts(enable);
+    }
+
+    bool getOptimizeThreeQubitCuts() const
+    {
+        return impl.getOptimizeThreeQubitCuts();
+    }
+
+    void setStageIndependentGates(bool enable)
+    {
+        impl.setStageIndependentGates(enable);
+    }
+
+    bool getStageIndependentGates() const
+    {
+        return impl.getStageIndependentGates();
+    }
+
     // See MPSSimulatorImpl::setThreeQubitEnvironmentRefresh.
     void setThreeQubitEnvironmentRefresh(bool enable)
     {
@@ -449,6 +489,13 @@ class MPSSimulator : public MPSSimulatorInterface,
     size_t ApplyKrausOperator(const std::vector<MatrixClass> &kraus, double random, IndexType qubit,
                               IndexType controllingQubit1)
     {
+        return ApplyPairKraus(kraus, random, qubit, controllingQubit1, nullptr);
+    }
+
+  private:
+    size_t ApplyPairKraus(const std::vector<MatrixClass> &kraus, double random, IndexType qubit,
+                          IndexType controllingQubit1, bool *committed)
+    {
         const IndexType count = static_cast<IndexType>(impl.getNrQubits());
         if (qubit < 0 || qubit >= count || controllingQubit1 < 0 || controllingQubit1 >= count ||
             qubit == controllingQubit1)
@@ -464,16 +511,33 @@ class MPSSimulator : public MPSSimulatorInterface,
             };
             if (NeedsRoutingRollback(kraus.data(), kraus.size()))
             {
-                WithRoutingRollback(routed, qubitsMap[qubit], qubitsMap[controllingQubit1]);
+                WithRoutingRollback(routed, qubitsMap[qubit], qubitsMap[controllingQubit1], committed);
                 return chosen;
             }
             routed();
         }
         else
             chosen = impl.ApplyKrausOperator(kraus, random, qubitsMap[qubit], qubitsMap[controllingQubit1]);
+        if (committed)
+            *committed = true;
         if (bondDimensionCallback || bondDimensionSummaryCallback)
             NotifyBondDimensions();
         return chosen;
+    }
+
+  public:
+    // Advance the same generator as measurement by one draw on success.
+    // Rejected trajectories do not consume a draw.
+    size_t ApplyKrausOperatorSeeded(const std::vector<MatrixClass> &kraus, IndexType qubit)
+    {
+        return impl.DrawKraus([&](double draw) { return ApplyKrausOperator(kraus, draw, qubit); });
+    }
+
+    size_t ApplyKrausOperatorSeeded(const std::vector<MatrixClass> &kraus, IndexType qubit, IndexType other)
+    {
+        bool committed = false;
+        return impl.DrawKraus([&](double draw) { return ApplyPairKraus(kraus, draw, qubit, other, &committed); },
+                              &committed);
     }
 
     // Reduced density matrix of one qubit; the state is not changed.
@@ -486,8 +550,16 @@ class MPSSimulator : public MPSSimulatorInterface,
 
     void ApplyGates(const std::vector<Gates::AppliedGate<MatrixClass>> &gates) override
     {
-        for (const auto &gate : gates)
-            ApplyGate(gate);
+        for (size_t i = 0; i < gates.size();)
+        {
+            const size_t count = impl.stageIndependentGates && !bondDimensionCallback && !bondDimensionSummaryCallback
+                                     ? impl.StagePairs(gates, i, &qubitsMap)
+                                     : 0;
+            if (count)
+                i += count;
+            else
+                ApplyGate(gates[i++]);
+        }
     }
 
     bool MeasureQubit(IndexType qubit) override
@@ -667,6 +739,11 @@ class MPSSimulator : public MPSSimulatorInterface,
         sim->impl.singularValueThreshold = impl.singularValueThreshold;
         sim->impl.truncationMode = impl.truncationMode;
         sim->impl.keepNonzeroSingularValues = impl.keepNonzeroSingularValues;
+        sim->impl.environmentCacheBytes = impl.environmentCacheBytes;
+        sim->impl.checkpoints = impl.checkpoints;
+        sim->impl.cutObserver = impl.cutObserver;
+        sim->impl.optimizeThreeQubitCuts = impl.optimizeThreeQubitCuts;
+        sim->impl.stageIndependentGates = impl.stageIndependentGates;
         sim->impl.enableMultithreading = impl.enableMultithreading;
         sim->impl.refreshThreeSiteEnvironments = impl.refreshThreeSiteEnvironments;
 
@@ -691,6 +768,7 @@ class MPSSimulator : public MPSSimulatorInterface,
         }
 
         sim->useOptimalMeetingPosition = useOptimalMeetingPosition;
+        sim->useBondCostRouting = useBondCostRouting;
         sim->meetingPositionCallback = meetingPositionCallback;
         sim->bondDimensionCallback = bondDimensionCallback;
         sim->bondDimensionSummaryCallback = bondDimensionSummaryCallback;
@@ -717,11 +795,33 @@ class MPSSimulator : public MPSSimulatorInterface,
         return sim;
     }
 
+    // Clone() retains its independent stream. This variant replays the
+    // current stream, without changing the state-only checkpoint contract.
+    std::unique_ptr<MPSSimulator> CloneWithRandomState() const
+    {
+        auto sim = Clone();
+        sim->impl.rng = impl.rng;
+        sim->impl.uniformZeroOne = impl.uniformZeroOne;
+        return sim;
+    }
+
     // Enable/disable immediate meeting position optimization
     // using actual bond dimensions (no lookahead, just cheapest path)
     void SetUseOptimalMeetingPosition(bool enable)
     {
         useOptimalMeetingPosition = enable;
+    }
+
+    // Choose the smallest intervening bond when the cost model is off.
+    // An explicit meeting-position callback still has priority.
+    void SetUseBondCostRouting(bool enable)
+    {
+        useBondCostRouting = enable;
+    }
+
+    bool GetUseBondCostRouting() const
+    {
+        return useBondCostRouting;
     }
 
     // Set a callback for external lookahead-based meeting position.
@@ -891,7 +991,8 @@ class MPSSimulator : public MPSSimulatorInterface,
     // A refused operation must hide its tentative swaps and cuts from observers. Queue their historical
     // payloads until the outer operation commits. A nested refusal removes only its own events.
     template <class Operation>
-    void WithRoutingRollback(Operation &&operation, IndexType site1 = -1, IndexType site2 = -1)
+    void WithRoutingRollback(Operation &&operation, IndexType site1 = -1, IndexType site2 = -1,
+                             bool *operationCommitted = nullptr)
     {
         // A meeting callback can change any site. The three-site algorithm can also sweep outside its route.
         const bool local = site1 >= 0 && !meetingPositionCallback;
@@ -927,6 +1028,8 @@ class MPSSimulator : public MPSSimulatorInterface,
             throw;
         }
         routingNotifications.active = nested;
+        if (operationCommitted)
+            *operationCommitted = true;
         if (nested)
             return;
 
@@ -1149,6 +1252,14 @@ class MPSSimulator : public MPSSimulatorInterface,
         const IndexType span = realq2 - realq1;
         if (span <= 1)
             return realq1;
+        if (!useBondCostRouting)
+        {
+            IndexType best = realq1;
+            for (IndexType i = realq1 + 1; i < realq2; ++i)
+                if (impl.getBondDimension(i) < impl.getBondDimension(best))
+                    best = i;
+            return best;
+        }
 
         const IndexType nrQubits = static_cast<IndexType>(qubitsMap.size());
         constexpr IndexType kMaxStackSpan = 128;
@@ -1237,6 +1348,7 @@ class MPSSimulator : public MPSSimulatorInterface,
     QC::Gates::SwapGate<MatrixClass> swapGate;
 
     bool useOptimalMeetingPosition = true;
+    bool useBondCostRouting = true;
 
     MeetingPositionCallback meetingPositionCallback;
 

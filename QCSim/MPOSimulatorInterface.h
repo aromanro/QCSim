@@ -39,7 +39,7 @@ namespace TensorNetworks
 // conjugate gate tensor) is contracted with the bra legs.
 //
 // The default SVD rank policy drops values below diagSize * epsilon * sigma_max
-// except when each occupied entry has its own row and column.
+// except for directions resolved after balancing weak rows and columns.
 // Even without user compression, a later filter can amplify that loss. To keep
 // all positive computed singular values up to the known rank bound, call
 // setKeepNonzeroSingularValues(true) on the concrete simulator before evolution.
@@ -304,7 +304,9 @@ class MPOSimulatorInterface
     // exponentially small probabilities of complete outcomes do not bias subsequent bits.
     virtual std::unordered_map<IndexType, bool> MeasureNoCollapse() = 0;
 
-    // samples only the given subset of qubits without collapsing the state.
+    // Reports only the given subset without collapse. By default the simulator
+    // draws through the last requested physical site. setSparseSampling(true)
+    // on the concrete simulator traces over gaps and uses one draw per requested site.
     virtual std::unordered_map<IndexType, bool> MeasureNoCollapse(const std::set<IndexType> &qubits) = 0;
 
     // moves the given qubits at the beginning of the chain (helps with sampling a subset of qubits faster).

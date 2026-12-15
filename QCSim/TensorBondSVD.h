@@ -1,11 +1,13 @@
 #pragma once
 
 #include <Eigen/SVD>
+#include <Eigen/LU>
+#include <algorithm>
+#include <cmath>
+#include <limits>
 
 #ifdef QCSIM_USE_LAPACKE
-#include <algorithm>
 #include <complex>
-#include <limits>
 #include <stdexcept>
 
 // Netlib's C interface permits C++ callers to specify its compatible complex types.
@@ -32,45 +34,66 @@ namespace QC
 {
 namespace TensorNetworks
 {
-// A weighted partial permutation has one independent singular direction per
-// occupied entry, however small. A norm-relative floor can otherwise drop
-// a Bell population while retaining both of its coherences. Inspect support
-// only if the solver would drop a positive value. Dense inputs exit early.
+// A global cutoff can erase a weak physical row even when all its entries are
+// accurate. Verify independence at the local scale before raising the rank.
+// Balance a scratch copy only. The original singular vectors, spectrum and
+// user cutoff remain in the physical metric.
 inline Eigen::Index SupportedRank(const Eigen::MatrixXcd &input, const Eigen::VectorXd &values, Eigen::Index rank)
 {
     if (rank >= values.size() || !(values[rank] > 0.))
         return rank;
-    Eigen::Index occupied = 0;
-    for (Eigen::Index c = 0; c < input.cols(); ++c)
-    {
-        bool seen = false;
-        for (Eigen::Index r = 0; r < input.rows(); ++r)
+
+    // Test the weaker rows and columns first. Ordinary dense, rank-deficient
+    // matrices need no additional factorization or matrix-sized allocation.
+    const auto magnitude = [](const std::complex<double> &z) {
+        return std::max(std::abs(z.real()), std::abs(z.imag()));
+    };
+    const auto largest = input.unaryExpr(magnitude).maxCoeff();
+    if (!(largest > 0.))
+        return rank;
+    const double limit = largest * (std::numeric_limits<double>::epsilon() * values.size() * 4.);
+    const auto weak = [limit, &magnitude](const auto &matrix) {
+        for (Eigen::Index j = 0; j < matrix.cols(); ++j)
         {
-            if (input(r, c) == 0.)
-                continue;
-            if (seen)
-                return rank;
-            seen = true;
-            ++occupied;
+            double peak = 0.;
+            for (Eigen::Index i = 0; i < matrix.rows() && peak <= limit; ++i)
+                peak = std::max(peak, magnitude(matrix(i, j)));
+            if (peak > 0. && peak <= limit)
+                return true;
         }
-    }
-    for (Eigen::Index r = 0; r < input.rows(); ++r)
-    {
-        bool seen = false;
-        for (Eigen::Index c = 0; c < input.cols(); ++c)
+        return false;
+    };
+    if (!weak(input) && !weak(input.transpose()))
+        return rank;
+
+    Eigen::MatrixXcd scaled = input;
+    const auto balance = [&magnitude](auto line) {
+        const double peak = line.unaryExpr(magnitude).maxCoeff();
+        if (peak > 0.)
         {
-            if (input(r, c) == 0.)
-                continue;
-            if (seen)
-                return rank;
-            seen = true;
+            const int shift = -std::ilogb(peak);
+            for (Eigen::Index i = 0; i < line.size(); ++i)
+                line[i] = {std::scalbn(line[i].real(), shift), std::scalbn(line[i].imag(), shift)};
         }
-    }
-    while (rank < occupied && values[rank] > 0.)
+    };
+    for (Eigen::Index i = 0; i < scaled.rows(); ++i)
+        balance(scaled.row(i));
+    for (Eigen::Index j = 0; j < scaled.cols(); ++j)
+        balance(scaled.col(j));
+
+    // Demand well resolved pivots after balancing. In particular, do not
+    // restore cancellation noise in nearly dependent rows of comparable size.
+    Eigen::FullPivLU<Eigen::MatrixXcd> lu(scaled);
+    lu.setThreshold(std::sqrt(std::numeric_limits<double>::epsilon()));
+    if (lu.rank() <= rank)
+        return rank;
+    // Balancing cannot tell us where an independent direction occurs in
+    // the original spectrum. Cancellation noise can precede a still weaker
+    // isolated block. Preserve the positive tail before applying user limits.
+    while (rank < values.size() && values[rank] > 0.)
         ++rank;
     return rank;
 }
-
 #ifdef QCSIM_USE_LAPACKE
 // GESDD returns both thin factors. The Hastings update needs only V; local matrices
 // are released after each split so a large intermediate bond does not pin their storage.

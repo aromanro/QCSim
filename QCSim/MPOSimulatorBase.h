@@ -834,9 +834,18 @@ class MPOSimulatorBase : public MPOSimulatorInterface
         return MeasureNoCollapseUpTo(n - 1);
     }
 
-    // samples a subset of qubits without collapsing the state. As with the MPS simulator, the
-    // sampling proceeds along the chain up to the largest requested qubit; only the requested
-    // qubits are reported. The map keys are the qubit indices, the values the outcomes.
+    // By default sample every site through the last requested one. In sparse
+    // mode trace over gaps and consume one draw per distinct requested site.
+    void setSparseSampling(bool enable)
+    {
+        sparseSampling = enable;
+    }
+
+    bool getSparseSampling() const
+    {
+        return sparseSampling;
+    }
+
     std::unordered_map<IndexType, bool> MeasureNoCollapse(const std::set<IndexType> &qubits) override
     {
         if (qubits.empty())
@@ -845,9 +854,17 @@ class MPOSimulatorBase : public MPOSimulatorInterface
             if (qubit < 0 || qubit >= static_cast<IndexType>(gammas.size()))
                 throw std::invalid_argument("Qubit index out of bounds");
 
-        const auto sampled = MeasureNoCollapseUpTo(*qubits.crbegin());
-
         std::unordered_map<IndexType, bool> res;
+        if (sparseSampling && qubits.size() < static_cast<size_t>(*qubits.crbegin()) + 1)
+        {
+            const std::vector<size_t> sites(qubits.begin(), qubits.end());
+            ForEachSample(sites.size(), 1, sites.data(), [&](const auto &bits) {
+                for (size_t i = 0; i < sites.size(); ++i)
+                    res.emplace(static_cast<IndexType>(sites[i]), bits[i] != 0);
+            });
+            return res;
+        }
+        const auto sampled = MeasureNoCollapseUpTo(*qubits.crbegin());
         for (const IndexType qubit : qubits)
         {
             const auto it = sampled.find(qubit);
@@ -1330,15 +1347,41 @@ class MPOSimulatorBase : public MPOSimulatorInterface
         std::cerr << message.str() << std::endl;
     }
 
-    template <class Emit> void ForEachSampleUpTo(size_t sites, size_t shots, Emit emit)
+    // The shared tree indexes only the sites that draw a bit. Each visited
+    // prefix traces its intervening sites once, in O(sum of L*R) work with
+    // two scratch rows. No dense transfer matrix or reduced state is needed.
+    template <class Emit> void ForEachSample(size_t sites, size_t shots, const size_t *selected, Emit emit)
     {
-        PrepareBoundaries(0, 1);
+        const auto physical = [&](size_t i) { return selected ? selected[i] : i; };
+        const size_t first = physical(0);
+        PrepareBoundaries(first, first + 1);
+        MatrixClass current, gapStep;
         using SiteMap = Eigen::Map<const MatrixClass, 0, Eigen::OuterStride<>>;
-        const auto branches = [&](size_t site, const MatrixClass &left, MatrixClass &zero, MatrixClass &one) {
+        const auto branches = [&](size_t i, const MatrixClass &left, MatrixClass &zero, MatrixClass &one) {
+            const size_t site = physical(i);
+            const MatrixClass *row = &left;
+            if (selected)
+            {
+                if (!i)
+                    row = &boundaries.prefix[first].value;
+                else
+                {
+                    // The common scales of this prefix and the cached suffix
+                    // cancel in the conditional ratio for the two outcomes.
+                    int64_t exponent = 0;
+                    for (size_t q = selected[i - 1] + 1; q < site; ++q)
+                    {
+                        ContractPauliSite(q, 'I', *row, gapStep);
+                        RescaleIfOutOfRange(gapStep, exponent);
+                        current.swap(gapStep);
+                        row = &current;
+                    }
+                }
+            }
             const auto &g = gammas[site];
             const IndexType L = g.dimension(0), R = g.dimension(3);
-            zero.noalias() = left * SiteMap(g.data(), L, R, Eigen::OuterStride<>(4 * L));
-            one.noalias() = left * SiteMap(g.data() + 3 * L, L, R, Eigen::OuterStride<>(4 * L));
+            zero.noalias() = *row * SiteMap(g.data(), L, R, Eigen::OuterStride<>(4 * L));
+            one.noalias() = *row * SiteMap(g.data() + 3 * L, L, R, Eigen::OuterStride<>(4 * L));
             const auto &right = boundaries.suffix[site + 1].value;
             const auto weight0 = (zero * right)(0, 0);
             const auto weight1 = (one * right)(0, 0);
@@ -1351,9 +1394,9 @@ class MPOSimulatorBase : public MPOSimulatorInterface
             return ValidMeasurementProbability(probability);
         };
         ForEachTensorSample<MatrixClass>(
-            sites, shots, [&](size_t site) { return size_t(gammas[site].dimension(3)); }, branches,
-            [](size_t, bool, double, const MatrixClass &, MatrixClass &next) { RescaleSamplingEnvironment(next); },
-            rng, [&](auto &engine) { return uniformZeroOne(engine); },
+            sites, shots, [&](size_t i) { return size_t(gammas[physical(i)].dimension(3)); }, branches,
+            [](size_t, bool, double, const MatrixClass &, MatrixClass &next) { RescaleSamplingEnvironment(next); }, rng,
+            [&](auto &engine) { return uniformZeroOne(engine); },
             [](double sample, double prob0) { return !(sample < prob0); }, emit);
     }
 
@@ -1366,7 +1409,7 @@ class MPOSimulatorBase : public MPOSimulatorInterface
         if (gammas.empty())
             return result;
         limit = std::clamp<IndexType>(limit, 0, static_cast<IndexType>(gammas.size()) - 1);
-        ForEachSampleUpTo(static_cast<size_t>(limit) + 1, 1, [&](const auto &bits) {
+        ForEachSample(static_cast<size_t>(limit) + 1, 1, nullptr, [&](const auto &bits) {
             result.reserve(bits.size());
             for (size_t q = 0; q < bits.size(); ++q)
                 result.emplace(static_cast<IndexType>(q), bits[q] != 0);
@@ -1521,6 +1564,7 @@ class MPOSimulatorBase : public MPOSimulatorInterface
 
     std::complex<double> LocalTrace(IndexType q, const TensorType &gamma, int64_t extraExponent = 0) const
     {
+        std::lock_guard<std::mutex> guard(boundaries.mutex);
         PrepareBoundaries(q, q + 1);
         const auto &left = boundaries.prefix[q], &right = boundaries.suffix[q + 1];
         MatrixClass row;
@@ -1760,6 +1804,7 @@ class MPOSimulatorBase : public MPOSimulatorInterface
     // (that is a separate, unrelated choice made to keep Tr(rho) stable - see the class
     // comment above and DecomposeAndSetGammas in MPOSimulatorImpl.h).
     TruncationMode truncationMode = TruncationMode::DiscardedWeight;
+    bool sparseSampling = false;
     KrausCompletenessCheck krausCompletenessCheck = KrausCompletenessCheck::Ignore;
     // if false, the SVDs and the matrix products are done single threaded, see SetMultithreading
     bool enableMultithreading = true;

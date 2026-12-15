@@ -305,12 +305,75 @@ inline void CheckCappedCircuit()
     check("MPS routed gate disagrees with compressed physical swaps");
 }
 
+inline void CheckStagedPairs()
+{
+    const Matrix id = Matrix::Identity(4, 4);
+    for (bool cap : {false, true})
+    {
+        MPSSimulator sim(8);
+        sim.SetInitialQubitsMap({7, 6, 5, 4, 3, 2, 1, 0});
+        sim.ApplyGate(Gates::RyGate<>(.9), 7);
+        for (int q = 6; q >= 0; --q)
+            sim.ApplyGate(Gates::CNOTGate<>(), q, q + 1);
+        if (cap)
+            sim.setLimitBondDimension(1);
+        auto serial = sim.Clone();
+        sim.setStageIndependentGates(true);
+        const std::vector<Gate> gates{Gate(id, 7, 6), Gate(id, 3, 2), Gate(Unitary(4, 154), 4, 5),
+                                      Gate(Unitary(4, 155), 0, 1), Gate(Unitary(4, 156), 0, 2)};
+        sim.ApplyGates(gates);
+        for (const auto &gate : gates)
+            serial->ApplyGate(gate);
+        Close(sim.getRegisterStorage(), serial->getRegisterStorage(), "MPS batch used stale exterior metrics");
+        Close(sim.SquaredNorm(), 1., "Staged MPS split lost normalization");
+        Require(sim.getQubitsMap() == serial->getQubitsMap(), "MPS staging changed routing");
+    }
+}
+
+inline void CheckCutObserver()
+{
+    MPSSimulator sim(2);
+    sim.setLimitBondDimension(1);
+    sim.ApplyGate(Gates::RyGate<>(2. * std::atan(.5)), 0);
+    std::vector<TensorNetworks::TensorCut> cuts;
+    sim.setCutObserver([&](const auto &cut) { cuts.push_back(cut); });
+    auto clone = sim.Clone();
+    clone->ApplyGate(Gates::CNOTGate<>(), 1, 0);
+    Require(cuts.size() == 1 && cuts[0].bond == 0 && cuts[0].numericalRank == 2 && cuts[0].retainedRank == 1,
+            "MPS observer omitted a capped split");
+    Close(cuts[0].discardedWeight, .2, "MPS discarded weight diagnostic");
+    Close(cuts[0].firstOmitted, .5, "MPS first omitted direction diagnostic");
+    clone->RepairGauge();
+    Require(cuts.size() == 1, "MPS gauge repair reported a user cut");
+}
+
+inline void CheckMeetingPolicy()
+{
+    MPSSimulator sim(6);
+    sim.ApplyGate(Gates::HadamardGate<>(), 4);
+    sim.ApplyGate(Gates::CNOTGate<>(), 5, 4);
+    Require(sim.GetUseBondCostRouting(), "The MPS default routing cost model changed");
+    sim.SetUseBondCostRouting(false);
+    auto smallest = sim.Clone();
+    Require(!smallest->GetUseBondCostRouting(), "A MPS clone lost the routing policy");
+    smallest->ApplyGate(Gates::CNOTGate<>(), 0, 5);
+    Require(smallest->getQubitsMap()[5] == 1, "The leftmost minimum bond was skipped");
+    sim.SetMeetingPositionCallback([](const auto &) { return 2; });
+    sim.ApplyGate(Gates::CNOTGate<>(), 0, 5);
+    Require(sim.getQubitsMap()[5] == 3, "The MPS routing policy overrode the callback");
+    Close(smallest->getRegisterStorage(), sim.getRegisterStorage(),
+          "Changing the MPS route altered the exact logical state");
+}
+
 inline bool Run()
 {
     try
     {
         CheckDisjointCuts();
         CheckWeakDirections();
+        CheckCutObserver();
+        CheckStagedPairs();
+        CheckMeetingPolicy();
         CheckCappedCircuit();
         CheckLongChain();
         CheckBulkCollapse();

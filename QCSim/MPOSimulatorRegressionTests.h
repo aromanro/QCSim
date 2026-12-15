@@ -509,14 +509,96 @@ inline void StableHermiticity()
     Close(wide.HermiticityResidual(), std::sqrt(.02), "Zero-trace raw Hermiticity query was normalized");
 }
 
+inline void SparseSampling()
+{
+    Simulator sim(8), reduced(3);
+    Require(!sim.getSparseSampling(), "Sparse sampling changed the default draw order");
+    // Trace sites other than 1, 4 and 7 analytically. Unobserved sites carry
+    // random bits correlated with the measured ones and with one another.
+    std::vector<std::pair<size_t, double>> full, marginal;
+    for (size_t value = 0; value < 16; ++value)
+    {
+        const size_t word = (value * 137 + 41) % 256;
+        const size_t key = ((word >> 1) & 1) | ((word >> 3) & 2) | ((word >> 5) & 4);
+        full.emplace_back(word, 1. + value);
+        marginal.emplace_back(key, 1. + value);
+    }
+    sim.setToMixtureOfBasisStates(full);
+    reduced.setToMixtureOfBasisStates(marginal);
+    sim.SetInitialQubitsMap({7, 3, 1, 6, 0, 4, 2, 5});
+    sim.ApplyGate(Gates::RyGate<>(.29), 1);
+    sim.ApplyAmplitudeDamping(3, .17);
+    const Matrix before = sim.PartialTrace({2, 5, 0});
+    Close(before, reduced.getDensityMatrix(), "Sparse marginal fixture has the wrong ordering");
+
+    // The original path still consumes draws for all physical sites through 7.
+    auto legacy = sim.Clone();
+    sim.SetSeed(412);
+    legacy->SetSeed(412);
+    const auto subset = sim.MeasureNoCollapse({0, 2, 5}), all = legacy->MeasureNoCollapse();
+    for (Index q : {0, 2, 5})
+        Require(subset.at(q) == all.at(q), "Default subset sampling changed its draw order");
+    Require(sim.MeasureNoCollapse() == legacy->MeasureNoCollapse(), "Default subset changed the next draw");
+
+    sim.setSparseSampling(true);
+    auto copy = sim.Clone();
+    Require(copy->getSparseSampling(), "Clone lost sparse sampling mode");
+    sim.SetSeed(431);
+    reduced.SetSeed(431);
+    copy->SetSeed(431);
+    Require(sim.SampleCounts({}, 17).empty() && sim.SampleCounts({1}, 0).empty(), "Empty sparse sample has counts");
+    Throws<std::out_of_range>([&] { sim.SampleCounts({8}, 17); }, "Sparse sample accepted an invalid index");
+    const auto counts = sim.SampleCounts({0, 2, 5, 2}, 2048);
+    Require(counts == reduced.SampleCounts({2, 0, 1, 0}, 2048), "Sparse counts differ from the traced distribution");
+    std::unordered_map<size_t, size_t> scalar;
+    for (int shot = 0; shot < 2048; ++shot)
+    {
+        const auto bits = copy->MeasureNoCollapse({0, 2, 5});
+        ++scalar[bits.at(0) | (bits.at(2) << 1) | (bits.at(5) << 2) | (bits.at(2) << 3)];
+    }
+    Require(scalar == counts && sim.MeasureNoCollapse() == copy->MeasureNoCollapse(),
+            "Shared sparse prefixes changed the scalar draw stream");
+    Close(sim.PartialTrace({2, 5, 0}), before, "Sparse sampling changed the operator");
+
+    // Imported gauges need scaling both before the first selected site and
+    // within a gap. Repeating qubits in a wide key must consume no extra draws.
+    Simulator wide(96);
+    wide.setSparseSampling(true);
+    wide.SetSeed(412);
+    wide.ApplyGate(Gates::HadamardGate<>(), 9);
+    wide.ApplyGate(Gates::PauliXGate<>(), 88);
+    const auto state = wide.getState();
+    auto raw = std::dynamic_pointer_cast<TensorNetworks::MPOSimulatorBaseState>(state);
+    for (size_t start : {1, 30})
+        for (size_t i = 0; i < 4; ++i)
+            raw->gammas[start + i].data()[0] = i < 2 ? 1E160 : 1E-160;
+    wide.setState(state);
+    std::vector<size_t> wires(80, 9);
+    wires.back() = 88;
+    const auto many = wide.SampleCountsMany(wires, 128);
+    Require(many.size() == 2, "Sparse wide sample lost an outcome");
+    for (const auto &entry : many)
+    {
+        const auto &bits = entry.first;
+        Require(bits.size() == wires.size() && bits.back() &&
+                    std::all_of(bits.begin(), bits.end() - 1, [&](bool bit) { return bit == bits.front(); }),
+                "Sparse wide sample packed repeated bits incorrectly");
+    }
+    wide.ApplyGate(Gates::PauliXGate<>(), 88);
+    Require(!wide.MeasureNoCollapse({9, 88}).at(88), "A local edit left a stale sparse sampling result");
+    wide.ApplyOperator(Gates::SingleQubitGate<>(Matrix::Zero(2, 2)), 50);
+    Throws<std::runtime_error>([&] { wide.SampleCounts({9, 88}, 1); }, "Sparse sampler accepted a zero operator");
+}
+
 inline void TraceBoundariesAndCollapse()
 {
     // Copy assignment must discard the previous chain's refresh history too.
     struct Inspectable : Implementation
     {
-        using Implementation::Implementation;
         using Implementation::boundaries;
+        using Implementation::Implementation;
     };
+
     Inspectable previous(4), replacement(3);
     previous.GetProbability(1);
     previous.ApplyGate(Gates::RyGate<>(.31), 2);
@@ -1215,6 +1297,50 @@ inline void GuardedPartialTrace()
 
 inline void WeakOperatorDirections()
 {
+    // The target rotation spreads the control's tiny diagonal across a
+    // dense row. The filter equalizes the two branches for every angle.
+    for (double angle : {.1, .4, .75})
+        for (Index control : {0, 1})
+        {
+            const double a = 2E-8;
+            Simulator sim(2);
+            sim.ApplyGate(Gates::RyGate<>(2. * std::atan(a)), control);
+            sim.ApplyGate(Gates::RyGate<>(angle), 1 - control);
+            sim.ApplyGate(Gates::CNOTGate<>(), 1 - control, control);
+            Require(sim.getMaxBondDimension() == 4, "Rotated weak projector lost an independent direction");
+            Matrix filter = Matrix::Identity(2, 2);
+            filter(0, 0) = a;
+            sim.ApplyOperator(Gates::SingleQubitGate<>(filter), control);
+            Close(sim.Trace() / (2 * a * a / (1. + a * a)), 1., "Rotated postselection lost trace");
+            Close(sim.GetProbability(control, false), .5, "Rotated postselection lost population");
+            Close(sim.Purity(), 1., "Rotated postselection lost purity");
+        }
+    Matrix dependent(2, 2);
+    dependent << 1., 1., 1E-18, 1E-18 * (1. + 1E-13);
+    Eigen::VectorXd tail(2);
+    tail << std::sqrt(2.), 1E-31;
+    Require(TensorNetworks::SupportedRank(dependent, tail, 1) == 1, "Balancing restored a dependent noise row");
+    Matrix mixed = Matrix::Zero(4, 4);
+    mixed.topLeftCorner(2, 2).setOnes();
+    mixed(1, 1) += std::ldexp(1., -50);
+    mixed(2, 2) = 1E-20;
+    Eigen::VectorXd spectrum(4);
+    spectrum << 2., std::ldexp(1., -51), 1E-20, 0.;
+    Require(TensorNetworks::SupportedRank(mixed, spectrum, 1) == 3,
+            "A cancellation direction displaced the weaker independent block");
+    {
+        Simulator sim(2);
+        sim.ApplyGate(Gates::HadamardGate<>(), 0);
+        sim.setLimitBondDimension(1);
+        std::vector<TensorNetworks::TensorCut> cuts;
+        sim.setCutObserver([&](const auto &cut) { cuts.push_back(cut); });
+        sim.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+        Require(cuts.size() == 1 && cuts[0].bond == 0 && cuts[0].numericalRank == 4 && cuts[0].retainedRank == 1,
+                "Missing MPO split diagnostics");
+        Close(cuts[0].discardedWeight, .75, "MPO cut weight");
+        Close(cuts[0].firstOmitted, 1., "MPO first omitted direction");
+        Close(cuts[0].gap, 0., "MPO tied spectrum");
+    }
     for (bool keep : {false, true})
         for (double a : {2E-8, 3E-8})
         {
@@ -1384,11 +1510,30 @@ inline void DisjointCuts()
         }
 }
 
+inline void CheckMeetingPolicy()
+{
+    Simulator sim(6);
+    sim.ApplyGate(Gates::HadamardGate<>(), 4);
+    sim.ApplyGate(Gates::CNOTGate<>(), 5, 4);
+    Require(sim.GetUseBondCostRouting(), "The MPO default routing cost model changed");
+    sim.SetUseBondCostRouting(false);
+    auto smallest = sim.Clone();
+    Require(!smallest->GetUseBondCostRouting(), "A MPO clone lost the routing policy");
+    smallest->ApplyGate(Gates::CNOTGate<>(), 0, 5);
+    Require(smallest->getQubitsMap()[5] == 1, "The leftmost minimum bond was skipped");
+    sim.SetMeetingPositionCallback([](const auto &) { return 2; });
+    sim.ApplyGate(Gates::CNOTGate<>(), 0, 5);
+    Require(sim.getQubitsMap()[5] == 3, "The MPO routing policy overrode the callback");
+    Close(smallest->getUnnormalizedDensityMatrix(), sim.getUnnormalizedDensityMatrix(),
+          "Changing the MPO route altered the exact logical state");
+}
+
 inline bool Run()
 {
     std::cout << "\nMPO regression tests (sampling seeds 0x4D504F01 to 0x4D504F04)" << std::endl;
     const std::pair<const char *, void (*)()> tests[] = {
         {"weak operator directions", WeakOperatorDirections},
+        {"meeting-position policy", CheckMeetingPolicy},
         {"repeated normalized filters", RepeatedNormalizedFilters},
         {"exact projected support", ProjectedSupport},
         {"scaled operator range", ScaledOperatorRange},
@@ -1404,6 +1549,7 @@ inline bool Run()
         {"local environments and tensor queries", LocalEnvironmentsAndQueries},
         {"stable raw Hermiticity", StableHermiticity},
         {"sampling cache and saved-state cloning", SamplingCacheAndSavedStates},
+        {"sparse noncollapsing sampling", SparseSampling},
         {"scaled trace boundaries and mapped collapse", TraceBoundariesAndCollapse},
         {"transactional routing notifications", TransactionalNotifications},
         {"patch exception recovery", PatchExceptionRecovery},

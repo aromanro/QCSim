@@ -76,6 +76,51 @@ inline void Prepare(Simulator &simulator)
             simulator.ApplyGate(Gate(Unitary(4, 73 + layer * 11 + site)), site, site + 1);
 }
 
+inline void CheckOptimizedCuts()
+{
+    // Mirroring the single excitation exchanges the better sweep direction.
+    for (bool mirror : {false, true})
+    {
+        Vector v = Vector::Zero(8);
+        v[0] = 1.;
+        v[1] = -std::sqrt(mirror ? .35 : .40);
+        v[2] = -.5;
+        v[4] = -std::sqrt(mirror ? .40 : .35);
+        const Matrix gate = Matrix::Identity(8, 8) - v * v.adjoint();
+        TensorNetworks::MPSSimulator sim(3);
+        sim.setLimitBondDimension(1);
+        Require(!sim.getOptimizeThreeQubitCuts(), "MPS three-site default sweep changed");
+        sim.setOptimizeThreeQubitCuts(true);
+        auto best = sim.Clone();
+        sim.setOptimizeThreeQubitCuts(false);
+        sim.ApplyGate(Gate(gate, 0, 1, 2));
+        best->ApplyGate(Gate(gate, 0, 1, 2));
+        Close(sim.getBasisStateProbability(1), 1., "MPS historical right-first sweep changed");
+        Close(best->getBasisStateProbability(mirror ? 4 : 1), 1., "MPS selected the lower-mass sweep");
+    }
+
+    // Both exterior dimensions exceed one. Check against two independent
+    // dense projections and vary the cut order across successive updates.
+    for (const int cap : {1, 2, 3})
+    {
+        Simulator sim(6);
+        Prepare(sim);
+        sim.setOptimizeThreeQubitCuts(true);
+        sim.setLimitBondDimension(cap);
+        Vector ref = sim.getRegisterStorage();
+        for (const int first : {1, 2, 0, 3, 1})
+        {
+            const Matrix gate = Unitary(8, 710 + first);
+            const Vector exact = ApplyDense(ref, gate, {first, first + 2, first + 1});
+            const Vector right = Truncate(Truncate(exact, first + 1, cap, 0., true), first, cap, 0., true);
+            const Vector left = Truncate(Truncate(exact, first, cap, 0., true), first + 1, cap, 0., true);
+            ref = std::norm(exact.dot(left)) > std::norm(exact.dot(right)) + 1E-12 ? left : right;
+            sim.ApplyGate(Gate(gate, first, first + 2, first + 1));
+            Close(sim.getRegisterStorage(), ref, "MPS best sweep disagrees with dense sequential projections");
+        }
+    }
+}
+
 inline void CheckThresholdTies()
 {
     // Both Bell singular values come from the same Hadamard coefficient.
@@ -479,6 +524,7 @@ inline bool Run()
         CheckThresholdTies();
         CheckTruncation();
         CheckCanonicalWeights();
+        CheckOptimizedCuts();
         CheckExtremeFilters();
         CheckRoutingAfterReads();
         CheckRejectedFilterRollback();

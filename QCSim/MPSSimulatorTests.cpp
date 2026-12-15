@@ -2264,7 +2264,9 @@ static bool KrausGaugeModeRegressionTestMPS()
                 Close(chain.ExpectationValues({"IZIII"})[0], 1., "Wrong expectation after a numerical MPS cut");
                 Require(!chain.InGaugeMode(), "Roundoff alone made ordinary MPS reads build dense environments");
             }
-            const double p = std::norm(chain.getRegisterStorage()[6]);
+            // A supported row can retain both outputs of the controlled
+            // rotation. Sum the full marginal, including the rotated branch.
+            const double p = probabilityOfOne(chain.getRegisterStorage(), site);
             Require(p > 0. && std::abs(chain.GetProbability(site, false) / p - 1.) < 1E-12,
                     "A numerical rank cut left the wrong Gram on a weak MPS branch");
             Require(std::abs(chain.LocalDensityMatrix(site)(1, 1).real() / p - 1.) < 1E-12,
@@ -2291,7 +2293,7 @@ static bool KrausGaugeModeRegressionTestMPS()
             mps.ApplyGate(Gate(turn(1E-15), 1));
             mps.ApplyGate(Gate(cnot, 2, 1));
             mps.ApplyGate(Gate(controlled, 3, 2));
-            const double p = std::norm(mps.getRegisterStorage()[6]);
+            const double p = probabilityOfOne(mps.getRegisterStorage(), 1);
             mps.SaveState();
 
             // Read across the same bond in both directions. Each exterior split below changes
@@ -2377,17 +2379,24 @@ static bool KrausGaugeModeRegressionTestMPS()
             retained.ApplyKrausOperator({one}, .5, 2);
             Close(retained.getRegisterStorage()[7], 1., "Postselection lost a disjoint weak branch");
 
-            // Mix the control's output basis. The two rows now have two
-            // entries each, with disjoint column support. This exercises
-            // the numerical floor while keeping the removed branch exactly
-            // zero in the retained right singular vector.
+            // Mix the control's output basis. The rows have disjoint column
+            // support even though each now has two entries. Their relative
+            // scale alone must not remove the independently resolved row.
             Matrix mixed = cnot;
             mixed.topRows(2) = (cnot.topRows(2) + cnot.bottomRows(2)) / std::sqrt(2.);
             mixed.bottomRows(2) = (cnot.topRows(2) - cnot.bottomRows(2)) / std::sqrt(2.);
+            Impl supported = chain;
+            supported.ApplyGate(Gate(mixed, 0, 1));
+            Require(supported.getBondDimension(0) == 2 &&
+                        std::abs(supported.LocalDensityMatrix(2)(1, 1).real() / 1E-32 - 1.) < 1E-12,
+                    "A mixed disjoint MPS direction was lost");
+            supported.ApplyKrausOperator({one}, .5, 2);
+            Close(supported.GetProbability(2, false), 1., "Postselection lost a mixed disjoint MPS branch");
+            chain.setLimitBondDimension(1);
             chain.ApplyGate(Gate(mixed, 0, 1));
-            Require(chain.getBondDimension(0) == 1, "Expected a numerical MPS rank cut");
+            Require(chain.getBondDimension(0) == 1, "Expected a requested MPS rank cut");
             Require(chain.LocalDensityMatrix(2)(1, 1) == Complex{},
-                    "A numerical rank cut left the wrong left Gram on a removed MPS branch");
+                    "A requested rank cut left the wrong left Gram on a removed MPS branch");
             Throws<std::domain_error>([&] { chain.ApplyKrausOperator({one}, .5, 2); },
                                       "A stale left MPS Gram gave a removed branch positive weight");
             Close(chain.getRegisterStorage().squaredNorm(), 1., "A refused projection changed the MPS norm");

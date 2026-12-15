@@ -276,10 +276,31 @@ compress oversized bonds. MPS `ReCanonicalize()` still applies the current limit
 Both concrete simulators support `setKeepNonzeroSingularValues(true)`. Enable it
 **before** preparing weak branches that a later filter may amplify. This retains
 positive computed singular values up to structural and explicit user limits.
-The default numerical rank policy is cheaper when the solver produces many
-roundoff directions. It also retains weak values when each nonzero entry of the
-split matrix has its own row and column. Neither policy can recover information
-already discarded.
+The default numerical rank policy filters roundoff. If the solver would discard
+a positive direction and the matrix has very weak rows or columns, a rank test
+on a separately equilibrated matrix checks for independent directions. If it
+finds additional rank, the positive tail is kept up to structural and user
+limits. This can grow the bond when roundoff precedes the weak direction.
+The singular vectors and compression weights still come from the original split.
+Neither policy can recover information already discarded.
+
+The following settings are available on the concrete MPS simulator.
+
+- `SetEnvironmentCacheBytes(bytes)` bounds retained exterior Gram matrices.
+  Zero streams them on demand. The default has no explicit limit.
+  `GetEnvironmentCacheUsageBytes()` excludes state tensors and temporary
+  workspaces. When a Gram matrix loses a weak direction, a QR factorization
+  of the amplitudes can recover it without squaring its condition number.
+- `setOptimizeThreeQubitCuts(true)` compares the retained mass of sequential
+  three-site splits in both directions. It preserves the original choice
+  on ties. The additional decompositions can help with tight bond caps.
+- `setStageIndependentGates(true)` lets OpenMP builds prepare eligible
+  disjoint adjacent pairs in parallel in `ApplyGates`. The gates commit in
+  order. A cut invalidating later work forces recomputation. Serial operation
+  is the default and is generally cheaper at small bonds.
+- `ApplyKrausOperatorSeeded` draws a trajectory from the measurement generator.
+  A rejected operation leaves the draw available. `CloneWithRandomState()`
+  copies that stream. The ordinary `Clone()` starts an independent one.
 
 MPO marginals, normalized local filters, batches of Pauli observables and sampling
 reuse scaled trace boundaries. These occupy space proportional to the sum of bond
@@ -288,6 +309,24 @@ even when it changes the operator Schmidt spectrum. A full `MeasureQubits` call
 leaves a bond-one product projector in the existing logical placement.
 An approximate MPO can have negative populations even after trace restoration
 and Hermitization. Check the accuracy at a larger bond cap if this occurs.
+
+For repeated noncollapsing MPO samples of sparse subsets, enable
+`setSparseSampling(true)` to trace gaps and reuse shared prefixes. This
+consumes one draw per distinct requested site in physical order. The default
+preserves the original seeded sequence through the last requested site.
+
+Both concrete simulators use the local bond-cost estimate by default.
+With optimal meeting positions enabled, `SetUseBondCostRouting(false)`
+selects the leftmost smallest intervening bond. An explicit meeting-position
+callback keeps priority. A different route can change lossy results.
+
+Both concrete simulators accept `setCutObserver(callback)`. The callback
+takes a `const QC::TensorNetworks::TensorCut &` for two-site SVD decisions,
+including routing steps. It reports the physical bond, matrix shape, numerical
+and retained ranks, discarded squared fraction, first omitted singular value
+and gap. The last two values are relative to the largest singular value.
+These are local decisions. A later operation can still roll back a route.
+The callback must not reenter the simulator. Pass `{}` to disable it.
 
 If routing or contraction fails during a non-unitary three-site MPS operation, the
 tensors, cached environments, and logical qubit mapping are restored. Routing

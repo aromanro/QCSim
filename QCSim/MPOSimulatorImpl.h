@@ -4,6 +4,7 @@
 #include "StructuredGateOperations.h"
 #include "TableTrain.h"
 #include "TensorBondSVD.h"
+#include "TensorCut.h"
 #include "ThreeSiteTensor.h"
 
 #include <iostream>
@@ -28,6 +29,11 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
 {
   public:
     friend class MPOSimulator;
+
+    void setCutObserver(TensorCutObserver observer)
+    {
+        cutObserver = std::move(observer);
+    }
 
     // The usual relative numerical rank filter also removes the small diagonal of
     // a weakly entangled projector before a later filter can select it. Retaining
@@ -1821,6 +1827,8 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         }
         else if (truncated)
             InvalidateCanonicalForm(qubit1, qubit1);
+        if (cutObserver && applyUserCompression)
+            ReportTensorCut(cutObserver, qubit1, svdMatrix.rows(), svdMatrix.cols(), Svalues, numericalRank, sz);
         return truncated;
     }
 
@@ -2137,6 +2145,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
     constexpr static double krausCompletenessTolerance = 1E-10;
     Eigen::JacobiSVD<MatrixClass, Eigen::DecompositionOptions::ComputeThinV> jacobiSVD;
     bool keepNonzeroSingularValues = false;
+    TensorCutObserver cutObserver;
     bool applyingPostTruncationPatches = false;
     // Set while a normalized operator is applied: a truncation is then only recorded, see ApplyPostTruncationPatches.
     bool deferPostTruncationPatches = false;

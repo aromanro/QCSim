@@ -123,6 +123,145 @@ inline void CheckWeakSuffix()
     }
 }
 
+inline void CheckEnvironmentBudget()
+{
+    using TensorNetworks::MPSSimulator;
+    MPSSimulator reference(10);
+    reference.setLimitBondDimension(4);
+    for (int layer = 0; layer < 6; ++layer)
+        for (int q = layer % 2; q + 1 < 10; q += 2)
+            reference.ApplyGate(Gate(Unitary(4, 800 + layer * 10 + q), q, q + 1));
+    Matrix filter = Matrix::Identity(2, 2);
+    filter(1, 1) = .4;
+    reference.ApplyKrausOperator({filter}, .5, 6);
+    for (const size_t bytes : {0, 1024, 8192})
+    {
+        auto limited = reference.Clone();
+        auto full = reference.Clone();
+        limited->SetEnvironmentCacheBytes(bytes);
+        const auto check = [&]() {
+            for (const int q : {0, 9, 2, 7, 4, 6, 3})
+                Close(limited->LocalDensityMatrix(q), full->LocalDensityMatrix(q), "MPS checkpoint density mismatch");
+            Require(limited->GetEnvironmentCacheUsageBytes() <= bytes, "MPS environment budget exceeded");
+            if (bytes)
+                Require(limited->GetEnvironmentCacheUsageBytes() > 0, "MPS retained no available checkpoints");
+            Close(limited->ExpectationValues({"IIYXIZIIII"})[0], full->ExpectationValues({"IIYXIZIIII"})[0],
+                  "MPS checkpoint Pauli mismatch");
+        };
+        check();
+        for (auto *sim : {limited.get(), full.get()})
+        {
+            sim->ApplyGate(Gate(Unitary(4, 987), 4, 5));
+            sim->ApplyKrausOperator({filter}, .5, 1);
+            sim->ApplyGate(Gate(Unitary(8, 999), 2, 3, 4));
+            sim->SetSeed(75);
+        }
+        check();
+        Require(limited->SampleCounts({7, 0, 2, 7, 9}, 48) == full->SampleCounts({7, 0, 2, 7, 9}, 48),
+                "MPS checkpoint sample mismatch");
+        auto copy = limited->Clone();
+        Require(copy->GetEnvironmentCacheBytes() == bytes && copy->GetEnvironmentCacheUsageBytes() <= bytes,
+                "MPS clone changed its environment budget");
+        copy->SetSeed(85);
+        full->SetSeed(85);
+        const std::set<Eigen::Index> all{0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+        Require(copy->MeasureQubits(all) == full->MeasureQubits(all), "MPS checkpoint collapse changed a draw");
+        Close(copy->getRegisterStorage(), full->getRegisterStorage(), "MPS checkpoint collapse changed phase");
+    }
+}
+
+inline void CheckDependentExteriors()
+{
+    // Columns (1,0) and (1,d) have a double-precision Gram of all ones.
+    // The branch (-1,1) therefore has zero quadratic form but true mass d².
+    constexpr double d = 1E-10;
+    for (bool prefix : {true, false})
+    {
+        Simulator sim(2);
+        auto state = std::static_pointer_cast<TensorNetworks::MPSSimulatorBaseState>(sim.getState());
+        state->persistentGauge = true;
+        state->lambdas[0] = Simulator::LambdaType::Ones(2);
+        auto &a = state->gammas[0], &b = state->gammas[1];
+        a.resize(1, 2, 2);
+        b.resize(2, 2, 1);
+        a.setZero();
+        b.setZero();
+        a(0, 0, 0) = b(0, 0, 0) = 1.;
+        if (prefix)
+        {
+            a(0, 0, 1) = 1.;
+            a(0, 1, 1) = d;
+            b(0, 1, 0) = -1.;
+            b(1, 1, 0) = 1.;
+        }
+        else
+        {
+            b(1, 0, 0) = 1.;
+            b(1, 1, 0) = d;
+            a(0, 1, 0) = -1.;
+            a(0, 1, 1) = 1.;
+        }
+        sim.setState(state);
+        const int q = prefix ? 1 : 0;
+        Require(std::abs(sim.GetProbability(q, false) / (d * d) - 1.) < 1E-12,
+                "MPS lost a dependent exterior direction in the Gram");
+        Require(std::abs(sim.LocalDensityMatrix(q)(1, 1).real() / (d * d) - 1.) < 1E-12,
+                "MPS amplitude QR did not recover the local density");
+    }
+}
+
+inline void CheckTrajectoryReplay()
+{
+    TensorNetworks::MPSSimulator sim(5);
+    sim.SetSeed(73);
+    for (int q = 0; q < 5; ++q)
+        sim.ApplyGate(Gates::HadamardGate<>(), q);
+    (void)sim.MeasureNoCollapse();
+    auto replay = sim.CloneWithRandomState();
+    const Matrix id = Matrix::Identity(2, 2);
+    Throws<std::domain_error>([&] { sim.ApplyKrausOperatorSeeded({Matrix::Zero(2, 2)}, 2); },
+                              "A seeded MPS trajectory accepted a zero operator");
+    const std::vector<Matrix> one{id, Pauli('Z')};
+    const std::vector<Matrix> pair{Matrix::Identity(4, 4), Gates::CNOTGate<>().getRawOperatorMatrix()};
+    for (int step = 0; step < 7; ++step)
+    {
+        Require(sim.ApplyKrausOperatorSeeded(one, 2) == replay->ApplyKrausOperatorSeeded(one, 2),
+                "A seeded one-site MPS trajectory changed the draw");
+        Require(sim.ApplyKrausOperatorSeeded(pair, 0, 4) == replay->ApplyKrausOperatorSeeded(pair, 0, 4),
+                "A seeded pair trajectory changed the draw");
+    }
+    Close(sim.getRegisterStorage(), replay->getRegisterStorage(), "MPS trajectory replay changed the state");
+    Require(sim.MeasureNoCollapse() == replay->MeasureNoCollapse(), "MPS trajectory replay changed the next draw");
+    for (int other : {1, 4})
+        for (bool fail : {false, true})
+        {
+            TensorNetworks::MPSSimulator observed(5);
+            observed.SetSeed(19);
+            for (int q = 0; q < 5; ++q)
+                observed.ApplyGate(Gates::HadamardGate<>(), q);
+            auto reference = observed.CloneWithRandomState();
+            reference->ApplyKrausOperatorSeeded(pair, 0, other);
+            int calls = 0;
+            observed.SetBondDimensionSummaryCallback([&](auto) {
+                ++calls;
+                (void)observed.MeasureNoCollapse();
+                if (fail)
+                    throw std::logic_error("Observer failed after commit");
+            });
+            const auto update = [&] { observed.ApplyKrausOperatorSeeded(pair, 0, other); };
+            if (fail)
+                Throws<std::logic_error>(update, "Seeded pair swallowed a postcommit exception");
+            else
+                update();
+            Require(calls > 0, "Missing postcommit pair notification");
+            for (int i = 0; i < calls; ++i)
+                (void)reference->MeasureNoCollapse();
+            for (int i = 0; i < 4; ++i)
+                Require(observed.MeasureNoCollapse() == reference->MeasureNoCollapse(),
+                        "A seeded trajectory discarded its observer's draws");
+        }
+}
+
 inline bool Run()
 {
     try
@@ -130,6 +269,9 @@ inline bool Run()
         CheckCheckpointProjection();
         CheckMappedFullCollapse();
         CheckWeakSuffix();
+        CheckEnvironmentBudget();
+        CheckDependentExteriors();
+        CheckTrajectoryReplay();
         Simulator chain(8);
         chain.SetMultithreading(false);
         for (int q = 0; q < 7; ++q)

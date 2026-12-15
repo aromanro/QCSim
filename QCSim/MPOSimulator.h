@@ -165,6 +165,11 @@ class MPOSimulator : public MPOSimulatorInterface,
         return impl.getTruncationMode();
     }
 
+    void setCutObserver(TensorCutObserver observer)
+    {
+        impl.setCutObserver(std::move(observer));
+    }
+
     // Opt in before evolution to retain weak computed directions. Explicit compression limits still apply.
     void setKeepNonzeroSingularValues(bool enable)
     {
@@ -535,19 +540,28 @@ class MPOSimulator : public MPOSimulatorInterface,
         return res;
     }
 
+    // Sparse noncollapsing sampling draws once per distinct requested qubit,
+    // in physical order. This changes seeded results for subsets with gaps.
+    // The default keeps the original draw sequence through the last site.
+    void setSparseSampling(bool enable)
+    {
+        impl.setSparseSampling(enable);
+    }
+
+    bool getSparseSampling() const
+    {
+        return impl.getSparseSampling();
+    }
+
     // Joint noncollapsing shots. Bit i represents logical qubits[i], including repeated indices.
     std::unordered_map<size_t, size_t> SampleCounts(const std::vector<size_t> &qubits, size_t shots)
     {
-        return TensorSampleCounts<size_t>(qubitsMap, qubits, shots, [&](size_t sites, const auto &emit) {
-            impl.ForEachSampleUpTo(sites, shots, emit);
-        });
+        return SampleCountsImpl<size_t>(qubits, shots);
     }
 
     std::unordered_map<std::vector<bool>, size_t> SampleCountsMany(const std::vector<size_t> &qubits, size_t shots)
     {
-        return TensorSampleCounts<std::vector<bool>>(qubitsMap, qubits, shots, [&](size_t sites, const auto &emit) {
-            impl.ForEachSampleUpTo(sites, shots, emit);
-        });
+        return SampleCountsImpl<std::vector<bool>>(qubits, shots);
     }
 
     std::unordered_map<IndexType, bool> MeasureNoCollapse() override
@@ -936,6 +950,8 @@ class MPOSimulator : public MPOSimulatorInterface,
         sim->impl.singularValueThreshold = impl.singularValueThreshold;
         sim->impl.truncationMode = impl.truncationMode;
         sim->impl.setKeepNonzeroSingularValues(impl.getKeepNonzeroSingularValues());
+        sim->impl.setCutObserver(impl.cutObserver);
+        sim->impl.setSparseSampling(impl.getSparseSampling());
         sim->impl.krausCompletenessCheck = impl.krausCompletenessCheck;
         sim->impl.restoreTraceAfterTruncation = impl.restoreTraceAfterTruncation;
         sim->impl.hermitizeAfterTruncation = impl.hermitizeAfterTruncation;
@@ -947,6 +963,7 @@ class MPOSimulator : public MPOSimulatorInterface,
         sim->savedCanonicalMetadata = savedCanonicalMetadata;
 
         sim->useOptimalMeetingPosition = useOptimalMeetingPosition;
+        sim->useBondCostRouting = useBondCostRouting;
         sim->meetingPositionCallback = meetingPositionCallback;
         sim->bondDimensionCallback = bondDimensionCallback;
         sim->bondDimensionSummaryCallback = bondDimensionSummaryCallback;
@@ -996,6 +1013,18 @@ class MPOSimulator : public MPOSimulatorInterface,
         useOptimalMeetingPosition = enable;
     }
 
+    // Choose the smallest intervening bond when the cost model is off.
+    // An explicit meeting-position callback still has priority.
+    void SetUseBondCostRouting(bool enable)
+    {
+        useBondCostRouting = enable;
+    }
+
+    bool GetUseBondCostRouting() const
+    {
+        return useBondCostRouting;
+    }
+
     // Set a callback for external lookahead-based meeting position.
     // When set, this takes priority over both the heuristic and the
     // local optimizer. Pass nullptr to clear.
@@ -1015,6 +1044,35 @@ class MPOSimulator : public MPOSimulatorInterface,
     }
 
   private:
+    template <class Key>
+    std::unordered_map<Key, size_t> SampleCountsImpl(const std::vector<size_t> &qubits, size_t shots)
+    {
+        // TensorSampleCounts validates the logical indices before invoking the
+        // callback and packs in caller order, including repeated positions.
+        return TensorSampleCounts<Key>(qubitsMap, qubits, shots, [&](size_t sites, const auto &emit) {
+            std::vector<size_t> selected;
+            if (getSparseSampling())
+            {
+                selected.reserve(qubits.size());
+                for (size_t q : qubits)
+                    selected.push_back(static_cast<size_t>(qubitsMap[q]));
+                std::sort(selected.begin(), selected.end());
+                selected.erase(std::unique(selected.begin(), selected.end()), selected.end());
+                if (selected.size() == sites)
+                    selected.clear();
+            }
+            const bool sparse = !selected.empty();
+            std::vector<unsigned char> expanded(sparse ? sites : 0);
+            impl.ForEachSample(sparse ? selected.size() : sites, shots, sparse ? selected.data() : nullptr,
+                               [&](const auto &bits) {
+                                   if (sparse)
+                                       for (size_t i = 0; i < selected.size(); ++i)
+                                           expanded[selected[i]] = bits[i];
+                                   emit(sparse ? expanded : bits);
+                               });
+        });
+    }
+
     std::complex<double> OverlapWithPhysicalChain(const MPOSimulatorInterface &physical) const override
     {
         return HilbertSchmidtOverlap(physical);
@@ -1595,6 +1653,14 @@ class MPOSimulator : public MPOSimulatorInterface,
         const IndexType span = realq2 - realq1;
         if (span <= 1)
             return realq1;
+        if (!useBondCostRouting)
+        {
+            IndexType best = realq1;
+            for (IndexType i = realq1 + 1; i < realq2; ++i)
+                if (impl.getBondDimension(i) < impl.getBondDimension(best))
+                    best = i;
+            return best;
+        }
 
         const IndexType nrQubits = static_cast<IndexType>(qubitsMap.size());
         constexpr IndexType kMaxStackSpan = 128;
@@ -1683,6 +1749,7 @@ class MPOSimulator : public MPOSimulatorInterface,
     QC::Gates::SwapGate<MatrixClass> swapGate;
 
     bool useOptimalMeetingPosition = true;
+    bool useBondCostRouting = true;
 
     MeetingPositionCallback meetingPositionCallback;
     BondDimensionCallback bondDimensionCallback;
