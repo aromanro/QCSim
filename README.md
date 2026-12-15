@@ -265,14 +265,29 @@ materializes 2^N complex doubles in logical order and rejects N >= 32.
 through the last requested physical site, so moving a frequently sampled subset
 toward the beginning can shorten each draw.
 
-`MeasureQubits` visits sites in physical order. Full readout of an exact
-canonical chain can propagate a single row of amplitudes and keep the phase
-of the measured string without any bond decompositions. Partial readout
-propagates each projection to the next requested site and finishes the sweep
-at the last measurement. A threshold applies to the splits the batch performs.
-Once a split discards Schmidt values, subsequent measurements use both
-environments. With compression enabled, separate `MeasureQubit` calls can
-make additional intermediate cuts and give different conditional probabilities.
+`MeasureQubits` visits sites in physical order. A full MPS readout propagates a
+row of amplitudes, weighting both outcomes by the remaining chain's Gram matrix
+when necessary, and retains the phase of the selected string. Partial readout
+preserves the conditional state even if the user lowered the cap or set a cutoff
+after preparation. Saving a checkpoint leaves the live tensors and gauge intact.
+Use `MPSSimulator::RepairGauge()` to restore the gauge alone, or `Trim()` to
+compress oversized bonds. MPS `ReCanonicalize()` still applies the current limits.
+
+Both concrete simulators support `setKeepNonzeroSingularValues(true)`. Enable it
+**before** preparing weak branches that a later filter may amplify. This retains
+positive computed singular values up to structural and explicit user limits.
+The default numerical rank policy is cheaper when the solver produces many
+roundoff directions. It also retains weak values when each nonzero entry of the
+split matrix has its own row and column. Neither policy can recover information
+already discarded.
+
+MPO marginals, normalized local filters, batches of Pauli observables and sampling
+reuse scaled trace boundaries. These occupy space proportional to the sum of bond
+dimensions. A verified trace-preserving local channel can keep these boundaries
+even when it changes the operator Schmidt spectrum. A full `MeasureQubits` call
+leaves a bond-one product projector in the existing logical placement.
+An approximate MPO can have negative populations even after trace restoration
+and Hermitization. Check the accuracy at a larger bond cap if this occurs.
 
 If routing or contraction fails during a non-unitary three-site MPS operation, the
 tensors, cached environments, and logical qubit mapping are restored. Routing
@@ -508,8 +523,9 @@ of the gate take those matrices, which multiplies their bonds by the rank (by it
 square on MPO, where the operator acts on both sides), and one sweep cuts the bonds
 again with the configured limits. The cost therefore follows the rank, not the number
 of qubits; tables above rank 64 (MPS) or 16 (MPO) are rejected before anything
-changes. Ranks are numerical ranks: a singular value is dropped when it is below the
-rounding of the table itself. MPS requires a unitary diagonal there; MPO applies
+changes. Exactly idle table inputs are removed first. Up to three active positions
+retain all positive values. Wider tables use a relative floor of four machine
+epsilons independent of the unfolding width. MPS requires a unitary diagonal there; MPO applies
 `O rho O^dagger` for any. When a gate is known as a few two-qubit gates on
 neighbouring qubits, applying those is cheaper (measured about 2 times on 12 qubits);
 the chain operator is for tables that are only known as tables, and for qubits far

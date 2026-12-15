@@ -29,10 +29,8 @@ namespace TensorNetworks
 // cos(theta/2) 1 - i sin(theta/2) P, takes the cosines and the sines as the two values of one
 // more index, sitting at its target. Sites between the qubits of the gate pass the bond on.
 //
-// The ranks are found with singular value decompositions. A singular value is taken as zero
-// when it does not exceed the larger dimension of its matrix times the machine epsilon times
-// the largest one, the usual numerical rank: what is left out is of the size of the rounding
-// of the table itself.
+// Remove exactly idle inputs before decomposition. The relative rounding floor for the
+// remaining singular values is independent of the width of the unfolded table.
 struct ChainOperator
 {
     using Matrix = Eigen::MatrixXcd;
@@ -62,11 +60,11 @@ inline std::vector<std::array<Eigen::MatrixXcd, 2>> DecomposeTable(std::vector<s
     std::vector<std::complex<double>>().swap(table);
     for (size_t position = 0; position + 1 < positions; ++position)
     {
-        const Eigen::JacobiSVD<Matrix, Eigen::ComputeThinU | Eigen::ComputeThinV> svd(rest);
+        const Eigen::JacobiSVD<Matrix, Eigen::ComputeThinU> svd(rest);
         const auto &values = svd.singularValues();
-        const double floor = values.size() ? values[0] * double(std::max(rest.rows(), rest.cols())) *
-                                                 std::numeric_limits<double>::epsilon()
-                                           : 0.;
+        // At most three active positions need rank at most two, even with
+        // every computed nonzero direction. Keep their tiny couplings too.
+        const double floor = positions <= 3 ? 0. : values[0] * (4. * std::numeric_limits<double>::epsilon());
         Eigen::Index kept = 0;
         while (kept < values.size() && values[kept] > floor)
             ++kept;
@@ -81,8 +79,9 @@ inline std::vector<std::array<Eigen::MatrixXcd, 2>> DecomposeTable(std::vector<s
             for (Eigen::Index a = 0; a < rank; ++a)
                 cores[position][bit].row(a) = svd.matrixU().row(2 * a + bit).head(kept);
         }
-        // (singular values) (V^dagger): kept x cols, then the next bit moves from the columns to the rows.
-        const Matrix carried = values.head(kept).asDiagonal() * svd.matrixV().leftCols(kept).adjoint();
+        // Project the original columns, preserving repeated entries exactly and avoiding
+        // the large right singular vectors. Move the next bit from columns to rows.
+        const Matrix carried = svd.matrixU().leftCols(kept).adjoint() * rest;
         const Eigen::Index half = cols / 2;
         Matrix next(2 * kept, half);
         for (Eigen::Index b = 0; b < kept; ++b)
@@ -114,8 +113,8 @@ ChainOperator MakeChainOperator(const Gates::StructuredGate &gate, const SiteOf 
     const bool multiplexed = gate.kind == Kind::MultiplexedRotation;
     // A Z multiplexer is the diagonal with exp(-+ i theta / 2) on the two values of its target.
     const bool channel = multiplexed && gate.axis != Gates::RotationAxis::Z;
-    const size_t tableBits = gate.qubits.size() + (multiplexed ? 1 : 0);
-    if (tableBits < 2 || tableBits >= std::numeric_limits<size_t>::digits)
+    const size_t inputs = gate.qubits.size() + (multiplexed ? 1 : 0);
+    if (inputs < 2 || inputs >= std::numeric_limits<size_t>::digits)
         throw std::invalid_argument("A chain operator needs a table on two or more qubits");
     // (site, table bit); the last table bit of a multiplexer is its target.
     std::vector<std::pair<Eigen::Index, unsigned>> positions;
@@ -129,18 +128,36 @@ ChainOperator MakeChainOperator(const Gates::StructuredGate &gate, const SiteOf 
         if (positions[p].first == positions[p - 1].first)
             throw std::invalid_argument("Gate qubits must sit at distinct sites");
 
-    const size_t entries = size_t{1} << tableBits, selectors = size_t{1} << gate.qubits.size();
-    std::vector<std::array<double, 2>> rotation;
+    // Keep the original table bit numbers, even when the chain order is a
+    // permutation of the argument order. Test paired entries for exact equality.
+    const size_t selectors = size_t{1} << gate.qubits.size();
+    const auto idle = [&](const auto &position) {
+        const size_t stride = size_t{1} << position.second;
+        if (stride == selectors)
+            return false; // rotation target
+        for (size_t base = 0; base < selectors; base += 2 * stride)
+            for (size_t i = base; i < base + stride; ++i)
+                if (multiplexed ? gate.angles[i] != gate.angles[i + stride]
+                                : gate.diagonal[i] != gate.diagonal[i + stride])
+                    return false;
+        return true;
+    };
+    const auto first = positions.front();
+    positions.erase(std::remove_if(positions.begin(), positions.end(), idle), positions.end());
+    if (positions.empty())
+        positions.push_back(first); // a constant diagonal still carries its phase or scale
+    const size_t tableBits = positions.size(), entries = size_t{1} << tableBits;
+    size_t targetMask = 0;
     if (multiplexed)
-    {
-        rotation.resize(selectors);
-        for (size_t s = 0; s < selectors; ++s)
-            QC::detail::RotationHalfAngleCosSin(gate.angles[s], rotation[s][0], rotation[s][1]);
-    }
+        for (size_t p = 0; p < tableBits; ++p)
+            if (positions[p].second == gate.qubits.size())
+                targetMask = size_t{1} << (tableBits - 1 - p);
     // The table in the order of the chain: position 0 in the highest bit of the index.
     std::vector<Complex> ordered(entries);
     for (size_t index = 0; index < entries; ++index)
     {
+        if (index & targetMask)
+            continue; // both target values are filled from one angle
         size_t source = 0;
         for (size_t p = 0; p < tableBits; ++p)
             source |= ((index >> (tableBits - 1 - p)) & 1) << positions[p].second;
@@ -148,13 +165,10 @@ ChainOperator MakeChainOperator(const Gates::StructuredGate &gate, const SiteOf 
             ordered[index] = gate.diagonal[source];
         else
         {
-            const size_t selector = source & (selectors - 1);
-            const bool second = (source >> gate.qubits.size()) & 1;
-            if (channel)
-                ordered[index] = rotation[selector][second ? 1 : 0];
-            else
-                ordered[index] =
-                    Complex(rotation[selector][0], second ? rotation[selector][1] : -rotation[selector][1]);
+            double c, s;
+            QC::detail::RotationHalfAngleCosSin(gate.angles[source], c, s);
+            ordered[index] = channel ? Complex(c) : Complex(c, -s);
+            ordered[index | targetMask] = channel ? Complex(s) : Complex(c, s);
         }
     }
     const auto cores = TableTrainDetail::DecomposeTable(std::move(ordered), tableBits, rankLimit);

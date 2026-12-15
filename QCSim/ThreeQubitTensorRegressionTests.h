@@ -1169,6 +1169,73 @@ template <bool MPO> void Check()
     }
 }
 
+// A phase of 1e-13 is resolvable even though it lies below the old
+// width-dependent cutoff on the first 2 x 2048 unfolding.
+template <class Simulator> void CheckWeakTable()
+{
+    constexpr size_t width = 12;
+    std::vector<size_t> qubits(width);
+    for (size_t q = 0; q < width; ++q)
+        qubits[q] = width - 1 - q;
+    for (const size_t active : {2, 3, 12})
+    {
+        const double phase = active == 3 ? 1E-17 : 1E-13;
+        Simulator sim(width);
+        sim.ApplyGate(Gates::HadamardGate<>(), 0);
+        std::vector<Complex> table(size_t{1} << width);
+        for (size_t i = 0; i < table.size(); ++i)
+        {
+            bool odd = false;
+            for (size_t q = 0; q < width; ++q)
+                if (q < active - 1 || q + 1 == width)
+                    odd ^= ((i >> q) & 1) != 0;
+            table[i] = std::polar(1., odd ? -phase : phase);
+        }
+        sim.ApplyDiagonalGate(table, qubits);
+        const auto y = sim.ExpectationValues({"YIIIIIIIIIII"})[0];
+        Require(std::abs(y.real() / -std::sin(2. * phase) - 1.) < .01, "Wide table lost a weak phase");
+    }
+
+    // Eliminating every selector leaves the rotation target, or a scalar
+    // phase for a constant diagonal. Check the compressed table indexing too.
+    Simulator sim(5);
+    sim.ApplyGate(Gates::PauliXGate<>(), 3);
+    std::vector<double> angles(16, 0.);
+    for (size_t i = 0; i < angles.size(); ++i)
+        if (i & 4)
+            angles[i] = .8;
+    sim.ApplyMultiplexedRY(angles, 1, {2, 0, 3, 4});
+    sim.ApplyMultiplexedRY(std::vector<double>(16, -.2), 1, {2, 0, 3, 4});
+    sim.ApplyDiagonalGate(std::vector<Complex>(32, Complex(0., 1.)), {3, 1, 0, 4, 2});
+    Close(sim.GetProbability(1, false), std::pow(std::sin(.3), 2), "Idle table inputs changed an active argument");
+    if constexpr (std::is_same_v<Simulator, TensorNetworks::MPSSimulator>)
+        Close(sim.getBasisStateAmplitude(8), Complex(0., std::cos(.3)), "Constant diagonal lost its phase");
+    else
+    {
+        sim.ApplyDiagonalGate(std::vector<Complex>(32, Complex(0., .25)), {3, 1, 0, 4, 2});
+        Close(sim.Trace(), .0625, "A constant nonunitary diagonal lost its magnitude");
+    }
+}
+
+template <class Simulator> void CheckIsolatedControls()
+{
+    for (bool on : {false, true})
+    {
+        Simulator sim(6);
+        sim.SetInitialQubitsMap({5, 2, 1, 4, 3, 0});
+        const auto mapping = sim.getQubitsMap();
+        if (on)
+            sim.ApplyGate(Gates::PauliXGate<>(), 0);
+        sim.ApplyGate(Gates::CNOTGate<>(), 5, 0);
+        Require(sim.getQubitsMap() == mapping, "Routed an isolated basis control");
+        Close(sim.GetProbability(5, false), on ? 1. : 0., "Wrong target after skipping control routing");
+    }
+    Simulator sim(6);
+    sim.ApplyGate(Gates::RyGate<>(.01), 0);
+    sim.ApplyGate(Gates::CNOTGate<>(), 5, 0);
+    Close(sim.GetProbability(5, false), std::pow(std::sin(.005), 2), "Skipped a coherent control");
+}
+
 inline bool Run(bool mpo)
 {
     try
@@ -1183,6 +1250,8 @@ inline bool Run(bool mpo)
             CheckCompactGates<true, TensorNetworks::MPOSimulatorImpl>();
             CheckWideTables<true, TensorNetworks::MPOSimulator>();
             CheckWideTables<true, TensorNetworks::MPOSimulatorImpl>();
+            CheckWeakTable<TensorNetworks::MPOSimulator>();
+            CheckIsolatedControls<TensorNetworks::MPOSimulator>();
         }
         else
         {
@@ -1192,6 +1261,8 @@ inline bool Run(bool mpo)
             CheckCompactGates<false, TensorNetworks::MPSSimulatorImpl>();
             CheckWideTables<false, TensorNetworks::MPSSimulator>();
             CheckWideTables<false, TensorNetworks::MPSSimulatorImpl>();
+            CheckWeakTable<TensorNetworks::MPSSimulator>();
+            CheckIsolatedControls<TensorNetworks::MPSSimulator>();
         }
         std::cout << "Three-qubit tensor routing, contractions, splits and lifecycle: passed\n";
         return true;

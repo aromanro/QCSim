@@ -38,12 +38,13 @@ namespace TensorNetworks
 // so the gate tensor is contracted with the ket legs and its adjoint (the
 // conjugate gate tensor) is contracted with the bra legs.
 //
-// Compression caveat: without user-requested compression this is an MPO
-// representation of the density matrix that is exact to numerical precision.
-// Only the singular values beyond the SVD's numerical rank (below diagSize * epsilon * sigma_max,
-// not distinguishable from zero in double precision) are dropped. When bond dimension or
-// singular-value truncation is enabled, the simulator becomes an approximate
-// operator-space MPO simulator.
+// The default SVD rank policy drops values below diagSize * epsilon * sigma_max
+// except when each occupied entry has its own row and column.
+// Even without user compression, a later filter can amplify that loss. To keep
+// all positive computed singular values up to the known rank bound, call
+// setKeepNonzeroSingularValues(true) on the concrete simulator before evolution.
+// This can retain roundoff and grow the bonds. Explicit compression limits are
+// applied after rank selection in both modes.
 // The compressed operator is not guaranteed to remain a physical density matrix:
 // trace may drift, Hermiticity may be approximate and positivity is not preserved
 // by ordinary MPO SVD truncation.
@@ -136,8 +137,7 @@ class MPOSimulatorInterface
     virtual void Trim() = 0;
     // Restores the canonical form (right orthonormal B tensors, operator Schmidt values on the bonds)
     // by a non-truncating QR sweep followed by two-site SVDs. Does not apply setLimitBondDimension or
-    // setLimitEntanglement; those remain the job of two-qubit gates and Trim. Only the singular values
-    // beyond the SVD's numerical rank (not distinguishable from zero in double precision) are dropped.
+    // setLimitEntanglement. Only the selected SVD rank policy applies.
     virtual void ReCanonicalize() = 0;
 
     virtual bool setKrausCompletenessCheck(KrausCompletenessCheck mode) = 0;

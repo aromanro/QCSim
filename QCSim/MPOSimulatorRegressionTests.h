@@ -509,6 +509,71 @@ inline void StableHermiticity()
     Close(wide.HermiticityResidual(), std::sqrt(.02), "Zero-trace raw Hermiticity query was normalized");
 }
 
+inline void TraceBoundariesAndCollapse()
+{
+    Simulator sim(6);
+    for (Index q = 0; q < 6; ++q)
+    {
+        sim.ApplyGate(Gates::RyGate<>(.31 + .15 * q), q);
+        if (q)
+            sim.ApplyGate(Gates::CNOTGate<>(), q, q - 1);
+    }
+    const std::vector<std::string> strings{"IIIIII", "XIIZIY", "IYIIII", "IIXIII", "IIIIZZ"};
+    const auto check = [&]() {
+        auto cold = sim.Clone();
+        const auto batch = sim.ExpectationValues(strings, false);
+        for (size_t i = 0; i < batch.size(); ++i)
+            Close(batch[i], cold->UnnormalizedExpectationValue(strings[i]), "Stale Pauli boundary");
+        const auto density = cold->getDensityMatrix();
+        for (Index q = 0; q < 6; ++q)
+        {
+            double p1 = 0.;
+            for (int i = 0; i < 64; ++i)
+                if ((i >> q) & 1)
+                    p1 += density(i, i).real();
+            Close(sim.GetProbability(q, false), p1, "Cached marginal differs from the dense diagonal");
+        }
+    };
+    check();
+    sim.SaveState();
+    for (int i = 0; i < 300; ++i)
+    {
+        sim.ApplyGate(Gates::RyGate<>(.017), i % 6);
+        if (i % 31 == 0)
+            sim.ApplyAmplitudeDamping((i + 1) % 6, .02);
+        if (i % 43 == 0)
+            check();
+    }
+    check();
+    Matrix filter = Matrix::Identity(2, 2);
+    filter(1, 1) = .2;
+    sim.ApplyKrausOperators(std::vector<Matrix>{filter}, 2); // Completeness checking is off.
+    check();
+    sim.ApplyOperatorAndNormalize(Gates::SingleQubitGate<>(filter), 4);
+    check();
+    sim.ApplySuperoperator(1.75 * Matrix::Identity(4, 4), 3);
+    check();
+    sim.RestoreState();
+    sim.MoveAtBeginningOfChain({4, 1});
+    check();
+    auto scalar = sim.Clone();
+    sim.SetSeed(7123);
+    scalar->SetSeed(7123);
+    const std::set<Index> all{0, 1, 2, 3, 4, 5};
+    const auto bits = sim.MeasureQubits(all);
+    const auto mapping = scalar->getQubitsMap();
+    for (Index site = 0; site < 6; ++site)
+    {
+        const Index logical = std::find(mapping.begin(), mapping.end(), site) - mapping.begin();
+        Require(scalar->MeasureQubit(logical) == bits.at(logical), "Full projection changed a seeded outcome");
+    }
+    Require(sim.getMaxBondDimension() == 1, "Full projection retained a virtual bond");
+    Close(sim.getUnnormalizedDensityMatrix(), scalar->getUnnormalizedDensityMatrix(), "Full projection mismatch");
+    for (auto *state : {&sim, scalar.get()})
+        state->ApplyGate(Gates::HadamardGate<>(), 2);
+    Require(sim.MeasureQubit(2) == scalar->MeasureQubit(2), "Full projection changed the next draw");
+}
+
 inline void SamplingCacheAndSavedStates()
 {
     Simulator sim(6), fresh(6);
@@ -1131,10 +1196,186 @@ inline void GuardedPartialTrace()
     }
 }
 
+inline void WeakOperatorDirections()
+{
+    for (bool keep : {false, true})
+        for (double a : {2E-8, 3E-8})
+        {
+            Simulator sim(2);
+            Require(!sim.getKeepNonzeroSingularValues(), "Changed default MPO rank policy");
+            sim.setKeepNonzeroSingularValues(keep);
+            sim.ApplyGate(Gates::RyGate<>(2. * std::atan(a)), 0);
+            sim.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+            Require(sim.getMaxBondDimension() == 4, "Weak projector diagonal was dropped");
+            auto copy = sim.Clone();
+            Require(copy->getKeepNonzeroSingularValues() == keep, "Clone lost the rank policy");
+            copy->setLimitBondDimension(3);
+            copy->Trim();
+            Require(copy->getMaxBondDimension() == 3, "Nonzero rank policy disabled explicit compression");
+
+            Matrix filter = Matrix::Identity(2, 2);
+            filter(0, 0) = a;
+            sim.ApplyOperator(Gates::SingleQubitGate<>(filter), 0);
+            // Divide out the exact weight before testing. An absolute tolerance
+            // would accept even a missing diagonal element here.
+            const Matrix rho = sim.getUnnormalizedDensityMatrix();
+            const double entry = a * a / (1. + a * a);
+            for (Index row : {0, 3})
+                for (Index col : {0, 3})
+                    Close(rho(row, col) / entry, 1., "Weak postselection corrupted a raw entry");
+            Close(sim.GetProbability(0, false), .5, "Postselection lost a Bell outcome");
+            Close(sim.Purity(), 1., "Postselection changed Bell purity");
+        }
+    Simulator product(6);
+    product.setKeepNonzeroSingularValues(true);
+    for (int q = 0; q < 6; ++q)
+        product.ApplyGate(Gates::RyGate<>(.31 + q), q);
+    product.ReCanonicalize();
+    Require(product.getMaxBondDimension() == 1, "An identity split introduced spurious bond growth");
+}
+
+inline void RepeatedNormalizedFilters()
+{
+    Matrix filter = Matrix::Identity(2, 2);
+    filter(0, 0) = 1E-4;
+    for (Index q : {0, 1})
+        for (bool mapped : {false, true})
+        {
+            Simulator sim(2);
+            if (mapped)
+            {
+                sim.SetInitialQubitsMap({1, 0});
+                sim.setLimitBondDimension(4);
+            }
+            for (int step = 0; step < 100; ++step)
+            {
+                sim.ApplyOperatorAndNormalize(Gates::SingleQubitGate<>(filter), q);
+                Close(sim.Trace(), 1., "A normalized local filter lost the trace");
+                Close(sim.GetProbability(q), 1., "A normalized local filter changed a definite outcome");
+                Close(sim.Purity(), 1., "Repeated conditioning overflowed the double-layer contraction");
+            }
+            sim.ReCanonicalize();
+            Close(sim.getBasisStateMatrixElement(0, 0), 1., "Rebalancing a conditioned chain changed its state");
+        }
+}
+
+inline void ProjectedSupport()
+{
+    for (bool keep : {false, true})
+    {
+        Simulator sim(3);
+        sim.setKeepNonzeroSingularValues(keep);
+        sim.SetSeed(42);
+        for (int round : {0, 1})
+        {
+            for (int i = 0; i < 3; ++i)
+                sim.ApplyGate(Gates::RyGate<>(.731 + .173 * i + .657 * round), i);
+            sim.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+            sim.ApplyGate(Gates::CNOTGate<>(), 2, 1);
+        }
+        const bool outcome = sim.MeasureQubit(1);
+        auto check = [&]() {
+            const Matrix rho = sim.getUnnormalizedDensityMatrix();
+            for (Index row = 0; row < 8; ++row)
+                for (Index col = 0; col < 8; ++col)
+                    if (((row & 2) != 0) != outcome || ((col & 2) != 0) != outcome)
+                        Require(rho(row, col) == std::complex<double>{}, "A projected-out slice was repopulated");
+            Close(sim.Trace(), 1., "Projection changed trace");
+        };
+        check();
+        sim.ReCanonicalize();
+        check();
+        sim.ApplyGate(Gates::AppliedGate<>(Matrix(Matrix::Identity(8, 8)), 0, 1, 2));
+        check();
+        sim.ApplyGate(Gates::CNOTGate<>(), 2, 0);
+        check();
+    }
+}
+
+inline void ScaledOperatorRange()
+{
+    for (bool compress : {false, true})
+        for (int arity : {1, 2})
+            for (int target : {0, 1})
+            {
+                Simulator sim(3);
+                if (compress)
+                    sim.setLimitBondDimension(4);
+                const Matrix gain = std::ldexp(1., 500) * Matrix::Identity(8, 8);
+                sim.ApplyOperator(Gates::AppliedGate<>(gain, 0, 1, 2));
+                // The input occupies column zero. An unused large column must
+                // not affect the scale of that column or its square.
+                const Index dim = Index{1} << arity;
+                Matrix attenuate = std::ldexp(1., 550) * Matrix::Identity(dim, dim);
+                attenuate(0, 0) = std::ldexp(1., -550);
+                sim.ApplyOperator(Gates::AppliedGate<>(attenuate, target, 1 - target));
+                Close(sim.Trace() / std::ldexp(1., -100), 1., "Compensated raw filter lost local scale");
+            }
+
+    Simulator sim(4);
+    for (int e : {550, -550})
+        sim.ApplyDiagonalGate(std::vector<std::complex<double>>(16, std::ldexp(1., e)), {0, 1, 2, 3});
+    Close(sim.Trace(), 1., "Constant wide diagonal lost scale after removing idle arguments");
+    for (int q : {0, 2, 1, 3})
+        sim.ApplySuperoperator((q < 2 ? 1E160 : 1E-160) * Matrix::Identity(4, 4), q);
+    Close(sim.PartialTrace({0, 1, 2, 3})(0, 0), 1., "Compensated partial trace overflowed");
+    // Imported gauges may have extreme site scales even after native updates
+    // have started balancing them.
+    sim.Clear();
+    auto state = sim.getState();
+    auto raw = std::dynamic_pointer_cast<TensorNetworks::MPOSimulatorBaseState>(state);
+    for (size_t q = 0; q < 4; ++q)
+        raw->gammas[q].data()[0] = q < 2 ? 1E160 : 1E-160;
+    sim.setState(state);
+    Close(sim.PartialTrace({3, 0, 1, 2})(0, 0), 1., "Partial trace overflowed an imported prefix");
+
+    Simulator large(1);
+    large.ApplyOperator(Gates::SingleQubitGate<>(1E80 * Matrix::Identity(2, 2)), 0);
+    Close(large.Trace() / 1E160, 1., "Raw operator magnitude changed");
+    Close(large.Purity(), 1., "Purity overflowed before dividing by the squared trace");
+    Close(large.HilbertSchmidtOverlap(large), 1., "Normalized overlap overflowed");
+}
+
+// Two disjoint cuts need the updated environment of the first cut.
+inline void DisjointCuts()
+{
+    for (int first : {0, 2})
+        for (int flags = 0; flags < 4; ++flags)
+        {
+            Simulator sim(5);
+            sim.setLimitBondDimension(16);
+            auto cx = [&](int i) { sim.ApplyGate(Gates::CNOTGate<>(), i + 1, i); };
+            sim.ApplyGate(Gates::RyGate<>(2. * std::asin(std::sqrt(.4))), 0);
+            cx(0);
+            cx(1);
+            cx(2);
+            sim.ApplyGate(Gates::PauliXGate<>(), 1);
+            sim.ApplyGate(Gates::ControlledRyGate<>(2. * std::asin(std::sqrt(.45))), 2, 1);
+            sim.ApplyGate(Gates::PauliXGate<>(), 1);
+            cx(2);
+            cx(3);
+            cx(2);
+            sim.setLimitBondDimension(1);
+            sim.setRestoreTraceAfterTruncation(flags & 2);
+            sim.setHermitizeAfterTruncation(flags & 1);
+            for (int i : {first, 2 - first})
+                sim.ApplyGate(Gates::ControlledZGate<>(), i + 1, i);
+            Matrix expected = Matrix::Zero(32, 32);
+            const Index k = first ? 15 : 0;
+            expected(k, k) = (flags & 2) ? 1. : (first ? .40 : .33);
+            Close(sim.getUnnormalizedDensityMatrix(), expected, "Disjoint MPO cuts used a stale exterior");
+        }
+}
+
 inline bool Run()
 {
     std::cout << "\nMPO regression tests (sampling seeds 0x4D504F01 to 0x4D504F04)" << std::endl;
     const std::pair<const char *, void (*)()> tests[] = {
+        {"weak operator directions", WeakOperatorDirections},
+        {"repeated normalized filters", RepeatedNormalizedFilters},
+        {"exact projected support", ProjectedSupport},
+        {"scaled operator range", ScaledOperatorRange},
+        {"disjoint compression order", DisjointCuts},
         {"stale canonical environments", StaleEnvironments},
         {"wide and scaled sampling", WideSampling},
         {"logical and large-register overlaps", LogicalOverlaps},
@@ -1146,6 +1387,7 @@ inline bool Run()
         {"local environments and tensor queries", LocalEnvironmentsAndQueries},
         {"stable raw Hermiticity", StableHermiticity},
         {"sampling cache and saved-state cloning", SamplingCacheAndSavedStates},
+        {"scaled trace boundaries and mapped collapse", TraceBoundariesAndCollapse},
         {"transactional routing notifications", TransactionalNotifications},
         {"patch exception recovery", PatchExceptionRecovery},
         {"normalization and no-op trimming", NormalizationAndNoOpTrim},

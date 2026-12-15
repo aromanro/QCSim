@@ -29,6 +29,19 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
   public:
     friend class MPOSimulator;
 
+    // The usual relative numerical rank filter also removes the small diagonal of
+    // a weakly entangled projector before a later filter can select it. Retaining
+    // every positive singular value avoids that loss but can retain roundoff too.
+    void setKeepNonzeroSingularValues(bool enable)
+    {
+        keepNonzeroSingularValues = enable;
+    }
+
+    bool getKeepNonzeroSingularValues() const
+    {
+        return keepNonzeroSingularValues;
+    }
+
     MPOSimulatorImpl(size_t N, unsigned int addseed = 0) : MPOSimulatorBase(N, addseed)
     {
 #if defined(USE_FAST_SVD) && !defined(QCSIM_USE_LAPACKE)
@@ -123,7 +136,21 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         const IndexType first = chain.first, last = first + static_cast<IndexType>(chain.sites.size()) - 1;
         if (chain.sites.empty() || first < 0 || last >= static_cast<IndexType>(gammas.size()))
             throw std::invalid_argument("Qubit index out of bounds");
-        InvalidateSamplingCache();
+        if (first == last)
+        {
+            // Removing idle arguments can leave a single active site, including
+            // a scalar diagonal. Use the same range handling as a local filter.
+            MatrixClass local = MatrixClass::Zero(2, 2);
+            for (int p = 0; p < 4; ++p)
+            {
+                const auto &part = chain.sites.front()[p];
+                if (part.size())
+                    local(p / 2, p % 2) = part(0, 0);
+            }
+            ApplyValidatedOperator(local, 1, first, 0);
+            return;
+        }
+        InvalidateTraceBoundaries();
         for (IndexType site = first; site <= last; ++site)
         {
             const ChainOperator::Site &operators = chain.sites[static_cast<size_t>(site - first)];
@@ -186,13 +213,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             InvalidateCanonicalForm(first, last);
         bool truncated = false;
         for (IndexType bond = first; bond < last; ++bond)
-        {
-            const bool canonicalWeights = canonicalFormValid;
-            if (!canonicalWeights)
-                PrepareBond(bond);
-            const MatrixClass theta = ReshapeTheta(ContractTwoQubits(bond));
-            truncated = DecomposeAndSetGammas(theta, bond, bond + 1, true, canonicalWeights) || truncated;
-        }
+            truncated = ResplitBond(bond) || truncated;
         ApplyPostTruncationPatches(truncated);
     }
 
@@ -263,7 +284,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         if (u.isIdentity(0.))
             return;
 
-        InvalidateSamplingCache();
+        InvalidateTraceBoundaries();
         const MatrixClass difference = u - MatrixClass::Identity(2, 2);
         const bool unitary = (u.adjoint() * u).isIdentity(1E-12);
         for (IndexType site = first; site <= last; ++site)
@@ -346,13 +367,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             InvalidateCanonicalForm(first, last);
         bool truncated = false;
         for (IndexType bond = first; bond < last; ++bond)
-        {
-            const bool canonicalWeights = canonicalFormValid;
-            if (!canonicalWeights)
-                PrepareBond(bond);
-            const MatrixClass theta = ReshapeTheta(ContractTwoQubits(bond));
-            truncated = DecomposeAndSetGammas(theta, bond, bond + 1, true, canonicalWeights) || truncated;
-        }
+            truncated = ResplitBond(bond) || truncated;
         ApplyPostTruncationPatches(truncated);
     }
 
@@ -375,13 +390,9 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         });
 
         // With orthonormal right environments, the left-to-right SVDs now see the
-        // actual operator Schmidt weights. Only numerical rank filtering is allowed.
+        // actual operator Schmidt weights. Only the selected rank policy applies.
         for (IndexType bond = 0; bond < nrBonds; ++bond)
-        {
-            const Eigen::Tensor<std::complex<double>, 6> theta = ContractTwoQubits(bond);
-            const MatrixClass thetaMatrix = ReshapeTheta(theta);
-            DecomposeAndSetGammas(thetaMatrix, bond, bond + 1, false);
-        }
+            ResplitBond(bond, false);
         canonicalFormValid = true;
         centerFirst = centerLast = 0;
     }
@@ -561,18 +572,13 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         if (qubit < 0 || qubit >= static_cast<IndexType>(gammas.size()))
             throw std::invalid_argument("Qubit index out of bounds");
 
-        const double prob0 = ResolvedProbability(ValidMeasurementProbability(GetProbability(qubit, true)));
+        const auto weights = LocalWeights(qubit);
+        const auto tr = weights[0] + weights[1];
+        RequireNormalizableTrace(tr);
+        const double prob0 = ResolvedProbability(ValidMeasurementProbability((weights[0] / tr).real()));
         // the number is drawn whatever the probability, so that the sequence of a seed does not depend on it
         const double drawn = uniformZeroOne(rng);
         const bool zeroMeasured = prob0 >= 1. || drawn < prob0;
-
-        // for a density matrix, the post measurement state is P rho P (suitably normalized)
-        // P acts only on the measured site, so this is a purely local operation - no need to
-        // propagate the collapse along the chain like the MPS simulator does
-        const MatrixClass &projMat =
-            zeroMeasured ? zeroProjection.getRawOperatorMatrix() : oneProjection.getRawOperatorMatrix();
-        TensorType collapsedGamma = gammas[qubit];
-        ApplySingleQubitGate(collapsedGamma, projMat);
 
         // Normalize by the actual post-projection trace, rather than by the probability
         // normalized against the input trace. This also handles deliberately unnormalized MPOs:
@@ -580,14 +586,22 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         // with a fixed bound, which would refuse ordinary outcomes of an operator of small trace.
         // Only its size is checked: a truncated operator that is no longer Hermitian has a
         // complex trace here, and is divided by it as before.
-        const std::complex<double> postTrace = ContractChain([this, qubit, &collapsedGamma](IndexType q) {
-            return q == qubit ? TraceSiteTensor(collapsedGamma) : SiteTraceMatrix(q);
-        });
+        const int bit = zeroMeasured ? 0 : 1;
+        const auto postTrace = weights[bit];
         if (!IsFinite(postTrace) || !(std::abs(postTrace) >= std::numeric_limits<double>::min()))
             throw std::runtime_error("Cannot collapse an MPO state onto a zero-probability outcome");
 
-        ScaleTensor(collapsedGamma, 1. / postTrace);
+        const auto &source = gammas[qubit];
+        const IndexType L = source.dimension(0), R = source.dimension(3);
+        TensorType collapsedGamma(L, 2, 2, R);
+        collapsedGamma.setZero();
+        const int e = OutOfRangeExponent(std::abs(postTrace));
+        const auto factor = 1. / ScaleByPowerOfTwo(postTrace, -e);
+        for (IndexType r = 0; r < R; ++r)
+            for (IndexType l = 0; l < L; ++l)
+                collapsedGamma(l, bit, bit, r) = source(l, bit, bit, r) * factor;
         gammas[qubit] = std::move(collapsedGamma);
+        scaleExponent -= e;
         InvalidateCanonicalForm(qubit, qubit);
 
         return !zeroMeasured;
@@ -600,6 +614,35 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
                 throw std::invalid_argument("Qubit index out of bounds");
 
         std::unordered_map<IndexType, bool> res;
+        if (qubits.size() == gammas.size())
+        {
+            // Same physical order and one draw per site as scalar projection.
+            // A full outcome leaves just a product of diagonal projectors.
+            RequireNormalizableTrace(Trace());
+            PrepareBoundaries(0, 1);
+            MatrixClass left = MatrixClass::Ones(1, 1), rows[2];
+            std::vector<bool> bits(gammas.size());
+            for (const auto q : qubits)
+            {
+                const auto &right = boundaries.suffix[q + 1].value;
+                for (int b = 0; b < 2; ++b)
+                    rows[b].noalias() = left * MapSiteSlice(gammas[q], b, b);
+                const auto w0 = (rows[0] * right)(0, 0), w1 = (rows[1] * right)(0, 0);
+                const auto total = w0 + w1;
+                if (!IsFinite(total) || total == std::complex<double>{})
+                    throw std::runtime_error("Cannot collapse an MPO with zero or non-finite conditional weight");
+                const double p0 = ResolvedProbability(ValidMeasurementProbability((w0 / total).real()));
+                const bool bit = uniformZeroOne(rng) >= p0;
+                bits[q] = res[q] = bit;
+                left.swap(rows[bit]);
+                RescaleSamplingEnvironment(left);
+            }
+            setToBasisState(bits);
+            return res;
+        }
+
+        // Ascending projections only invalidate prefixes to the right of q.
+        // The following site reuses its suffix and extends the prefix once.
         for (const auto qubit : qubits)
             res[qubit] = MeasureQubit(qubit);
 
@@ -631,7 +674,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
     {
         if (last < 0)
             last = bond + 1;
-        InvalidateSamplingCache();
+        InvalidateTraceBoundaries();
         RunMaybeSingleThreaded(enableMultithreading, [&]() {
             while (centerFirst < bond)
             {
@@ -648,14 +691,43 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         });
     }
 
+    // Detect a projector directly in (left, ket/bra, right) storage. In
+    // particular, a nonzero subnormal entry is never proof of a structural zero.
+    // The usual dense case needs only the first two nonzero entries.
+    static int ProjectedSlice(const std::complex<double> *data, IndexType L, IndexType R)
+    {
+        int slice = -1;
+        for (IndexType r = 0; r < R; ++r)
+            for (int p = 0; p < 4; ++p)
+            {
+                if (slice == p)
+                    continue;
+                const auto *block = data + (4 * r + p) * L;
+                for (IndexType l = 0; l < L; ++l)
+                    if (block[l] != std::complex<double>{})
+                    {
+                        if (slice >= 0 || (p != 0 && p != 3))
+                            return -1;
+                        slice = p;
+                        break;
+                    }
+            }
+        return slice;
+    }
+
     void LeftCanonicalizeSite(IndexType site)
     {
         const auto &gamma = gammas[site];
         const IndexType L = gamma.dimension(0), R = gamma.dimension(3);
-        const IndexType rank = std::min(4 * L, R);
-        const Eigen::Map<const MatrixClass> matrix(gamma.data(), 4 * L, R);
+        // A full QR can fill its null space with vectors on excluded outcomes.
+        // Work only on the occupied physical slice and scatter Q back into zeros.
+        const int slice = ProjectedSlice(gamma.data(), L, R);
+        const IndexType rows = slice < 0 ? 4 * L : L;
+        const IndexType rank = std::min(rows, R);
+        const Eigen::Map<const MatrixClass, 0, Eigen::OuterStride<>> matrix(gamma.data() + (slice < 0 ? 0 : slice * L),
+                                                                            rows, R, Eigen::OuterStride<>(4 * L));
         Eigen::HouseholderQR<MatrixClass> qr(matrix);
-        const MatrixClass Q = qr.householderQ() * MatrixClass::Identity(4 * L, rank);
+        const MatrixClass Q = qr.householderQ() * MatrixClass::Identity(rows, rank);
         MatrixClass transfer = qr.matrixQR().topRows(rank).template triangularView<Eigen::Upper>();
         // R carries the norm of the site into the next one: keep it in range (see scaleExponent)
         int64_t removed = 0;
@@ -665,7 +737,14 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         const Eigen::Map<const MatrixClass> nextMatrix(next.data(), R, 4 * nextR);
         const MatrixClass right = transfer * nextMatrix;
         TensorType newLeft(L, 2, 2, rank), newRight(rank, 2, 2, nextR);
-        std::copy(Q.data(), Q.data() + Q.size(), newLeft.data());
+        if (slice < 0)
+            std::copy(Q.data(), Q.data() + Q.size(), newLeft.data());
+        else
+        {
+            newLeft.setZero();
+            Eigen::Map<MatrixClass, 0, Eigen::OuterStride<>>(newLeft.data() + slice * L, L, rank,
+                                                             Eigen::OuterStride<>(4 * L)) = Q;
+        }
         std::copy(right.data(), right.data() + right.size(), newRight.data());
         LambdaType placeholder = LambdaType::Ones(rank);
         gammas[site] = std::move(newLeft);
@@ -693,16 +772,18 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         const TensorType &gamma = gammas[site];
         const IndexType L = gamma.dimension(0);
         const IndexType R = gamma.dimension(3);
-        const IndexType rank = std::min(L, 4 * R);
-        MatrixClass adjoint(4 * R, L);
-        for (IndexType ket = 0; ket < 2; ++ket)
-            for (IndexType bra = 0; bra < 2; ++bra)
-                for (IndexType r = 0; r < R; ++r)
-                    for (IndexType l = 0; l < L; ++l)
-                        adjoint((ket * 2 + bra) * R + r, l) = std::conj(gamma(l, ket, bra, r));
+        const int slice = ProjectedSlice(gamma.data(), L, R);
+        const IndexType rows = slice < 0 ? 4 * R : R;
+        const IndexType rank = std::min(L, rows);
+        MatrixClass adjoint(rows, L);
+        for (IndexType p = 0; p < (slice < 0 ? 4 : 1); ++p)
+        {
+            const IndexType physical = slice < 0 ? p : slice;
+            adjoint.middleRows(p * R, R) = MapSiteSlice(gamma, physical / 2, physical % 2).adjoint();
+        }
 
         Eigen::HouseholderQR<MatrixClass> qr(adjoint);
-        const MatrixClass Q = qr.householderQ() * MatrixClass::Identity(4 * R, rank);
+        const MatrixClass Q = qr.householderQ() * MatrixClass::Identity(rows, rank);
         const MatrixClass triangular = qr.matrixQR().topRows(rank).template triangularView<Eigen::Upper>();
         MatrixClass transfer = triangular.adjoint();
         // R^dagger carries the norm of the site into the previous one: keep it in range
@@ -716,11 +797,15 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         TensorType newLeft(previousL, 2, 2, rank);
         std::copy(left.data(), left.data() + left.size(), newLeft.data());
         TensorType newRight(rank, 2, 2, R);
-        for (IndexType ket = 0; ket < 2; ++ket)
-            for (IndexType bra = 0; bra < 2; ++bra)
-                for (IndexType r = 0; r < R; ++r)
-                    for (IndexType l = 0; l < rank; ++l)
-                        newRight(l, ket, bra, r) = std::conj(Q((ket * 2 + bra) * R + r, l));
+        if (slice >= 0)
+            newRight.setZero();
+        for (IndexType p = 0; p < (slice < 0 ? 4 : 1); ++p)
+        {
+            const IndexType physical = slice < 0 ? p : slice;
+            for (IndexType r = 0; r < R; ++r)
+                for (IndexType l = 0; l < rank; ++l)
+                    newRight(l, physical / 2, physical % 2, r) = std::conj(Q(p * R + r, l));
+        }
         LambdaType placeholder = LambdaType::Ones(rank);
         gammas[site - 1] = std::move(newLeft);
         gammas[site] = std::move(newRight);
@@ -797,18 +882,23 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         return op.getRawOperatorMatrix();
     }
 
-    static MatrixClass TraceSiteTensor(const TensorType &gamma)
+    static constexpr double traceTolerance = 8. * std::numeric_limits<double>::epsilon();
+
+    // The channel validation mode may allow incomplete lists. Never infer
+    // trace preservation from successful validation alone.
+    template <class OperatorsContainer> bool PreservesLocalTrace(const OperatorsContainer &ops) const
     {
-        const IndexType L = gamma.dimension(0);
-        const IndexType R = gamma.dimension(3);
-        MatrixClass result = MatrixClass::Zero(L, R);
-
-        for (IndexType state = 0; state < 2; ++state)
-            for (IndexType r = 0; r < R; ++r)
-                for (IndexType l = 0; l < L; ++l)
-                    result(l, r) += gamma(l, state, state, r);
-
-        return result;
+        if (boundaries.prefix.empty())
+            return false;
+        Eigen::Matrix2cd sum = Eigen::Matrix2cd::Zero();
+        for (const auto &op : ops)
+        {
+            const auto &matrix = GetOperatorMatrix(op);
+            if (MaxAbs(matrix) > 1. + traceTolerance)
+                return false;
+            sum.noalias() += matrix.adjoint() * matrix;
+        }
+        return sum.isIdentity(traceTolerance);
     }
 
     static void ScaleTensor(TensorType &gamma, std::complex<double> factor)
@@ -820,22 +910,99 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
                         gamma(l, ket, bra, r) *= factor;
     }
 
+    // Factor a common power out of A before A rho A^dagger. A large
+    // coefficient on an unused column must not hide a tiny occupied one.
+    // The local blocks are stored as left, (ket,bra) per site, right.
+    template <int Sites, class Tensor>
+    static int64_t ScaleLocalOperator(const MatrixClass &op, const Tensor &block, bool targetFirst, MatrixClass &scaled)
+    {
+        constexpr int dim = 1 << Sites;
+        bool extreme = false;
+        for (int col = 0; col < dim; ++col)
+            if (OutOfRangeExponent(MaxAbs(op.col(col))))
+            {
+                extreme = true;
+                break;
+            }
+        if (!extreme)
+            return 0;
+
+        std::array<bool, dim> occupied{};
+        const IndexType L = block.dimension(0), R = block.dimension(2 * Sites + 1);
+        for (int p = 0; p < dim * dim; ++p)
+        {
+            int ket = p & 1, bra = (p >> 1) & 1;
+            if constexpr (Sites == 2)
+            {
+                const int ket2 = (p >> 2) & 1, bra2 = (p >> 3) & 1;
+                ket = targetFirst ? ket + 2 * ket2 : 2 * ket + ket2;
+                bra = targetFirst ? bra + 2 * bra2 : 2 * bra + bra2;
+            }
+            if (occupied[ket] && occupied[bra])
+                continue;
+            for (IndexType r = 0; r < R && !(occupied[ket] && occupied[bra]); ++r)
+                for (IndexType l = 0; l < L; ++l)
+                    if (block.data()[l + L * (p + dim * dim * r)] != std::complex<double>{})
+                    {
+                        occupied[ket] = occupied[bra] = true;
+                        break;
+                    }
+        }
+        scaled = op;
+        for (int col = 0; col < dim; ++col)
+            if (!occupied[col])
+                scaled.col(col).setZero();
+        const int e = OutOfRangeExponent(MaxAbs(scaled));
+        ThreeSite::ScalePowerOfTwo(scaled, -e);
+        return 2 * int64_t(e);
+    }
+
+    struct LocalUpdate
+    {
+        int64_t removed = 0;
+        bool unitary = false;
+        bool preservesTrace = false;
+    };
+
+    LocalUpdate ApplyLocalOperator(TensorType &gamma, const MatrixClass &op)
+    {
+        // Check a single fixed-size Gram for both the gauge and the stricter
+        // trace-cache criterion. Do not square extreme operator coefficients.
+        LocalUpdate update;
+        const Eigen::Map<const Eigen::Matrix2cd> u(op.data());
+        if (MaxAbs(u) <= 1. + 1E-12)
+        {
+            const Eigen::Matrix2cd gram = u.adjoint() * u;
+            update.unitary = gram.isIdentity(1E-12);
+            update.preservesTrace = !boundaries.prefix.empty() && gram.isIdentity(traceTolerance);
+        }
+        MatrixClass scaled;
+        if (!update.unitary)
+            update.removed = ScaleLocalOperator<1>(op, gamma, true, scaled);
+        const auto &operation = scaled.size() ? scaled : op;
+        if (limitSize || limitEntanglement)
+            ApplySingleQubitGateConservative(gamma, operation);
+        else
+            ApplySingleQubitGate(gamma, operation);
+        return update;
+    }
+
     void ApplyValidatedOperator(const MatrixClass &op, size_t operatorQubits, IndexType qubit,
                                 IndexType controllingQubit1)
     {
-        InvalidateSamplingCache();
         if (operatorQubits == 1)
         {
-            if (limitSize || limitEntanglement)
-                ApplySingleQubitGateConservative(gammas[qubit], op);
+            const auto update = ApplyLocalOperator(gammas[qubit], op);
+            scaleExponent += update.removed;
+            if (!update.unitary)
+                InvalidateCanonicalForm(qubit, qubit);
             else
-                ApplySingleQubitGate(gammas[qubit], op);
+                InvalidateTraceRange(qubit, qubit, update.preservesTrace);
+            return;
         }
-        else
-            ApplyTwoQubitGate(op, qubit, controllingQubit1);
-        if (!(op.adjoint() * op).isIdentity(1E-12))
-            InvalidateCanonicalForm(std::min(qubit, operatorQubits == 1 ? qubit : controllingQubit1),
-                                    std::max(qubit, operatorQubits == 1 ? qubit : controllingQubit1));
+        ApplyTwoQubitGate(op, qubit, controllingQubit1);
+        if (!ThreeSite::IsUnitary(op))
+            InvalidateCanonicalForm(std::min(qubit, controllingQubit1), std::max(qubit, controllingQubit1));
     }
 
     void ApplyValidatedOperatorAndNormalize(const MatrixClass &op, size_t operatorQubits, IndexType qubit,
@@ -871,56 +1038,30 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         // Only the target tensor needs staging. Keep the chain and its metadata
         // untouched until the prospective trace has passed normalization checks.
         TensorType updatedGamma = gammas[qubit];
-        if (limitSize || limitEntanglement)
-            ApplySingleQubitGateConservative(updatedGamma, op);
-        else
-            ApplySingleQubitGate(updatedGamma, op);
-
-        // The trace the operator leaves is judged against the trace it was applied to.
-        std::complex<double> trace, traceBefore;
-        if (limitSize || limitEntanglement)
-        {
-            traceBefore = Trace();
-            trace = ContractChain([this, qubit, &updatedGamma](IndexType q) {
-                return q == qubit ? TraceSiteTensor(updatedGamma) : SiteTraceMatrix(q);
-            });
-        }
-        else
-        {
-            // Match Trace's fast contraction, including its summation order and
-            // power-of-two scaling, without installing the tentative tensor. The two traces
-            // share the chain up to the site, so the one before is carried along from there.
-            MatrixClass left = MatrixClass::Ones(1, 1), next, leftBefore, nextBefore;
-            int64_t exponent = scaleExponent, exponentBefore = scaleExponent;
-            for (IndexType q = 0; q < static_cast<IndexType>(gammas.size()); ++q)
-            {
-                if (q == qubit)
-                {
-                    leftBefore = left;
-                    exponentBefore = exponent;
-                }
-                if (q >= qubit)
-                {
-                    ContractPauliSite(gammas[q], 'I', leftBefore, nextBefore);
-                    RescaleIfOutOfRange(nextBefore, exponentBefore);
-                    leftBefore.swap(nextBefore);
-                }
-                ContractPauliSite(q == qubit ? updatedGamma : gammas[q], 'I', left, next);
-                RescaleIfOutOfRange(next, exponent);
-                left.swap(next);
-            }
-            trace = ScaleByPowerOfTwo(left(0, 0), exponent);
-            traceBefore = ScaleByPowerOfTwo(leftBefore(0, 0), exponentBefore);
-        }
+        const auto update = ApplyLocalOperator(updatedGamma, op);
+        const auto traceBefore = LocalTrace(qubit, gammas[qubit]);
+        const auto trace = LocalTrace(qubit, updatedGamma, update.removed);
         RequireResolvedWeight(trace, traceBefore);
-        const bool unitary = (op.adjoint() * op).isIdentity(1E-12);
+        const int e = OutOfRangeExponent(std::abs(trace));
+        if (!e && canonicalFormValid && update.unitary)
+        {
+            gammas[qubit] = std::move(updatedGamma);
+            InvalidateTraceRange(qubit, qubit, update.preservesTrace);
+            ScaleSite(0, 1. / trace);
+            return;
+        }
 
-        // All allocating work is complete. Preserve the existing normalization
-        // site and Schmidt-weight updates so canonical environments stay valid.
+        // Balance a filter where it acts. Scaling a distant center instead makes
+        // the two sites grow and shrink exponentially under repeated conditioning.
+        ScaleTensor(updatedGamma, 1. / ScaleByPowerOfTwo(trace, -e));
+        int64_t removed = update.removed - e;
+        Eigen::Map<MatrixClass> values(updatedGamma.data(), updatedGamma.size(), 1);
+        if (!values.allFinite())
+            throw std::runtime_error("MPO normalization produced a non-finite tensor");
+        RescaleIfOutOfRange(values, removed);
         gammas[qubit] = std::move(updatedGamma);
-        if (!unitary)
-            InvalidateCanonicalForm(qubit, qubit);
-        ScaleSite(canonicalFormValid ? 0 : centerFirst, 1. / trace);
+        scaleExponent += removed;
+        InvalidateCanonicalForm(qubit, qubit);
     }
 
     void ApplyAndNormalizeWithoutBackup(const MatrixClass &op, size_t operatorQubits, IndexType qubit,
@@ -1073,7 +1214,6 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
     // The site index ket + 2 * bra is the one the channel accumulation above uses.
     void ApplySingleSiteSuperoperator(const MatrixClass &channel, IndexType qubit)
     {
-        InvalidateSamplingCache();
         const TensorType &original = gammas[qubit];
         const IndexType L = original.dimension(0), R = original.dimension(3);
         TensorType result(L, 2, 2, R);
@@ -1088,8 +1228,12 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
                     for (IndexType l = 0; l < L; ++l)
                         result(l, out % 2, out / 2, r) += factor * original(l, in % 2, in / 2, r);
             }
+        Eigen::Map<MatrixClass> values(result.data(), result.size(), 1);
+        bool preservesTrace = RescaleIfOutOfRange(values, scaleExponent) == 0;
+        for (int i = 0; i < 4 && preservesTrace; ++i)
+            preservesTrace = std::abs(channel(0, i) + channel(3, i) - double(i == 0 || i == 3)) <= traceTolerance;
         gammas[qubit] = std::move(result);
-        InvalidateCanonicalForm(qubit, qubit);
+        InvalidateCanonicalForm(qubit, qubit, preservesTrace);
     }
 
     // As a two-qubit channel, with the map given instead of built from Kraus operators.
@@ -1147,7 +1291,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
 
     template <class OperatorsContainer> void ApplySingleQubitChannel(const OperatorsContainer &ops, IndexType qubit)
     {
-        InvalidateSamplingCache();
+        const bool preservesTrace = PreservesLocalTrace(ops);
         const TensorType &original = gammas[qubit];
         const IndexType L = original.dimension(0);
         const IndexType R = original.dimension(3);
@@ -1160,7 +1304,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         {
             AccumulateSingleQubitChannel(ops, original, result);
             gammas[qubit] = std::move(result);
-            InvalidateCanonicalForm(qubit, qubit);
+            InvalidateCanonicalForm(qubit, qubit, preservesTrace);
             return;
         }
 
@@ -1183,7 +1327,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         }
 
         gammas[qubit] = std::move(result);
-        InvalidateCanonicalForm(qubit, qubit);
+        InvalidateCanonicalForm(qubit, qubit, preservesTrace);
     }
 
     template <class OperatorsContainer>
@@ -1265,7 +1409,19 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             else
                 weighted = ThreeSite::Weighted(theta, leftLambda, leftDimension);
         }
-        const MatrixClass &input = leftLambda ? weighted : theta;
+        // Three-site packing interleaves the right physical index with the
+        // external bond. Factor only occupied columns after a projection.
+        const auto &full = leftLambda ? weighted : theta;
+        const auto R = theta.cols() / 4;
+        const int slice = ProjectedSlice(theta.data(), theta.rows(), R);
+        MatrixClass compact;
+        if (slice >= 0)
+        {
+            compact.resize(theta.rows(), R);
+            for (IndexType r = 0; r < R; ++r)
+                compact.col(r) = full.col(4 * r + slice);
+        }
+        const MatrixClass &input = slice < 0 ? full : compact;
 #ifdef USE_FAST_SVD
         const bool computeWithJacobi = input.rows() < blockSizeLimit && input.cols() < blockSizeLimit;
         if (computeWithJacobi)
@@ -1291,15 +1447,22 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         LambdaType values = raw;
         if (exponent)
             ThreeSite::ScalePowerOfTwo(values, -exponent);
-        const IndexType rank = NumericalRank(values, nonzero, threshold);
+        const IndexType rank = SupportedRank(input, values, NumericalRank(values, nonzero, threshold));
         IndexType kept =
             limitEntanglement ? ComputeCompressedRank(values, rank, truncationMode, singularValueThreshold) : rank;
         kept = std::max<IndexType>(1, limitSize ? std::min(chi, kept) : kept);
         ThreeSite::Split result;
         result.lambda = values.head(kept);
-        result.left.noalias() = theta * V.leftCols(kept);
+        if (slice < 0)
+            result.right = V.leftCols(kept).adjoint();
+        else
+        {
+            result.right = MatrixClass::Zero(kept, theta.cols());
+            for (IndexType r = 0; r < R; ++r)
+                result.right.col(4 * r + slice) = V.row(r).head(kept).adjoint();
+        }
+        result.left.noalias() = theta * result.right.adjoint();
         RescaleIfOutOfRange(result.left, removed);
-        result.right = V.leftCols(kept).adjoint();
         result.truncated = kept < rank;
         return result;
     }
@@ -1307,7 +1470,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
     void ApplyThreeQubitGate(const MatrixClass &gate, IndexType target, IndexType control1, IndexType control2)
     {
         const IndexType first = std::min({target, control1, control2});
-        InvalidateSamplingCache();
+        InvalidateTraceBoundaries();
         const bool canonicalWeights = canonicalFormValid;
         if (!canonicalWeights)
             PrepareBond(first, first + 2);
@@ -1389,6 +1552,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
 
         // (4 * leftBond) x (4 * rightBond) matrix, the physical dimension per site is 4 = 2 (ket) x 2 (bra)
         MatrixClass thetaMatrix;
+        int64_t removed = 0;
         if (IsExactSwapMatrix(gate))
         {
             if (TrySwapProductSites(qubit1, canonicalWeights))
@@ -1399,12 +1563,17 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         }
         else
         {
-            const TwoQubitsGateTensor U = GetTwoQubitsGateTensor(gate, reversed);
-            thetaMatrix = limitSize || limitEntanglement ? ReshapeThetaBar(ConstructThetaBarConservative(qubit1, U))
-                                                         : ConstructThetaMatrix(qubit1, U);
+            const auto theta = ContractTwoQubits(qubit1);
+            MatrixClass scaled;
+            removed = ScaleLocalOperator<2>(gate, theta, reversed, scaled);
+            const TwoQubitsGateTensor U = GetTwoQubitsGateTensor(scaled.size() ? scaled : gate, reversed);
+            thetaMatrix = limitSize || limitEntanglement ? ReshapeThetaBar(ConstructThetaBarConservative(theta, U))
+                                                         : ConstructThetaMatrix(theta, U);
         }
 
-        ApplyPostTruncationPatches(DecomposeAndSetGammas(thetaMatrix, qubit1, qubit2, true, canonicalWeights));
+        const bool truncated = DecomposeAndSetGammas(thetaMatrix, qubit1, qubit2, true, canonicalWeights);
+        scaleExponent += removed;
+        ApplyPostTruncationPatches(truncated);
     }
 
     // Called with the same prepared environments as DecomposeAndSetGammas.
@@ -1437,7 +1606,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         if (!newLeft.allFinite() || !std::isfinite(newLambda))
             return false;
 
-        InvalidateSamplingCache();
+        InvalidateTraceBoundaries();
         std::swap(left, right);
         if (aNorm != 1. || removed != 0)
             Eigen::Map<Eigen::Vector4cd>(left.data()) = newLeft;
@@ -1452,6 +1621,17 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             centerFirst = centerLast = first;
         }
         return true;
+    }
+
+    // ReCanonicalize has already prepared the right block and is restoring
+    // left weights in order. Other sweeps must prepare each post-cut exterior.
+    bool ResplitBond(IndexType bond, bool compress = true)
+    {
+        const bool canonicalWeights = !compress || canonicalFormValid;
+        if (!canonicalWeights)
+            PrepareBond(bond);
+        const auto theta = ReshapeTheta(ContractTwoQubits(bond));
+        return DecomposeAndSetGammas(theta, bond, bond + 1, compress, canonicalWeights, gammas[bond].dimension(3));
     }
 
     // Applies the configured limits to every bond that needs it. Returns whether anything was cut.
@@ -1471,14 +1651,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             if (!limitEntanglement && lambdas[qubit1].size() <= chi && !truncated)
                 continue;
 
-            const bool canonicalWeights = canonicalFormValid;
-            if (!canonicalWeights)
-                PrepareBond(qubit1);
-            // Contract with orthonormal environments, then apply the requested cut.
-            const Eigen::Tensor<std::complex<double>, 6> theta = ContractTwoQubits(qubit1);
-            const MatrixClass thetaMatrix = ReshapeTheta(theta);
-
-            truncated = DecomposeAndSetGammas(thetaMatrix, qubit1, qubit1 + 1, true, canonicalWeights) || truncated;
+            truncated = ResplitBond(qubit1) || truncated;
         }
         return truncated;
     }
@@ -1515,21 +1688,23 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
     // without dividing by the lambdas). U is not needed at all.
     // Nothing is rescaled, so B1 B2 = theta exactly if nothing is cut, and Tr(rho) is preserved.
     bool DecomposeAndSetGammas(const MatrixClass &thetaMatrix, IndexType qubit1, IndexType qubit2,
-                               bool applyUserCompression = true, bool canonicalWeights = true)
+                               bool applyUserCompression = true, bool canonicalWeights = true,
+                               IndexType rankBound = std::numeric_limits<IndexType>::max())
     {
         // the SVD and the matrix product for the new left B are the parts Eigen parallelizes
         bool truncated = false;
         RunMaybeSingleThreaded(enableMultithreading, [&]() {
-            truncated = DecomposeAndSetGammasImpl(thetaMatrix, qubit1, qubit2, applyUserCompression, canonicalWeights);
+            truncated = DecomposeAndSetGammasImpl(thetaMatrix, qubit1, qubit2, applyUserCompression, canonicalWeights,
+                                                  rankBound);
         });
 
         return truncated;
     }
 
     bool DecomposeAndSetGammasImpl(const MatrixClass &thetaMatrix, IndexType qubit1, IndexType qubit2,
-                                   bool applyUserCompression, bool canonicalWeights)
+                                   bool applyUserCompression, bool canonicalWeights, IndexType rankBound)
     {
-        InvalidateSamplingCache();
+        InvalidateTraceBoundaries();
         const IndexType L = qubit1 == 0 ? 1 : lambdas[qubit1 - 1].size();
         const IndexType R = qubit2 == static_cast<IndexType>(lambdas.size()) ? 1 : lambdas[qubit2].size();
 
@@ -1550,7 +1725,14 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
                         weightedTheta(pL + l, c) = thetaMatrix(pL + l, c) * leftLambda[l];
                 }
         }
-        const MatrixClass &svdMatrix = !canonicalWeights || qubit1 == 0 ? thetaMatrix : weightedTheta;
+        const auto &full = !canonicalWeights || qubit1 == 0 ? thetaMatrix : weightedTheta;
+        // Excluded rows stay zero in theta * V. Excluded columns need an
+        // explicit restriction because the SVD supplies new right vectors.
+        const int slice = ProjectedSlice(thetaMatrix.data(), thetaMatrix.rows() * R, 1);
+        MatrixClass compact;
+        if (slice >= 0)
+            compact = full.middleCols(slice * R, R);
+        const MatrixClass &svdMatrix = slice < 0 ? full : compact;
 
 #ifdef USE_FAST_SVD
         const bool computeWithJacobi = svdMatrix.rows() < blockSizeLimit && svdMatrix.cols() < blockSizeLimit;
@@ -1586,13 +1768,16 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         // chain): squared weights and Eigen's DBL_MIN rank floor would fail far from 1. Rank
         // decisions use them scaled by a power of two, which changes nothing in ordinary ranges.
         const int valuesExponent = OutOfRangeExponent(SvaluesFull.size() > 0 ? SvaluesFull[0] : 0.);
-        const LambdaType Svalues =
-            valuesExponent != 0 ? LambdaType(SvaluesFull * std::ldexp(1., -valuesExponent)) : SvaluesFull;
+        LambdaType Svalues = SvaluesFull;
+        if (valuesExponent)
+            ThreeSite::ScalePowerOfTwo(Svalues, -valuesExponent);
 
-        // Eigen's own numerical rank (no threshold is set on the SVD objects): only the singular values
-        // below diagSize * epsilon * sigma_max are dropped, they are not distinguishable from zero in double precision.
-        // Any real cut is only the user's choice (setLimitEntanglement / setLimitBondDimension).
-        const IndexType numericalRank = NumericalRank(Svalues, nonzeroValues, rankThreshold);
+        // Rank policy is applied before the user limits. Only an additional cut by a
+        // user limit triggers the optional post-truncation patches.
+        IndexType numericalRank = NumericalRank(Svalues, nonzeroValues, rankThreshold);
+        // A contraction of an existing pair without a gate cannot exceed the
+        // joining bond. Do not grow it on roundoff during gauge repair or Trim.
+        numericalRank = std::min<IndexType>(SupportedRank(svdMatrix, Svalues, numericalRank), rankBound);
 
         // If user-requested compression is enabled, further reduce the rank according to
         // the configured truncation mode, applied on the (still descending-sorted) singular values.
@@ -1607,7 +1792,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         const bool truncated = applyUserCompression && sz < numericalRank;
 
         assert(sz <= VmatrixFull.cols());
-        assert(4 * R == VmatrixFull.rows());
+        assert(svdMatrix.cols() == VmatrixFull.rows());
 
         // the new lambda is the raw singular values: NOT normalized, like the B tensors they are not rescaled
         // (Tr(rho) is preserved when untruncated). Out of the window they are scaled by a power of two:
@@ -1615,8 +1800,15 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         // Everything is built first and committed with noexcept moves.
         LambdaType newLambda = Svalues.head(sz);
         TensorType newLeft, newRight;
+        MatrixClass expanded;
+        if (slice >= 0)
+        {
+            expanded = MatrixClass::Zero(4 * R, sz);
+            expanded.middleRows(slice * R, R) = VmatrixFull.leftCols(sz);
+        }
+        const auto &V = slice < 0 ? VmatrixFull : expanded;
         const int64_t removed =
-            SetNewGammas(thetaMatrix, VmatrixFull, L, sz, R, newLeft, newRight, limitSize || limitEntanglement);
+            SetNewGammas(thetaMatrix, V, L, sz, R, newLeft, newRight, limitSize || limitEntanglement);
         lambdas[qubit1] = std::move(newLambda);
         bondDimensions.Update(qubit1, lambdas[qubit1].size());
         gammas[qubit1] = std::move(newLeft);
@@ -1637,10 +1829,17 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
     // header between the MPS and MPO impls today). Always keeps at least the largest
     // singular value.
     // Eigen's SVDBase::rank() on the given (possibly rescaled) singular values.
-    static IndexType NumericalRank(const LambdaType &sortedDescendingSVs, IndexType nonzero, double threshold)
+    IndexType NumericalRank(const LambdaType &sortedDescendingSVs, IndexType nonzero, double threshold) const
     {
         if (sortedDescendingSVs.size() == 0)
             return 0;
+        if (keepNonzeroSingularValues)
+        {
+            IndexType count = sortedDescendingSVs.size();
+            while (count > 0 && sortedDescendingSVs[count - 1] == 0.)
+                --count;
+            return count;
+        }
         const double premultipliedThreshold =
             std::max(sortedDescendingSVs[0] * threshold, std::numeric_limits<double>::min());
         IndexType i = std::min<IndexType>(nonzero, sortedDescendingSVs.size()) - 1;
@@ -1652,7 +1851,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
     static IndexType ComputeCompressedRank(const LambdaType &sortedDescendingSVs, IndexType rank, TruncationMode mode,
                                            double threshold)
     {
-        if (rank <= 1)
+        if (rank <= 1 || threshold == 0.)
             return rank;
 
         if (mode == TruncationMode::RelativeToMax)
@@ -1744,10 +1943,9 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
     }
 
     // Preserve the original summation order when user compression is enabled.
-    Eigen::Tensor<std::complex<double>, 6> ConstructThetaBarConservative(IndexType qubit1, const TwoQubitsGateTensor &U)
+    Eigen::Tensor<std::complex<double>, 6> ConstructThetaBarConservative(
+        const Eigen::Tensor<std::complex<double>, 6> &theta, const TwoQubitsGateTensor &U)
     {
-        const Eigen::Tensor<std::complex<double>, 6> theta = ContractTwoQubits(qubit1);
-
         const TwoQubitsGateTensor Uconj = U.conjugate();
 
         // contract the kets: theta(ket1=1, ket2=3) with U(in1=2, in2=3)
@@ -1763,9 +1961,8 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
 
     // Apply the gate to each 4x4 physical block, writing the SVD layout
     // directly. This avoids two rank-six contraction results and a reshape.
-    MatrixClass ConstructThetaMatrix(IndexType qubit1, const TwoQubitsGateTensor &U)
+    MatrixClass ConstructThetaMatrix(const Eigen::Tensor<std::complex<double>, 6> &theta, const TwoQubitsGateTensor &U)
     {
-        const Eigen::Tensor<std::complex<double>, 6> theta = ContractTwoQubits(qubit1);
         const IndexType L = theta.dimension(0), R = theta.dimension(5);
         MatrixClass result(4 * L, 4 * R);
         const TwoQubitsGateTensor Uconj = U.conjugate();
@@ -1939,6 +2136,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
 #endif
     constexpr static double krausCompletenessTolerance = 1E-10;
     Eigen::JacobiSVD<MatrixClass, Eigen::DecompositionOptions::ComputeThinV> jacobiSVD;
+    bool keepNonzeroSingularValues = false;
     bool applyingPostTruncationPatches = false;
     // Set while a normalized operator is applied: a truncation is then only recorded, see ApplyPostTruncationPatches.
     bool deferPostTruncationPatches = false;

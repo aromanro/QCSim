@@ -32,6 +32,45 @@ namespace QC
 {
 namespace TensorNetworks
 {
+// A weighted partial permutation has one independent singular direction per
+// occupied entry, however small. A norm-relative floor can otherwise drop
+// a Bell population while retaining both of its coherences. Inspect support
+// only if the solver would drop a positive value. Dense inputs exit early.
+inline Eigen::Index SupportedRank(const Eigen::MatrixXcd &input, const Eigen::VectorXd &values, Eigen::Index rank)
+{
+    if (rank >= values.size() || !(values[rank] > 0.))
+        return rank;
+    Eigen::Index occupied = 0;
+    for (Eigen::Index c = 0; c < input.cols(); ++c)
+    {
+        bool seen = false;
+        for (Eigen::Index r = 0; r < input.rows(); ++r)
+        {
+            if (input(r, c) == 0.)
+                continue;
+            if (seen)
+                return rank;
+            seen = true;
+            ++occupied;
+        }
+    }
+    for (Eigen::Index r = 0; r < input.rows(); ++r)
+    {
+        bool seen = false;
+        for (Eigen::Index c = 0; c < input.cols(); ++c)
+        {
+            if (input(r, c) == 0.)
+                continue;
+            if (seen)
+                return rank;
+            seen = true;
+        }
+    }
+    while (rank < occupied && values[rank] > 0.)
+        ++rank;
+    return rank;
+}
+
 #ifdef QCSIM_USE_LAPACKE
 // GESDD returns both thin factors. The Hastings update needs only V; local matrices
 // are released after each split so a large intermediate bond does not pin their storage.

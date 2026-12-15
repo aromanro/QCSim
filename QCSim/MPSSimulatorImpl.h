@@ -401,6 +401,11 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         RestoreCanonicalForm(true);
     }
 
+    void RepairGauge()
+    {
+        RestoreCanonicalForm(false);
+    }
+
     // The body of ReCanonicalize. Without `compress` the state is left as it is: the sweeps only drop the directions
     // the decompositions find without weight, and none of the cuts the user asked for (bond limit, singular value
     // threshold) is applied. That is what a read needs, see EnsureCanonical.
@@ -474,28 +479,23 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
 
         std::unordered_map<IndexType, bool> res;
         auto it = qubits.begin();
-        // A cap lowered after preparation can affect even the skipped bonds.
-        // For a partial measurement also respect a threshold which already
-        // cuts a stored spectrum. A full measurement leaves no such bonds.
-        const auto wouldCut = [&](const LambdaType &spectrum) {
-            return ComputeCompressedRank(spectrum, spectrum.size(), truncationMode, singularValueThreshold) <
-                   spectrum.size();
-        };
-        if (qubits.size() > 1 && canonicalFormExact && !gaugeMode && (!limitSize || getMaxBondDimension() <= chi) &&
-            (qubits.size() == gammas.size() || !limitEntanglement || singularValueThreshold == 0. ||
-             std::none_of(lambdas.begin(), lambdas.end(), wouldCut)))
+        // On an otherwise canonical chain a weak draw can require a check
+        // against the tensors. Keep DrawCanonicalMeasurement for that case.
+        // Noncanonical and persistent trajectories use certified suffix
+        // Grams instead, including when a numerical cut set the weak guard.
+        if (qubits.size() > 1 && qubits.size() == gammas.size() &&
+            (gaugeMode || !canonicalFormExact || weakBranchThreshold == 0.))
+            return MeasureRegister();
+        if (qubits.size() > 1 && canonicalFormExact && !gaugeMode)
         {
-            if (qubits.size() == gammas.size() && weakBranchThreshold == 0.)
-                return MeasureCanonicalRegister();
             const auto last = --qubits.end();
-            while (it != last && canonicalFormExact)
+            while (it != last)
             {
                 const IndexType q = *it++;
                 res[q] = MeasureCanonicalQubit(q, 1. - uniformZeroOne(rng), *it);
             }
         }
-        // The last measurement restores all remaining weights. An earlier cut
-        // switches all subsequent draws to the same channel as a single call.
+        // The last canonical measurement restores all remaining weights.
         for (; it != qubits.end(); ++it)
             res[*it] = MeasureQubit(*it);
         return res;
@@ -503,10 +503,13 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
 
   private:
     // A fully measured prefix has rank one. Contract its row into the next
-    // site and weigh both outcomes directly against the orthonormal suffix.
-    // Only the final scalar phase survives in the projected product state.
-    std::unordered_map<IndexType, bool> MeasureCanonicalRegister()
+    // site and weigh both outcomes against the same suffix Gram. An empty
+    // Gram denotes an orthonormal suffix. Normalize the carried row by its
+    // own norm since a common scale cancels in the next conditional draw.
+    std::unordered_map<IndexType, bool> MeasureRegister()
     {
+        if (gaugeMode || !canonicalFormExact)
+            PrepareSampling();
         std::unordered_map<IndexType, bool> result;
         result.reserve(gammas.size());
         std::vector<bool> bits(gammas.size());
@@ -518,14 +521,28 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             branches.noalias() = prefix * Eigen::Map<const MatrixClass>(site.data(), site.dimension(0), 2 * rank);
             // Columns interleave the physical index with the outgoing bond.
             const Eigen::Map<const MatrixClass> pair(branches.data(), 2, rank);
-            const double zero = pair.row(0).squaredNorm(), one = pair.row(1).squaredNorm();
-            const double total = zero + one;
+            const bool weighted = gaugeMode && q < static_cast<IndexType>(lambdas.size()) && rightEnv[q].size();
+            const auto weight = [&](IndexType s) {
+                if (!weighted)
+                    return pair.row(s).squaredNorm();
+                const double w = (pair.row(s) * rightEnv[q].transpose()).dot(pair.row(s)).real();
+                return std::max(w, 0.);
+            };
+            const double weights[] = {weight(0), weight(1)};
+            const double total = weights[0] + weights[1];
             if (!(total > 0.) || !std::isfinite(total))
                 throw std::domain_error("MPS measurement has no finite nonzero norm");
-            const bool bit = !PickZeroMeasurement(1. - uniformZeroOne(rng), zero / total);
+            const double draw = 1. - uniformZeroOne(rng);
+            // Match the corresponding single-site draw, including its tie convention.
+            size_t selected = 0;
+            if (gaugeMode)
+                DrawOperator(weights, 2, total, 0., draw, selected);
+            else
+                selected = !PickZeroMeasurement(draw, weights[0] / total);
+            const bool bit = selected != 0;
             bits[q] = bit;
             result.emplace(q, bit);
-            prefix = pair.row(bit) / std::sqrt(bit ? one : zero);
+            prefix = pair.row(bit) / std::sqrt(weighted ? pair.row(bit).squaredNorm() : weights[selected]);
         }
         const bool discarded = schmidtValuesDiscarded;
         setToBasisState(bits);
@@ -545,22 +562,19 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         weakReads.Clear();
         ApplySingleQubitGate(projOp, qubit);
 
-        // Propagate to the next requested site. If a split actually discards
-        // Schmidt values, finish the single-site sweep before changing paths.
-        for (IndexType q = qubit; q < static_cast<IndexType>(lambdas.size()) && (q < next || !canonicalFormExact); ++q)
-        {
-            if (lambdas[q].size() == 1)
-                break;
-            ApplyTwoQubitGate(projOp, q, q + 1, true);
-        }
-
-        for (IndexType q = qubit; q > 0; --q)
-        {
-            const IndexType q1 = q - 1;
-            if (lambdas[q1].size() == 1)
-                break;
-            ApplyTwoQubitGate(projOp, q1, q, true);
-        }
+        // A local projection cannot grow any Schmidt rank. Propagate its
+        // conditional weights up to the next requested site without spending
+        // a compression budget or applying a newly lowered cap.
+        const auto refresh = [&](IndexType q) {
+            DecomposeAndSetGammasImpl(ConstructTheta(projOp, q, true, false, false), q, q + 1, false,
+                                      lambdas[q].size());
+        };
+        RunMaybeSingleThreaded(enableMultithreading, [&]() {
+            for (IndexType q = qubit; q < next && lambdas[q].size() > 1; ++q)
+                refresh(q);
+            for (IndexType q = qubit; q > 0 && lambdas[q - 1].size() > 1; --q)
+                refresh(q - 1);
+        });
 
         return !zeroMeasured;
     }
@@ -648,11 +662,14 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         return ClampProbability(rho(zeroVal ? 0 : 1, zeroVal ? 0 : 1).real());
     }
 
-    // A saved state holds no environments: it is taken on the canonical path.
+    // Saving must not switch the live trajectory to a different gauge. A
+    // read-only cache can be dropped on restore, while a persistent gauge
+    // needs explicit Grams rebuilt from the stored tensors.
     std::shared_ptr<MPSSimulatorStateInterface> getState() const override
     {
-        EnsureCanonical();
-        return MPSSimulatorBase::getState();
+        auto state = std::static_pointer_cast<MPSSimulatorBaseState>(MPSSimulatorBase::getState());
+        state->persistentGauge = gaugeMode && !gaugeForReads;
+        return state;
     }
 
     void setState(const std::shared_ptr<MPSSimulatorStateInterface> &state) override
@@ -660,6 +677,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         if (state)
             LeaveGaugeMode();
         MPSSimulatorBase::setState(state);
+        RestoreGaugeMode(state);
     }
 
     void setStateDestructive(std::shared_ptr<MPSSimulatorStateInterface> &state) override
@@ -667,6 +685,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         if (state)
             LeaveGaugeMode();
         MPSSimulatorBase::setStateDestructive(state);
+        RestoreGaugeMode(state);
     }
 
     void Clear() override
@@ -853,7 +872,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             const Eigen::Matrix2cd drawn = kraus[chosen];
             // Read from the density matrix the weights came from; after the weights were read again on the canonical
             // form the branch below is taken whatever the operator.
-            const bool rankOne = !canonical && LeavesOneState(drawn, rho, weights[chosen]);
+            const bool rankOne = !canonical && (!keepNonzeroSingularValues || drawn.determinant() == 0.) &&
+                                 LeavesOneState(drawn, rho, weights[chosen]);
             if (canonical || (!rankOne && ProjectionLike(drawn)))
             {
                 // A near-null operator, of which what was a small part of the state is now most, or one that nearly
@@ -1527,7 +1547,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         Eigen::BDCSVD<MatrixClass, Eigen::ComputeThinU | Eigen::ComputeThinV> svd(m);
         if (svd.info() != Eigen::Success)
             return; // left as it is: a gate that meets the environments restores the canonical form
-        const IndexType rank = std::max<IndexType>(1, svd.rank());
+        const IndexType rank = std::max<IndexType>(1, SolverRank(svd, m));
         const MatrixClass U = svd.matrixU().leftCols(rank), V = svd.matrixV().leftCols(rank);
         const auto S = svd.singularValues().head(rank);
 
@@ -1815,6 +1835,17 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         IndexType rank;
     };
 
+    template <class Solver> IndexType SolverRank(const Solver &solver, const MatrixClass &input) const
+    {
+        if (!keepNonzeroSingularValues)
+            return SupportedRank(input, solver.singularValues(), solver.rank());
+        const auto &values = solver.singularValues();
+        IndexType rank = values.size();
+        while (rank > 0 && values[rank - 1] == 0.)
+            --rank;
+        return rank;
+    }
+
     SplitFactors ComputeSplitSVD(const MatrixClass &input)
     {
 #ifdef USE_FAST_SVD
@@ -1823,13 +1854,13 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             ComputeTensorBondSVD(SVD, input, enableMultithreading);
             if (SVD.info() != Eigen::Success)
                 throw std::runtime_error("MPS bond SVD failed (non-finite or numerically invalid input)");
-            return {SVD.matrixV(), SVD.singularValues(), SVD.rank()};
+            return {SVD.matrixV(), SVD.singularValues(), SolverRank(SVD, input)};
         }
 #endif
         jacobiSVD.compute(input);
         if (jacobiSVD.info() != Eigen::Success)
             throw std::runtime_error("MPS bond SVD failed (non-finite or numerically invalid input)");
-        return {jacobiSVD.matrixV(), jacobiSVD.singularValues(), jacobiSVD.rank()};
+        return {jacobiSVD.matrixV(), jacobiSVD.singularValues(), SolverRank(jacobiSVD, input)};
     }
 
     // Measurement or routing can leave one physical slice of the right site exactly zero. The left
@@ -1861,8 +1892,12 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         // reduced the solver's diagonal size. Its rank already includes the absolute floor.
         const double cutoff =
             std::min(theta.rows(), theta.cols()) * std::numeric_limits<double>::epsilon() * factors.values[0];
-        while (factors.rank > 0 && factors.values[factors.rank - 1] < cutoff)
-            --factors.rank;
+        if (!keepNonzeroSingularValues && factors.rank > 0 && factors.values[factors.rank - 1] < cutoff)
+        {
+            while (factors.rank > 0 && factors.values[factors.rank - 1] < cutoff)
+                --factors.rank;
+            factors.rank = SupportedRank(compact, factors.values, factors.rank);
+        }
         return {expandedV, factors.values, factors.rank};
     }
 
@@ -2363,7 +2398,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     // it as it is; the gates and the measurements that follow apply them as they do on a chain that never left the
     // form.
     //
-    // This is for what needs the chain on its canonical path: saving it, trimming it. It ends the gauge mode, by
+    // This is for what needs the chain on its canonical path, such as trimming. It ends the gauge mode by
     // restoring the form, or by dropping the environments when they were only kept for reads. It does not repair a
     // form that gates have left approximate by discarding Schmidt values (see canonicalFormExact): what reads such a
     // chain takes the environments from the tensors instead (see EnvironmentsForRead), which costs matrix products
@@ -2376,11 +2411,6 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             LeaveGaugeMode();
         else
             RestoreCanonicalForm(false);
-    }
-
-    void EnsureCanonical() const
-    {
-        const_cast<MPSSimulatorImpl *>(this)->EnsureCanonical();
     }
 
     // Makes the environments available to a read that does not change the chain (a probability, an expectation
@@ -2426,6 +2456,15 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         leftValid = CanReuseCanonicalGrams() ? bonds : 0;
         rightValid = CanReuseCanonicalGrams() ? 0 : bonds;
         gaugeMode = true;
+    }
+
+    void RestoreGaugeMode(const std::shared_ptr<MPSSimulatorStateInterface> &state)
+    {
+        if (!state || !std::static_pointer_cast<MPSSimulatorBaseState>(state)->persistentGauge)
+            return;
+        EnterGaugeMode();
+        leftValid = 0;
+        rightValid = static_cast<IndexType>(lambdas.size());
     }
 
     // A read must not rescale an arbitrary site within the certified exteriors.
@@ -3097,11 +3136,10 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
 
         // Discarding Schmidt values here leaves the lambdas of the other bonds, and the tensors to the left of this
         // one, only approximately canonical.
-        if (sz < numericalRank)
+        if (applyUserCompression && sz < numericalRank)
         {
             canonicalFormExact = false;
-            if (applyUserCompression)
-                schmidtValuesDiscarded = true;
+            schmidtValuesDiscarded = true;
         }
         else if (canonicalFormExact)
         {
@@ -3210,7 +3248,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     static IndexType ComputeCompressedRank(const LambdaType &sortedDescendingSVs, IndexType rank, TruncationMode mode,
                                            double threshold)
     {
-        if (rank <= 1)
+        if (rank <= 1 || threshold == 0.)
             return rank;
 
         if (mode == TruncationMode::RelativeToMax)

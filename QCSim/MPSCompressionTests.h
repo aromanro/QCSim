@@ -10,6 +10,53 @@ using MPSThreeSiteAudit::Truncate;
 using MPSThreeSiteAudit::Vector;
 using TensorNetworks::MPSSimulator;
 
+inline void CheckWeakDirections()
+{
+    constexpr double a = 1E-17;
+    const auto prepare = [=](MPSSimulator &sim) {
+        sim.ApplyGate(Gates::RyGate<>(2. * std::atan(a)), 0);
+        sim.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+    };
+    const auto check = [=](const MPSSimulator &sim) {
+        // Inspect the raw amplitude. An absolute tolerance would accept zero.
+        const auto relative = sim.getBasisStateAmplitude(3) / a;
+        Require(std::abs(relative - 1.) < 1E-12, "MPS lost a computed nonzero singular value");
+    };
+    MPSSimulator sim(2);
+    Require(!sim.getKeepNonzeroSingularValues(), "MPS numerical rank should remain the default");
+    prepare(sim);
+    check(sim); // The two occupied entries have disjoint rows and columns.
+    sim.Clear();
+    sim.setKeepNonzeroSingularValues(true);
+    prepare(sim);
+    check(sim);
+    sim.setLimitBondDimension(1);
+    sim.RepairGauge();
+    check(sim);
+    auto clone = sim.Clone();
+    Require(clone->getKeepNonzeroSingularValues(), "MPS clone forgot its rank policy");
+    clone->Trim();
+    Require(clone->getMaxBondDimension() == 1, "MPS nonzero rank mode ignored an explicit cap");
+    sim.dontLimitBondDimension();
+    Throws<std::domain_error>([&] { sim.ApplyKrausOperator({Matrix::Zero(2, 2)}, .5, 0); },
+                              "An MPS accepted a null channel");
+    check(sim);
+    Matrix project = Matrix::Zero(2, 2);
+    project(1, 1) = 1.;
+    sim.ApplyKrausOperator({project}, .5, 0);
+    Close(sim.getBasisStateProbability(3), 1., "MPS failed to select the weak branch");
+
+    // A diagonal map with a computed second direction must not be rounded to
+    // a rank-one projector before the opt-in solver sees the tensor.
+    sim.Clear();
+    sim.ApplyGate(Gates::HadamardGate<>(), 0);
+    sim.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+    Matrix filter = Matrix::Identity(2, 2);
+    filter(1, 1) = a;
+    sim.ApplyKrausOperator({filter}, .5, 0);
+    check(sim);
+}
+
 inline void CheckDisjointCuts()
 {
     const Matrix identity = Matrix::Identity(4, 4);
@@ -92,15 +139,15 @@ inline void CheckBulkCollapse()
         batch.ApplyGate(Gates::CNOTGate<>(), q + 2, q + 1);
         batch.ApplyGate(Gates::ControlledZGate<>(), q, q + 1);
     }
-    // The first collapse can trigger the newly lowered cap. The second
-    // measurement must then use the same path as an individual call.
+    // Neither individual nor batch projection may apply the newly lowered cap.
     batch.setLimitBondDimension(1);
     batch.SetSeed(7);
     auto serial = batch;
     const auto bits = batch.MeasureQubits({0, 3, 5});
     for (int q : {0, 3, 5})
-        Require(bits.at(q) == serial.MeasureQubit(q), "MPS batch collapse changed a measurement after a cut");
+        Require(bits.at(q) == serial.MeasureQubit(q), "MPS batch collapse changed a measurement with a lowered cap");
     Close(batch.getRegisterStorage(), serial.getRegisterStorage(), "MPS batch collapse changed the conditional state");
+    Close(batch.GetProbability(1, false), std::pow(std::sin(.65), 2), "MPS batch collapse compressed another bond");
 }
 
 inline void CheckSaturatedCuts()
@@ -263,6 +310,7 @@ inline bool Run()
     try
     {
         CheckDisjointCuts();
+        CheckWeakDirections();
         CheckCappedCircuit();
         CheckLongChain();
         CheckBulkCollapse();

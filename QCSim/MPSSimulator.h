@@ -157,6 +157,16 @@ class MPSSimulator : public MPSSimulatorInterface,
         return impl.getTruncationMode();
     }
 
+    void setKeepNonzeroSingularValues(bool enable)
+    {
+        impl.setKeepNonzeroSingularValues(enable);
+    }
+
+    bool getKeepNonzeroSingularValues() const
+    {
+        return impl.getKeepNonzeroSingularValues();
+    }
+
     // See MPSSimulatorImpl::setThreeQubitEnvironmentRefresh.
     void setThreeQubitEnvironmentRefresh(bool enable)
     {
@@ -186,6 +196,12 @@ class MPSSimulator : public MPSSimulatorInterface,
     void ReCanonicalize() override
     {
         impl.ReCanonicalize();
+    }
+
+    // Restore the gauge without applying a bond cap or a truncation threshold.
+    void RepairGauge()
+    {
+        impl.RepairGauge();
     }
 
     // The logical placement does not affect the norm. No state vector is materialized.
@@ -335,6 +351,13 @@ class MPSSimulator : public MPSSimulatorInterface,
             const auto &matrix = gate.getRawOperatorMatrix();
             if (!matrix.allFinite())
                 throw std::invalid_argument("Gate matrix contains a non-finite value");
+            // An isolated basis control has no entanglement to transport. Test
+            // exact zeros in both the tensor and the controlled matrix, so a
+            // small amplitude or coupling still takes the ordinary route.
+            // Keep the advertised routing callbacks on their original path.
+            if (useOptimalMeetingPosition && !meetingPositionCallback && !bondDimensionCallback &&
+                !bondDimensionSummaryCallback && gate.isUnitary() && TryIsolatedControl(matrix, qubit1, qubit2))
+                return;
             if (!gate.isUnitary() && NeedsRoutingRollback(&matrix, 1))
             {
                 WithRoutingRollback(
@@ -355,6 +378,30 @@ class MPSSimulator : public MPSSimulatorInterface,
             NotifyBondDimensions();
     }
 
+  private:
+    bool TryIsolatedControl(const MatrixClass &matrix, IndexType target, IndexType control)
+    {
+        const auto &site = impl.gammas[control];
+        if (site.dimension(0) != 1 || site.dimension(2) != 1)
+            return false;
+        const bool zero = site(0, 0, 0) != 0., one = site(0, 1, 0) != 0.;
+        if (zero == one)
+            return false;
+        for (IndexType i = 0; i < 2; ++i)
+            for (IndexType j = 0; j < 4; ++j)
+                if (matrix(i, j) != double(i == j) || matrix(j, i) != double(i == j))
+                    return false;
+        if (one)
+        {
+            const Eigen::Matrix2cd u = matrix.bottomRightCorner(2, 2);
+            if (!(u.adjoint() * u).isIdentity(32. * std::numeric_limits<double>::epsilon()))
+                return false;
+            impl.ApplySingleQubitUnitary(target, u);
+        }
+        return true;
+    }
+
+  public:
     void ApplyGate(const GateClass &gate, IndexType qubit, IndexType controllingQubit1,
                    IndexType controllingQubit2) override
     {
@@ -554,6 +601,7 @@ class MPSSimulator : public MPSSimulatorInterface,
         state->canonicalBond = baseState->canonicalBond;
         state->schmidtValuesDiscarded = baseState->schmidtValuesDiscarded;
         state->weakBranchThreshold = baseState->weakBranchThreshold;
+        state->persistentGauge = baseState->persistentGauge;
         state->qubitsMap = qubitsMap;
         state->qubitsMapInv = qubitsMapInv;
         return state;
@@ -618,6 +666,7 @@ class MPSSimulator : public MPSSimulatorInterface,
         sim->impl.chi = impl.chi;
         sim->impl.singularValueThreshold = impl.singularValueThreshold;
         sim->impl.truncationMode = impl.truncationMode;
+        sim->impl.keepNonzeroSingularValues = impl.keepNonzeroSingularValues;
         sim->impl.enableMultithreading = impl.enableMultithreading;
         sim->impl.refreshThreeSiteEnvironments = impl.refreshThreeSiteEnvironments;
 
@@ -658,6 +707,7 @@ class MPSSimulator : public MPSSimulatorInterface,
             clonedSavedState->canonicalBond = simState->canonicalBond;
             clonedSavedState->schmidtValuesDiscarded = simState->schmidtValuesDiscarded;
             clonedSavedState->weakBranchThreshold = simState->weakBranchThreshold;
+            clonedSavedState->persistentGauge = simState->persistentGauge;
             clonedSavedState->qubitsMap = simState->qubitsMap;
             clonedSavedState->qubitsMapInv = simState->qubitsMapInv;
 

@@ -165,6 +165,17 @@ class MPOSimulator : public MPOSimulatorInterface,
         return impl.getTruncationMode();
     }
 
+    // Opt in before evolution to retain weak computed directions. Explicit compression limits still apply.
+    void setKeepNonzeroSingularValues(bool enable)
+    {
+        impl.setKeepNonzeroSingularValues(enable);
+    }
+
+    bool getKeepNonzeroSingularValues() const
+    {
+        return impl.getKeepNonzeroSingularValues();
+    }
+
     void SetMultithreading(bool enable = true) override
     {
         impl.SetMultithreading(enable);
@@ -924,6 +935,7 @@ class MPOSimulator : public MPOSimulatorInterface,
         sim->impl.chi = impl.chi;
         sim->impl.singularValueThreshold = impl.singularValueThreshold;
         sim->impl.truncationMode = impl.truncationMode;
+        sim->impl.setKeepNonzeroSingularValues(impl.getKeepNonzeroSingularValues());
         sim->impl.krausCompletenessCheck = impl.krausCompletenessCheck;
         sim->impl.restoreTraceAfterTruncation = impl.restoreTraceAfterTruncation;
         sim->impl.hermitizeAfterTruncation = impl.hermitizeAfterTruncation;
@@ -1019,6 +1031,7 @@ class MPOSimulator : public MPOSimulatorInterface,
         aligned->impl.scaleExponent = impl.scaleExponent;
         aligned->impl.RestoreCanonicalMetadata(impl.GetCanonicalMetadata());
         aligned->impl.enableMultithreading = impl.enableMultithreading;
+        aligned->impl.setKeepNonzeroSingularValues(impl.getKeepNonzeroSingularValues());
         aligned->qubitsMap = qubitsMap;
         aligned->qubitsMapInv = qubitsMapInv;
         if (std::all_of(impl.lambdas.begin(), impl.lambdas.end(),
@@ -1153,6 +1166,29 @@ class MPOSimulator : public MPOSimulatorInterface,
         return {qubit1, qubit2};
     }
 
+    // Only skip routing for an isolated, exact basis projector and a certified
+    // controlled unitary. A small population or coherence is not a known bit.
+    bool TryIsolatedControl(const MatrixClass &matrix, IndexType target, IndexType control)
+    {
+        const auto &site = impl.gammas[control];
+        if (site.dimension(0) != 1 || site.dimension(3) != 1)
+            return false;
+        const int slice = MPOSimulatorImpl::ProjectedSlice(site.data(), 1, 1);
+        if (slice < 0)
+            return false;
+        for (IndexType i = 0; i < 2; ++i)
+            for (IndexType j = 0; j < 4; ++j)
+                if (matrix(i, j) != double(i == j) || matrix(j, i) != double(i == j))
+                    return false;
+        const Eigen::Matrix2cd u = matrix.bottomRightCorner(2, 2);
+        constexpr double tolerance = 32. * std::numeric_limits<double>::epsilon();
+        if (MPOSimulatorImpl::MaxAbs(u) > 1. + tolerance || !(u.adjoint() * u).isIdentity(tolerance))
+            return false;
+        if (slice == 3)
+            impl.ApplyValidatedOperator(u, 1, target, 0);
+        return true;
+    }
+
     void ApplyValidatedOperator(const GateClass &op, IndexType qubit, IndexType controllingQubit1, size_t qubitsNumber)
     {
         // SWAP rho SWAP^dagger only exchanges where the two logical qubits live, so it is applied to the map:
@@ -1162,6 +1198,16 @@ class MPOSimulator : public MPOSimulatorInterface,
             ValidateOperatorQubits(qubitsNumber, qubit, controllingQubit1);
             ExchangeQubitPositions(qubit, controllingQubit1);
             return;
+        }
+
+        if (qubitsNumber == 2 && useOptimalMeetingPosition && !meetingPositionCallback && !bondDimensionCallback &&
+            !bondDimensionSummaryCallback)
+        {
+            ValidateOperatorQubits(qubitsNumber, qubit, controllingQubit1);
+            const auto target = qubitsMap[qubit], control = qubitsMap[controllingQubit1];
+            if (std::abs(target - control) > 1 && op.isUnitary() &&
+                TryIsolatedControl(op.getRawOperatorMatrix(), target, control))
+                return;
         }
 
         const auto [qubit1, qubit2] = RouteOperatorQubits(qubit, controllingQubit1, qubitsNumber);

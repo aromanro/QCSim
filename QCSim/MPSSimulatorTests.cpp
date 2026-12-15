@@ -2143,7 +2143,7 @@ static bool KrausGaugeModeRegressionTestMPS()
                       "MPS local density matrix in gauge mode");
         }
 
-        // Restoring the canonical form for a read applies none of the cuts the user asked for.
+        // Reading or saving the state applies none of the cuts the user asked for.
         {
             const double gamma = 0.999, expected = (1. - gamma) / (2. - gamma);
             Matrix noJump = Matrix::Zero(2, 2), jump = Matrix::Zero(2, 2);
@@ -2166,8 +2166,13 @@ static bool KrausGaugeModeRegressionTestMPS()
             prepare(saved);
             const auto state = saved.getState();
             Close(p11(saved), expected, "Saving an MPS state compressed it");
-            Require(saved.getMaxBondDimension() == 2 && !saved.InGaugeMode(),
-                    "Saving an MPS state did not restore the canonical form as it was");
+            Require(saved.getMaxBondDimension() == 2 && saved.InGaugeMode(), "Saving an MPS state changed its gauge");
+            saved.setState(state);
+            Require(saved.InGaugeMode(), "MPS restore forgot a persistent gauge");
+            Close(saved.GetProbability(1, false), expected, "MPS restore reused a stale spectrum");
+            saved.RepairGauge();
+            Require(!saved.InGaugeMode(), "Explicit MPS gauge repair left persistent environments");
+            Close(p11(saved), expected, "MPS gauge repair applied the relative cutoff");
             prepare(probed);
             Close(probed.GetProbability(1, false), expected, "MPS probability after a Kraus step");
             Close(p11(probed), expected, "Reading an MPS probability compressed the state");
@@ -2365,7 +2370,22 @@ static bool KrausGaugeModeRegressionTestMPS()
             weak(1, 1) = .1;
             for (int step = 0; step < 16; ++step)
                 chain.ApplyKrausOperator({weak}, .5, 2);
-            chain.ApplyGate(Gate(cnot, 0, 1));
+            Impl retained = chain;
+            retained.ApplyGate(Gate(cnot, 0, 1));
+            const auto weight = retained.LocalDensityMatrix(2)(1, 1).real();
+            Require(std::abs(weight / 1E-32 - 1.) < 1E-12, "A disjoint weak MPS direction was lost");
+            retained.ApplyKrausOperator({one}, .5, 2);
+            Close(retained.getRegisterStorage()[7], 1., "Postselection lost a disjoint weak branch");
+
+            // Mix the control's output basis. The two rows now have two
+            // entries each, with disjoint column support. This exercises
+            // the numerical floor while keeping the removed branch exactly
+            // zero in the retained right singular vector.
+            Matrix mixed = cnot;
+            mixed.topRows(2) = (cnot.topRows(2) + cnot.bottomRows(2)) / std::sqrt(2.);
+            mixed.bottomRows(2) = (cnot.topRows(2) - cnot.bottomRows(2)) / std::sqrt(2.);
+            chain.ApplyGate(Gate(mixed, 0, 1));
+            Require(chain.getBondDimension(0) == 1, "Expected a numerical MPS rank cut");
             Require(chain.LocalDensityMatrix(2)(1, 1) == Complex{},
                     "A numerical rank cut left the wrong left Gram on a removed MPS branch");
             Throws<std::domain_error>([&] { chain.ApplyKrausOperator({one}, .5, 2); },
@@ -3064,7 +3084,7 @@ static bool NonUnitaryGateTestMPS()
             (void)chain.GetProbability(2);
             Require(chain.InGaugeMode(), "The truncated MPS did not build read environments");
             Impl unread = chain;
-            (void)unread.getState();
+            unread.setState(unread.getState());
             Require(!unread.InGaugeMode(), "The MPS reference kept its read environments");
             Eigen::VectorXcd psi = chain.getRegisterStorage();
             const Matrix turn = Unitary(2, 510);
