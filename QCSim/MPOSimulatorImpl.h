@@ -1012,11 +1012,6 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         scaleExponent += removed;
     }
 
-    static bool IsFinite(const std::complex<double> &value)
-    {
-        return std::isfinite(value.real()) && std::isfinite(value.imag());
-    }
-
     static IndexType CheckedThreeSiteQubit(size_t qubit)
     {
         if (qubit > static_cast<size_t>(std::numeric_limits<IndexType>::max()))
@@ -1158,9 +1153,48 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
     struct LocalUpdate
     {
         int64_t removed = 0;
-        bool unitary = false;
+        bool preservesGauge = false;
         bool preservesTrace = false;
     };
+
+    // On an exactly fixed bit only its eigenvalue matters. The scalar
+    // case applies even to an entangled target. Remove the binary part of
+    // |c|^2 before multiplying anything, including for subnormal c.
+    static bool ApplyScalarOnSupport(TensorType &gamma, const MatrixClass &op, LocalUpdate &update)
+    {
+        const bool eigen0 = op(1, 0) == std::complex<double>{}, eigen1 = op(0, 1) == std::complex<double>{};
+        if (!eigen0 && !eigen1)
+            return false;
+        int bit = 0;
+        if (!(eigen0 && eigen1 && op(0, 0) == op(1, 1)))
+        {
+            const int slice = ProjectedSlice(gamma);
+            if (slice < 0 || !(slice ? eigen1 : eigen0))
+                return false;
+            bit = slice / 3;
+        }
+        const auto c = op(bit, bit);
+        const double peak = std::max(std::abs(c.real()), std::abs(c.imag()));
+        if (peak == 0.)
+        {
+            gamma.setZero();
+            return true;
+        }
+        const int e = std::ilogb(peak);
+        const double gain = std::norm(ScaleByPowerOfTwo(c, -e));
+        const int shift = std::ilogb(gain);
+        const double residual = std::ldexp(gain, -shift);
+        update.removed = 2 * int64_t(e) + shift;
+        if (residual == 1.)
+        {
+            // Only the global exponent changes. The Schmidt bases and
+            // cached trace transfers depend on the stored tensors alone.
+            update.preservesGauge = update.preservesTrace = true;
+            return true;
+        }
+        ScaleTensor(gamma, residual);
+        return true;
+    }
 
     LocalUpdate ApplyLocalOperator(TensorType &gamma, const MatrixClass &op)
     {
@@ -1171,17 +1205,33 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         if (MaxAbs(u) <= 1. + 1E-12)
         {
             const Eigen::Matrix2cd gram = u.adjoint() * u;
-            update.unitary = gram.isIdentity(1E-12);
+            update.preservesGauge = gram.isIdentity(1E-12);
             update.preservesTrace = !boundaries.prefix.empty() && gram.isIdentity(traceTolerance);
         }
-        MatrixClass scaled;
-        if (!update.unitary)
-            update.removed = ScaleLocalOperator<1>(op, gamma, true, scaled);
-        const auto &operation = scaled.size() ? scaled : op;
-        if (limitSize || limitEntanglement)
-            ApplySingleQubitGateConservative(gamma, operation);
-        else
-            ApplySingleQubitGate(gamma, operation);
+        if (update.preservesGauge || !ApplyScalarOnSupport(gamma, op, update))
+        {
+            MatrixClass scaled;
+            if (!update.preservesGauge)
+                update.removed = ScaleLocalOperator<1>(op, gamma, true, scaled);
+            const auto &operation = scaled.size() ? scaled : op;
+            if (limitSize || limitEntanglement)
+                ApplySingleQubitGateConservative(gamma, operation);
+            else
+                ApplySingleQubitGate(gamma, operation);
+        }
+        if (!update.preservesGauge)
+        {
+            // Repeated ordinary filters can also shrink or grow the entire
+            // local block. Keep subsequent products and QR steps in range.
+            // Both components are contiguous. Check them in a single pass.
+            const Eigen::Map<const Eigen::VectorXd> components(reinterpret_cast<const double *>(gamma.data()),
+                                                               2 * gamma.size());
+            if (OutOfRangeExponent(components.cwiseAbs().maxCoeff()))
+            {
+                Eigen::Map<MatrixClass> values(gamma.data(), gamma.size(), 1);
+                RescaleIfOutOfRange(values, update.removed);
+            }
+        }
         return update;
     }
 
@@ -1192,7 +1242,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         {
             const auto update = ApplyLocalOperator(gammas[qubit], op);
             scaleExponent += update.removed;
-            if (!update.unitary)
+            if (!update.preservesGauge)
                 InvalidateCanonicalForm(qubit, qubit);
             else
                 InvalidateTraceRange(qubit, qubit, update.preservesTrace);
@@ -1240,32 +1290,33 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         const auto traceBefore = LocalTrace(qubit, gammas[qubit]);
         const auto trace = LocalTrace(qubit, updatedGamma, update.removed);
         RequireResolvedWeight(trace, traceBefore);
-        const int e = OutOfRangeExponent(std::abs(trace));
-        if (!e && canonicalFormValid && update.unitary)
+        const int64_t normalizedExponent = scaleExponent + update.removed - trace.exponent;
+        if (canonicalFormValid && update.preservesGauge)
         {
             gammas[qubit] = std::move(updatedGamma);
             InvalidateTraceRange(qubit, qubit, update.preservesTrace);
-            ScaleSite(0, 1. / trace);
+            ScaleSite(0, 1. / trace.value);
+            scaleExponent = normalizedExponent;
             return;
         }
 
         // Balance a filter where it acts. Scaling a distant center instead makes
         // the two sites grow and shrink exponentially under repeated conditioning.
-        ScaleTensor(updatedGamma, 1. / ScaleByPowerOfTwo(trace, -e));
-        int64_t removed = update.removed - e;
+        ScaleTensor(updatedGamma, 1. / trace.value);
+        int64_t removed = normalizedExponent;
         Eigen::Map<MatrixClass> values(updatedGamma.data(), updatedGamma.size(), 1);
         if (!values.allFinite())
             throw std::runtime_error("MPO normalization produced a non-finite tensor");
         RescaleIfOutOfRange(values, removed);
         gammas[qubit] = std::move(updatedGamma);
-        scaleExponent += removed;
+        scaleExponent = removed;
         InvalidateCanonicalForm(qubit, qubit);
     }
 
     void ApplyAndNormalizeWithoutBackup(const MatrixClass &op, size_t operatorQubits, IndexType qubit,
                                         IndexType controllingQubit1, IndexType controllingQubit2 = 0)
     {
-        const auto traceBefore = Trace();
+        const auto traceBefore = TraceWithScale();
         std::array<TensorCut, 2> cuts{};
         bool truncated = false;
         {
@@ -1281,17 +1332,21 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
                 ApplyValidatedOperator(op, operatorQubits, qubit, controllingQubit1);
             truncated = truncatedWhileDeferred;
         }
-        auto trace = Trace();
+        auto trace = TraceWithScale();
         RequireResolvedWeight(trace, traceBefore);
-        if (truncated)
+        if (truncated && hermitizeAfterTruncation)
         {
-            // Then as after a gate, and the state is normalized by the trace the patches leave, as it was before.
-            ApplyPostTruncationPatches(true);
-            trace = Trace();
-            if (!IsFinite(trace) || !(trace.real() >= std::numeric_limits<double>::min()))
+            // Hermitization can compress again. Suppress its own trace
+            // repair: the final normalization below covers both settings
+            // of restoreTraceAfterTruncation without materializing a trace.
+            ScopedFlag patchGuard(applyingPostTruncationPatches);
+            Hermitize();
+            trace = TraceWithScale();
+            if (!IsFinite(trace.value) || !(trace.value.real() > 0.))
                 throw std::runtime_error("Cannot normalize an MPO state: its truncation left no positive trace");
         }
-        ScaleSite(canonicalFormValid ? 0 : centerFirst, 1. / trace);
+        ScaleSite(canonicalFormValid ? 0 : centerFirst, 1. / trace.value);
+        scaleExponent -= trace.exponent;
         if (operatorQubits == 3 && cutObserver)
             for (const auto &cut : cuts)
                 ReportTensorCut(cutObserver, cut);

@@ -75,8 +75,9 @@ class MPOSimulatorBaseState : public MPOSimulatorStateInterface
 // then only the most recently split bond has current Schmidt weights.
 //
 // Scale: the represented operator is 2^scaleExponent * B[0] ... B[N-1]. The exponent stays 0
-// while the magnitudes are ordinary; the QR transport and the two-site split move a power of
-// two out of a tensor only when its largest component leaves [2^-64, 2^64]. Without that, the
+// for ordinary unitary evolution. A scalar filter can contribute directly to it; QR
+// transport, local filters and splits also move a power of two out of a tensor when
+// its largest component leaves [2^-64, 2^64]. Without that, the
 // transport piles the norm of every visited site into one tensor (2^-n/2 for a maximally mixed
 // chain), and Householder QR silently drops columns whose squared norm underflows: the trace
 // of a 1030-qubit maximally mixed chain became 2^-9 after ReCanonicalize. The lambdas only
@@ -456,12 +457,7 @@ class MPOSimulatorBase : public MPOSimulatorInterface
 
     std::complex<double> Trace() const override
     {
-        // Compression can split degenerate operator-Schmidt subspaces. Keep
-        // the original normalization arithmetic in that mode: tiny rounding
-        // changes fed back into evolution can select a different truncation.
-        if (limitSize || limitEntanglement)
-            return ContractChain([this](IndexType q) { return SiteTraceMatrix(q); });
-        return ContractPauliChain(nullptr);
+        return TraceWithScale().Absolute();
     }
 
     std::complex<double> TraceOfSquare() const override
@@ -1191,11 +1187,15 @@ class MPOSimulatorBase : public MPOSimulatorInterface
     // otherwise 0. Zero and non-finite magnitudes are left alone.
     static int OutOfRangeExponent(double magnitude)
     {
+        // frexp returns an exponent in [-64, 64] throughout this window.
+        // Ordinary operator columns and trace boundaries stay here.
+        if (magnitude >= std::ldexp(1., -scaleWindowExponent - 1) && magnitude < std::ldexp(1., scaleWindowExponent))
+            return 0;
         if (!(magnitude > 0.) || !std::isfinite(magnitude))
             return 0;
         int e = 0;
         std::frexp(magnitude, &e);
-        return (e < -scaleWindowExponent || e > scaleWindowExponent) ? e : 0;
+        return e;
     }
 
     // The largest real or imaginary component: within sqrt(2) of the largest magnitude, which
@@ -1241,10 +1241,14 @@ class MPOSimulatorBase : public MPOSimulatorInterface
         return {std::ldexp(value.real(), e), std::ldexp(value.imag(), e)};
     }
 
+    static bool IsFinite(const std::complex<double> &value)
+    {
+        return std::isfinite(value.real()) && std::isfinite(value.imag());
+    }
+
     static bool HasSafelyPositiveTrace(const std::complex<double> &trace)
     {
-        return std::isfinite(trace.real()) && std::isfinite(trace.imag()) &&
-               trace.real() > std::numeric_limits<double>::epsilon();
+        return IsFinite(trace) && trace.real() > std::numeric_limits<double>::epsilon();
     }
 
     static void RequireNormalizableTrace(const std::complex<double> &trace)
@@ -1253,25 +1257,62 @@ class MPOSimulatorBase : public MPOSimulatorInterface
             throw std::runtime_error("Cannot normalize an MPO operator whose trace is not safely positive");
     }
 
-    // Whether the trace an operator leaves can be normalized by, given the trace it was applied to. A weight
-    // within the rounding of the contractions is no branch: dividing by it scales that rounding up into an
-    // operator that is no state, and a negative one flips the sign of the operator. The test is relative, so
-    // that an operator that is not normalized keeps its outcomes of ordinary probability.
-    static bool HasResolvedWeight(const std::complex<double> &weight, const std::complex<double> &traceBefore)
+    // Keep the exponent separate until a caller actually needs an absolute
+    // value. Even an ordinary relative probability can have an absolute
+    // weight outside the range of a double.
+    struct ScaledScalar
     {
-        return std::isfinite(weight.real()) && std::isfinite(weight.imag()) &&
-               weight.real() >= std::numeric_limits<double>::min() &&
-               weight.real() > DensityRounding * std::abs(traceBefore);
+        std::complex<double> value;
+        int64_t exponent;
+
+        std::complex<double> Absolute() const
+        {
+            return ScaleByPowerOfTwo(value, exponent);
+        }
+    };
+
+    ScaledScalar TraceWithScale() const
+    {
+        // Compression can split degenerate operator-Schmidt subspaces. Keep
+        // the original normalization arithmetic in that mode: tiny rounding
+        // changes fed back into evolution can select a different truncation.
+        if (limitSize || limitEntanglement)
+            return ContractScaledChain([this](IndexType q) { return SiteTraceMatrix(q); });
+        return ContractScaledPauliChain(nullptr);
     }
 
-    static void RequireResolvedWeight(const std::complex<double> &weight, const std::complex<double> &traceBefore)
+    // Compare Re(post) > DensityRounding * |prior| without forming either
+    // absolute trace. The contraction keeps the two mantissas in range.
+    // A negative branch must never flip the sign of the operator.
+    static bool HasResolvedWeight(const ScaledScalar &weight, const ScaledScalar &traceBefore)
+    {
+        const double prior = std::abs(traceBefore.value);
+        if (!IsFinite(weight.value) || !(weight.value.real() > 0.) || !std::isfinite(prior) || !(prior > 0.))
+            return false;
+        const double cutoff = DensityRounding * prior;
+        if (weight.exponent == traceBefore.exponent)
+            return weight.value.real() > cutoff;
+        int w = 0, c = 0, p = 0;
+        const double fraction = std::frexp(weight.value.real(), &w), limit = std::frexp(cutoff, &c);
+        const auto power = weight.exponent + w, bound = traceBefore.exponent + c;
+        // Keep the rejection of a nonrepresentable relative gain, such as
+        // (1e200 I) rho (1e200 I). A large common input scale cancels.
+        const double before = std::frexp(prior, &p);
+        const auto overflow = traceBefore.exponent + p + std::numeric_limits<double>::max_exponent;
+        if (power > overflow || (power == overflow && fraction >= before))
+            return false;
+        return power > bound || (power == bound && fraction > limit);
+    }
+
+    static void RequireResolvedWeight(const ScaledScalar &weight, const ScaledScalar &traceBefore)
     {
         if (HasResolvedWeight(weight, traceBefore))
             return;
         std::ostringstream message;
         message << "Cannot normalize an MPO state: the trace after the operator is " << std::setprecision(6)
-                << weight.real() << " (it was " << traceBefore.real()
-                << " before), which is zero, negative, not finite or within rounding of zero";
+                << weight.value.real() << " * 2^" << weight.exponent << " (it was " << traceBefore.value.real()
+                << " * 2^" << traceBefore.exponent
+                << " before). The relative weight is zero, negative, non-finite or within rounding of zero";
         throw std::runtime_error(message.str());
     }
 
@@ -1562,14 +1603,16 @@ class MPOSimulatorBase : public MPOSimulatorInterface
         return weights;
     }
 
-    std::complex<double> LocalTrace(IndexType q, const TensorType &gamma, int64_t extraExponent = 0) const
+    ScaledScalar LocalTrace(IndexType q, const TensorType &gamma, int64_t extraExponent = 0) const
     {
         const auto guard = PrepareBoundaries(q, q + 1);
         const auto &left = boundaries.prefix[q], &right = boundaries.suffix[q + 1];
         MatrixClass row;
         ContractPauliSite(gamma, 'I', left.value, row);
         const auto weight = (row.array() * right.value.transpose().array()).sum();
-        return ScaleByPowerOfTwo(weight, scaleExponent + extraExponent + left.exponent + right.exponent);
+        const int e = OutOfRangeExponent(std::max(std::abs(weight.real()), std::abs(weight.imag())));
+        return {e ? ScaleByPowerOfTwo(weight, -e) : weight,
+                scaleExponent + extraExponent + left.exponent + right.exponent + e};
     }
 
     // Tr(rho P) uses P(bra, ket); in particular Y selects i*(B01-B10).
@@ -1600,6 +1643,11 @@ class MPOSimulatorBase : public MPOSimulatorInterface
 
     std::complex<double> ContractPauliChain(const std::string *pauli) const
     {
+        return ContractScaledPauliChain(pauli).Absolute();
+    }
+
+    ScaledScalar ContractScaledPauliChain(const std::string *pauli) const
+    {
         MatrixClass left = MatrixClass::Ones(1, 1), next;
         int64_t exponent = scaleExponent;
         for (size_t q = 0; q < gammas.size(); ++q)
@@ -1608,16 +1656,21 @@ class MPOSimulatorBase : public MPOSimulatorInterface
             RescaleIfOutOfRange(next, exponent);
             left.swap(next);
         }
-        return ScaleByPowerOfTwo(left(0, 0), exponent);
+        return {left(0, 0), exponent};
     }
 
     // contracts the whole chain, picking at each site a (leftBond x rightBond) matrix
     // supplied by 'siteMatrix' (the lambdas are already included in the B tensors)
     template <typename SiteMatrixFunc> std::complex<double> ContractChain(SiteMatrixFunc siteMatrix) const
     {
+        return ContractScaledChain(siteMatrix).Absolute();
+    }
+
+    template <typename SiteMatrixFunc> ScaledScalar ContractScaledChain(SiteMatrixFunc siteMatrix) const
+    {
         const size_t n = gammas.size();
         if (n == 0)
-            return 0.;
+            return {};
 
         MatrixClass res = siteMatrix(0);
         int64_t exponent = scaleExponent;
@@ -1630,7 +1683,7 @@ class MPOSimulatorBase : public MPOSimulatorInterface
             RescaleIfOutOfRange(res, exponent);
         }
 
-        return ScaleByPowerOfTwo(res(0, 0), exponent);
+        return {res(0, 0), exponent};
     }
 
     void RestoreTraceIfSafe()

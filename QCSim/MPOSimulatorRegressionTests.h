@@ -353,7 +353,7 @@ template <class Sim> void CheckSingleQubitNormalization()
 
             Matrix expected = sim.getUnnormalizedDensityMatrix();
             const auto bonds = sim.getBondDimensions();
-            // Zero, below-epsilon, and overflowing post-operation traces must
+            // Zero, below-epsilon, and overflowing relative weights must
             // leave both the represented state and tensor storage unchanged.
             const auto before = std::dynamic_pointer_cast<TensorNetworks::MPOSimulatorBaseState>(sim.getState());
             for (double factor : {0., 1E-9, 1E200})
@@ -1567,6 +1567,107 @@ template <class Sim> void WideDiagonalSupport()
           "Restricted wide diagonal lost its bit order or relative phases");
 }
 
+inline void RepeatedRawFilters()
+{
+    using Complex = std::complex<double>;
+    for (bool compress : {false, true})
+        for (int first : {-10, 10})
+            for (int kind = 0; kind < 4; ++kind)
+            {
+                Simulator sim(3);
+                sim.ApplyGate(Gates::HadamardGate<>(), 0);
+                sim.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+                sim.ApplyGate(Gates::PauliXGate<>(), 2);
+                if (compress)
+                    sim.setLimitBondDimension(4);
+                const Matrix before = sim.getUnnormalizedDensityMatrix();
+                const int target = kind == 1 ? 2 : 0;
+                (void)sim.GetProbability(target);
+                for (int e : {first, -first})
+                {
+                    // Scalar on a Bell pair, exact eigenstate with an entangled
+                    // spectator, and two nonscalar maps on coherent support.
+                    const double gain = std::ldexp(1., e);
+                    Matrix op = gain * Matrix::Identity(2, 2);
+                    if (kind == 1)
+                        op(0, 0) = 1.;
+                    if (kind == 2)
+                        op(0, 0) = Complex(0., e == first ? gain : -gain);
+                    if (kind == 3)
+                        op = gain * Gates::PauliXGate<>().getRawOperatorMatrix();
+                    const Gates::SingleQubitGate<> filter(op);
+                    for (int i = 0; i < 60; ++i)
+                        sim.ApplyOperator(filter, target);
+                    if (e == first)
+                    {
+                        const auto trace = sim.Trace();
+                        Require(e < 0 ? trace.real() == 0. : std::isinf(trace.real()),
+                                "Raw gain did not take the trace outside double range");
+                    }
+                }
+                Close(sim.Trace(), 1., "Repeated reciprocal gains lost the trace");
+                Close(sim.getUnnormalizedDensityMatrix(), before, "Repeated reciprocal gains changed coherence");
+                Close(sim.GetProbability(target), target == 2 ? 0. : .5, "Raw gains left a stale trace boundary");
+            }
+}
+
+template <class Sim> void ScaledPostselection()
+{
+    for (int e : {-550, -520, -200, 0, 550})
+        for (int dim : {2, 4, 8})
+        {
+            Sim sim(3);
+            sim.ApplyGate(Gates::HadamardGate<>(), 0);
+            sim.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+            const Matrix before = sim.getUnnormalizedDensityMatrix();
+            const Gates::SingleQubitGate<> gain(std::ldexp(1., e) * Matrix::Identity(2, 2));
+            const auto select = [&](const Matrix &op) {
+                sim.ApplyOperatorAndNormalize(Gates::AppliedGate<>(op, 0, 1, 2));
+            };
+            const Matrix identity = Matrix::Identity(dim, dim);
+            sim.ApplyOperator(gain, 2);
+            Throws<std::runtime_error>([&] { select(Matrix::Zero(dim, dim)); }, "Scaled zero branch accepted");
+            Throws<std::runtime_error>([&] { select(1E-7 * identity); }, "Scaled unresolved branch accepted");
+            Throws<std::runtime_error>([&] { select(1E200 * identity); }, "Unrepresentable relative gain accepted");
+            select(identity);
+            Close(sim.Trace(), 1., "The normalized identity retained an extreme input scale");
+            Close(sim.getUnnormalizedDensityMatrix(), before, "Scaled postselection lost the input coherence");
+            sim.ApplyOperator(gain, 2);
+            Matrix one = Matrix::Zero(dim, dim);
+            for (int j = 1; j < dim; j += 2)
+                one(j, j) = 1.;
+            select(one);
+            Close(sim.Trace(), 1., "Scaled projection did not normalize");
+            Close(sim.getBasisStateMatrixElement(3, 3), 1., "Scaled projection selected the wrong state");
+        }
+
+    // A cap-one cut changes the trace. The weight test must precede
+    // either optional repair, and a failed trial must undo its cut.
+    for (int e : {-550, 550})
+        for (int dim : {4, 8})
+            for (int flags = 0; flags < 4; ++flags)
+            {
+                Sim sim(3);
+                sim.setToMixtureOfBasisStates(std::vector<std::pair<size_t, double>>{{0, .75}, {3, .25}});
+                sim.ApplyOperator(Gates::SingleQubitGate<>(std::ldexp(1., e) * Matrix::Identity(2, 2)), 2);
+                sim.setLimitBondDimension(1);
+                sim.setHermitizeAfterTruncation(flags & 1);
+                sim.setRestoreTraceAfterTruncation(flags & 2);
+                const auto bonds = sim.getBondDimensions();
+                const auto saved = std::dynamic_pointer_cast<TensorNetworks::MPOSimulatorBaseState>(sim.getState());
+                const Matrix identity = Matrix::Identity(dim, dim);
+                const Gates::AppliedGate<> weak(Matrix(1E-7 * identity), 0, 1, 2);
+                Throws<std::runtime_error>([&] { sim.ApplyOperatorAndNormalize(weak); },
+                                           "A repair hid a weak postselection on a scaled state");
+                const auto after = std::dynamic_pointer_cast<TensorNetworks::MPOSimulatorBaseState>(sim.getState());
+                Require(after->scaleExponent == saved->scaleExponent && sim.getBondDimensions() == bonds,
+                        "A failed scaled cut changed the original scale or bonds");
+                sim.ApplyOperatorAndNormalize(Gates::AppliedGate<>(identity, 0, 1, 2));
+                Close(sim.Trace(), 1., "Scaled cut and repairs lost normalization");
+                Close(sim.getBasisStateMatrixElement(0, 0), 1., "Scaled cut retained the wrong branch");
+            }
+}
+
 inline void ScaledOperatorRange()
 {
     // Do not materialize the intermediate trace: its exponent can lie outside
@@ -1757,6 +1858,9 @@ inline bool Run()
         {"wide diagonal on fixed input bits", WideDiagonalSupport<Simulator>},
         {"direct wide diagonal on fixed input bits", WideDiagonalSupport<Implementation>},
         {"scaled operator range", ScaledOperatorRange},
+        {"repeated raw filters", RepeatedRawFilters},
+        {"scaled normalized filters", ScaledPostselection<Simulator>},
+        {"direct scaled normalized filters", ScaledPostselection<Implementation>},
         {"disjoint compression order", DisjointCuts},
         {"stale canonical environments", StaleEnvironments},
         {"wide and scaled sampling", WideSampling},

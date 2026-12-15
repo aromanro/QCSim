@@ -1208,17 +1208,20 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             const Eigen::Matrix2cd drawn = kraus[chosen];
             // Read from the density matrix the weights came from; after the weights were read again on the canonical
             // form the branch below is taken whatever the operator.
-            const bool rankOne = !canonical && (!keepNonzeroSingularValues || drawn.determinant() == 0.) &&
-                                 LeavesOneState(drawn, rho, weights[chosen]);
-            if (canonical || (!rankOne && ProjectionLike(drawn)))
+            // A jump, reset or basis projector with a zero output row fixes the bit
+            // exactly. The draw has already established a nonzero branch.
+            const bool fixedBit = (drawn(0, 0) == 0. && drawn(0, 1) == 0.) || (drawn(1, 0) == 0. && drawn(1, 1) == 0.);
+            const bool projects = fixedBit || ProjectionLike(drawn);
+            const bool rankOne =
+                !canonical && (fixedBit || (projects && (!keepNonzeroSingularValues || drawn.determinant() == 0.) &&
+                                            LeavesOneState(drawn, rho, weights[chosen])));
+            if (canonical || (!rankOne && projects))
             {
                 // A near-null operator, of which what was a small part of the state is now most, or one that nearly
                 // projects without leaving the site in one state: the lambdas know a small weight only to the
                 // rounding of the largest, and explicit environments would go on from Gram matrices that have all
                 // but lost their rank. The canonical form is rebuilt from the tensors, which also normalizes the
-                // state from them; the scale applied here only keeps the numbers in range. Both are rare: the first
-                // needs a state nearly orthogonal to the operator, the second a damping of all but a hundredth of
-                // an amplitude.
+                // state from them; the scale applied here only keeps the numbers in range.
                 ApplySingleQubitGate(gammas[qubit], scaled);
                 NormalizeLoneSite();
                 RestoreCanonicalForm(false);
@@ -1237,6 +1240,9 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             // the rest holds: the site is split again where the projection left it.
             if (rankOne)
                 RegaugeSite(qubit, drawn);
+            // Check the tensor only for strong amplification or a weak local population.
+            else if (scaled.squaredNorm() > 4. || rho.determinant().real() <= DensityRounding)
+                BalanceAmplifiedSite(qubit);
         });
         return chosen;
     }
@@ -1814,18 +1820,38 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         return threshold - lower > 2. * doubt && accumulated - threshold > 2. * doubt;
     }
 
-    // Whether an operator nearly projects: its smallest singular value is below about a hundredth of the others.
-    // From the determinant, the product of the singular values, against the squared Frobenius norm, their sum of
-    // squares: for two of them s and r s, |det| / norm^2 is r / (1 + r^2).
+    // A small determinant can encode a completely resolved second direction, as in
+    // diag(1, 2^-55). Neither a rank-one replacement nor a global numerical rank
+    // cut is safe there: a later conditional filter can recover both directions.
+    // Only treat the determinant as zero within the rounding of its own products.
     static bool ProjectionLike(const Eigen::Matrix2cd &op)
     {
-        return !(std::abs(op.determinant()) > 1e-2 * op.squaredNorm());
+        const auto first = op(0, 0) * op(1, 1), second = op(0, 1) * op(1, 0);
+        const double determinant = std::abs(first - second);
+        return determinant <= 1e-14 * op.squaredNorm() &&
+               determinant <= AmplitudeRounding * (std::abs(first) + std::abs(second));
     }
 
-    // Whether a one-site operator has rank one, to rounding: a projection in the wide sense, |a><b|.
-    static bool RankOne(const Eigen::Matrix2cd &op)
+    // Repeated postselection can grow a site's entries while shrinking the
+    // weight in its neighbors. Before the next split sees this ill-conditioned
+    // basis, absorb the adjacent transfers into the site without a rank cut.
+    void BalanceAmplifiedSite(IndexType site)
     {
-        return !(std::abs(op.determinant()) > 1e-14 * op.squaredNorm());
+        const auto &gamma = gammas[site];
+        const bool left = gamma.dimension(0) > 1, right = gamma.dimension(2) > 1;
+        if ((!left && !right) ||
+            Eigen::Map<const Eigen::VectorXcd>(gamma.data(), gamma.size()).cwiseAbs2().maxCoeff() <= 16. * 16.)
+            return;
+        if (left)
+        {
+            LeftCanonicalizeSite(site - 1, true);
+            leftValid = std::min(leftValid, site - 1);
+        }
+        if (right)
+        {
+            RightCanonicalizeSite(site + 1, true);
+            rightValid = std::max(rightValid, site + 1);
+        }
     }
 
     // The state a rank-one operator |a><b| leaves the site in: its column of larger norm, normalized (the columns
@@ -1843,14 +1869,12 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
 
     // Whether an operator leaves the site in one state whatever the rest holds, so that the site can be split again
     // around that state (see RegaugeSite). An operator of rank one does, on any state. One that has rank one only
-    // to rounding, as diag(1, 1e-15), does not on a state that holds little of what it keeps: what it leaves outside
+    // to rounding need not on a state that holds little of what it keeps: what it leaves outside
     // its larger direction is then part of the result, or all of it. So the test is on the state. `rho` is the
     // density matrix of the site before the operator and `weight` = tr(op rho op^dagger); the part of that weight
     // outside the direction kept has to be below the rounding of the amplitudes.
     static bool LeavesOneState(const Eigen::Matrix2cd &op, const Eigen::Matrix2cd &rho, double weight)
     {
-        if (!RankOne(op))
-            return false;
         const Eigen::Vector2cd a = KeptDirection(op);
         // <a_perp| op, with a_perp = (-conj(a1), conj(a0)) the state orthogonal to a
         const Eigen::RowVector2cd outside = -a[1] * op.row(0) + a[0] * op.row(1);
@@ -1991,13 +2015,22 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     // The two physical slices occupy consecutive groups of rows. If one is absent, factor only the
     // other and embed Q back into its original rows. A full QR can introduce rounding noise or complete
     // a rank-deficient basis in the absent slice. Clearing that part of Q afterwards would lose orthogonality.
-    template <class Derived> MatrixClass SiteQR(const Eigen::MatrixBase<Derived> &matrix, MatrixClass &triangular) const
+    template <class Derived>
+    MatrixClass SiteQR(const Eigen::MatrixBase<Derived> &matrix, MatrixClass &transfer, bool direct) const
     {
         const IndexType half = matrix.rows() / 2;
         const bool zero = EmptyPhysicalSlice(matrix.topRows(half)), one = EmptyPhysicalSlice(matrix.bottomRows(half));
         const IndexType rows = zero != one ? half : matrix.rows();
         const IndexType start = zero && !one ? half : 0;
         const IndexType rank = std::min(matrix.cols(), rows);
+        // A full bond already spans the entire local basis. While balancing
+        // a strong filter we can transfer the matrix directly against I,
+        // avoiding QR roundoff in the weak component to be amplified.
+        if (direct && rows == matrix.rows() && rows == matrix.cols())
+        {
+            transfer = matrix;
+            return MatrixClass::Identity(rows, rows);
+        }
 #ifdef QCSIM_USE_LAPACKE
         // The usual transfer is tall and needs all its columns. Reuse the
         // factorization buffer for Q and the same worker policy as the SVD.
@@ -2012,14 +2045,14 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             auto *factors = reinterpret_cast<lapack_complex_double *>(tau.data());
             if (LAPACKE_zgeqrf(LAPACK_COL_MAJOR, m, n, data, m, factors) == 0)
             {
-                triangular = Q.topRows(rank).template triangularView<Eigen::Upper>();
+                transfer = Q.topRows(rank).template triangularView<Eigen::Upper>();
                 if (LAPACKE_zungqr(LAPACK_COL_MAJOR, m, n, n, data, m, factors) == 0)
                     return Q;
             }
         }
 #endif
         Eigen::HouseholderQR<MatrixClass> qr(matrix.middleRows(start, rows));
-        triangular = qr.matrixQR().topRows(rank).template triangularView<Eigen::Upper>();
+        transfer = qr.matrixQR().topRows(rank).template triangularView<Eigen::Upper>();
         if (rows == matrix.rows())
             return qr.householderQ() * MatrixClass::Identity(rows, rank);
         MatrixClass Q = MatrixClass::Zero(matrix.rows(), rank);
@@ -2027,9 +2060,52 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         return Q;
     }
 
+    // Contracting a strongly amplified site can subtract nearly equal
+    // products. A fused last multiply-add alone leaves the rounding of the
+    // first product in the weak sector. Retain both product and sum errors
+    // for the small transfers where cancellation is most pronounced.
+    template <class Left, class Right>
+    static void TransferSite(Eigen::Map<MatrixClass> output, const Left &left, const Right &right, bool balance)
+    {
+        if (!balance || left.cols() > 32)
+        {
+            output.noalias() = left * right;
+            return;
+        }
+
+        struct Sum
+        {
+            double value = 0., error = 0.;
+
+            void Add(double a, double b)
+            {
+                const double product = a * b;
+                const double next = value + product;
+                const double delta = next - value;
+                error += std::fma(a, b, -product) + ((value - (next - delta)) + (product - delta));
+                value = next;
+            }
+        };
+
+        for (IndexType j = 0; j < output.cols(); ++j)
+            for (IndexType i = 0; i < output.rows(); ++i)
+            {
+                Sum real, imag;
+                for (IndexType k = 0; k < left.cols(); ++k)
+                {
+                    const auto a = left(i, k), b = right(k, j);
+                    real.Add(a.real(), b.real());
+                    real.Add(-a.imag(), b.imag());
+                    imag.Add(a.real(), b.imag());
+                    imag.Add(a.imag(), b.real());
+                }
+                output(i, j) = {real.value + real.error, imag.value + imag.error};
+            }
+    }
+
     // M = B_i reshaped as (L, 2R). QR of M^dagger gives M = R^dagger Q^dagger:
     // keep Q^dagger at this site and move R^dagger left. No lambda or rank cutoff.
-    void RightCanonicalizeSite(IndexType site)
+    void RightCanonicalizeSite(IndexType site, bool direct = false)
     {
         const GammaType &gamma = gammas[site];
         const IndexType L = gamma.dimension(0);
@@ -2040,14 +2116,15 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                 for (IndexType l = 0; l < L; ++l)
                     adjoint(physical * R + r, l) = std::conj(gamma(l, physical, r));
 
-        MatrixClass triangular;
-        const MatrixClass Q = SiteQR(adjoint, triangular);
+        MatrixClass transfer;
+        const MatrixClass Q = SiteQR(adjoint, transfer, direct);
         const IndexType rank = Q.cols();
         const GammaType &previous = gammas[site - 1];
         const IndexType previousL = previous.dimension(0);
         const Eigen::Map<const MatrixClass> previousMatrix(previous.data(), 2 * previousL, L);
         GammaType newLeft(previousL, 2, rank);
-        Eigen::Map<MatrixClass>(newLeft.data(), 2 * previousL, rank).noalias() = previousMatrix * triangular.adjoint();
+        TransferSite(Eigen::Map<MatrixClass>(newLeft.data(), 2 * previousL, rank), previousMatrix, transfer.adjoint(),
+                     direct);
         GammaType newRight(rank, 2, R);
         for (IndexType physical = 0; physical < 2; ++physical)
             for (IndexType r = 0; r < R; ++r)
@@ -2354,20 +2431,20 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         lastRequired = trialRequired;
     }
 
-    void LeftCanonicalizeSite(IndexType site)
+    void LeftCanonicalizeSite(IndexType site, bool direct = false)
     {
         const auto &gamma = gammas[site];
         const IndexType L = gamma.dimension(0), R = gamma.dimension(2);
         const Eigen::Map<const MatrixClass> matrix(gamma.data(), 2 * L, R);
         MatrixClass transfer;
-        const MatrixClass Q = SiteQR(matrix, transfer);
+        const MatrixClass Q = SiteQR(matrix, transfer, direct);
         const IndexType rank = Q.cols();
         const auto &next = gammas[site + 1];
         const IndexType nextR = next.dimension(2);
         const Eigen::Map<const MatrixClass> nextMatrix(next.data(), R, 2 * nextR);
         GammaType newLeft(L, 2, rank), newRight(rank, 2, nextR);
         std::copy(Q.data(), Q.data() + Q.size(), newLeft.data());
-        Eigen::Map<MatrixClass>(newRight.data(), rank, 2 * nextR).noalias() = transfer * nextMatrix;
+        TransferSite(Eigen::Map<MatrixClass>(newRight.data(), rank, 2 * nextR), transfer, nextMatrix, direct);
         LambdaType placeholder = LambdaType::Ones(rank);
         gammas[site] = std::move(newLeft);
         gammas[site + 1] = std::move(newRight);

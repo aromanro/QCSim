@@ -10,6 +10,47 @@ namespace QC
 {
 namespace MPSKrausBoundary
 {
+inline void RecoverWeakBond()
+{
+    using namespace TensorNetworkRegression;
+    // H on each side of a Bell pair cancels. The two diagonal filters
+    // attenuate opposite components by the same factor, recovering the pair.
+    Matrix bell = Matrix::Zero(8, 1);
+    bell(0, 0) = bell(6, 0) = std::sqrt(.5);
+    Matrix gate(4, 4); // CX(1,0) followed by H on both qubits
+    gate << 1., 1., 1., 1., 1., -1., -1., 1., 1., 1., -1., -1., 1., -1., 1., -1.;
+    gate *= .5;
+    Matrix expected(8, 1);
+    expected.topRows(4) = gate * bell.topRows(4);
+    expected.bottomRows(4) = gate * bell.bottomRows(4);
+    for (bool keep : {false, true})
+        for (int exponent : {30, 48, 52, 55})
+            for (int a : {1, 2})
+            {
+                const int b = 3 - a;
+                TensorNetworks::MPSSimulator sim(3);
+                sim.setKeepNonzeroSingularValues(keep);
+                sim.setLimitBondDimension(128);
+                sim.setLimitEntanglement(0.);
+                sim.ApplyGate(Gates::HadamardGate<>(), a);
+                sim.ApplyGate(Gates::CNOTGate<>(), b, a);
+                sim.ApplyGate(Gates::HadamardGate<>(), a);
+                Matrix filter = Matrix::Identity(2, 2);
+                filter(1, 1) = std::ldexp(1., -exponent);
+                sim.ApplyKrausOperator({filter}, .5, a);
+                sim.ApplyGate(Gates::HadamardGate<>(), b);
+                filter(1, 1) = 1.;
+                for (int remaining = exponent; remaining > 0; remaining -= 4)
+                {
+                    filter(0, 0) = std::ldexp(1., -std::min(remaining, 4));
+                    sim.ApplyKrausOperator({filter}, .5, b);
+                }
+                Close(sim.getRegisterStorage(), bell, "Opposite filters did not recover the Bell pair");
+                sim.ApplyGate(Gate(gate, 0, 1));
+                Close(sim.getRegisterStorage(), expected, "The next split lost a recovered MPS direction");
+            }
+}
+
 inline void ScaledChannels()
 {
     using namespace TensorNetworkRegression;
@@ -163,6 +204,7 @@ inline bool Run()
     try
     {
         ScaledChannels();
+        RecoverWeakBond();
         const Matrix id = Matrix::Identity(2, 2), pairId = Matrix::Identity(4, 4);
         Impl pair(2);
         Throws<std::domain_error>([&] { pair.ApplyKrausOperator({Matrix::Zero(4, 4)}, .5, 0, 1); },
