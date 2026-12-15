@@ -110,7 +110,9 @@ inline void CheckDisjointCuts()
     const Matrix identity = Matrix::Identity(4, 4);
     for (bool splitBranch : {false, true})
     {
-        MPSSimulator mps(splitBranch ? 5 : 4);
+        // A physical identity explicitly re-splits its bond. The mapped
+        // simulator can apply a logical identity without any compression.
+        TensorNetworks::MPSSimulatorImpl mps(splitBranch ? 5 : 4);
         mps.SetMultithreading(false);
         mps.ApplyGate(Gates::RyGate<>(2. * std::asin(std::sqrt(splitBranch ? 0.4 : 0.2))), 0);
         for (int q = 1; q <= 3; ++q)
@@ -353,9 +355,111 @@ inline void CheckCappedCircuit()
     check("MPS routed gate disagrees with compressed physical swaps");
 }
 
+inline void CheckLogicalPermutations()
+{
+    const Matrix id = Matrix::Identity(4, 4), triple = Matrix::Identity(8, 8);
+    const Matrix swap = Gates::SwapGate<>().getRawOperatorMatrix(), zero = Matrix::Zero(4, 4);
+    const Complex phase(0., 1.);
+    for (int other : {1, 4})
+    {
+        MPSSimulator sim(5);
+        sim.ApplyGate(Gates::HadamardGate<>(), 0);
+        sim.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+        sim.setLimitBondDimension(1);
+        const auto initial = sim.getRegisterStorage();
+        const auto exchanged = ApplyDense(initial, swap, {0, other});
+        const auto bonds = sim.getBondDimensions(), positions = sim.getQubitsMap();
+        int cuts = 0, routes = 0, updates = 0;
+        sim.setCutObserver([&](const auto &) { ++cuts; });
+        sim.SetMeetingPositionCallback([&](const auto &) {
+            ++routes;
+            return 0;
+        });
+        sim.SetBondDimensionCallback([&](const auto &) { ++updates; });
+        sim.ApplyGate(Gate(id, 0, other));
+        sim.ApplyGate(Gate(triple, 0, other, 2));
+        Require(sim.ApplyKrausOperator({id}, .7, 0, other) == 0 &&
+                    sim.ApplyKrausOperator({.6 * id, .8 * id}, .7, 0, other) == 1,
+                "Identity trajectory selected the wrong index");
+        Close(sim.getRegisterStorage(), initial, "An identity applied the lowered bond cap");
+        sim.ApplyGate(Gate(Matrix(-phase * swap), 0, other));
+        Close(sim.getRegisterStorage(), Matrix(-phase * exchanged), "A scalar SWAP lost its phase or placement");
+        sim.ApplyGate(Gates::SwapGate<>(), 0, other);
+        sim.ApplyGate(Gate(Matrix(phase * std::ldexp(1., -700) * triple), 0, other, 2));
+        Close(sim.getRegisterStorage(), initial, "A scaled three-site identity lost its phase");
+        Require(sim.ApplyKrausOperator({zero, .6 * swap, .8 * phase * swap}, .7, 0, other) == 2,
+                "SWAP trajectory selected the wrong phase");
+        Close(sim.getRegisterStorage(), Matrix(phase * exchanged), "The sampled SWAP was not applied");
+        Require(sim.ApplyKrausOperator({id, -phase * swap}, .5, other, 0) == 1,
+                "A mixed permutation trajectory mishandled the exact boundary");
+        Close(sim.getRegisterStorage(), initial, "Mixed permutations changed the normalized vector");
+        Require(sim.ApplyKrausOperator({zero, std::ldexp(1., -900) * id, std::ldexp(1., 900) * swap}, 0., 0, other) ==
+                    1,
+                "A zero draw skipped a tiny positive coefficient");
+        Throws<std::domain_error>([&] { sim.ApplyKrausOperator({zero, zero}, .4, 0, other); },
+                                  "All-zero scalar channel was accepted");
+        Throws<std::domain_error>([&] { sim.ApplyGate(Gate(zero, 0, other)); }, "Zero scalar gate was accepted");
+        Matrix invalid = id;
+        invalid(2, 1) = std::numeric_limits<double>::quiet_NaN();
+        Throws<std::invalid_argument>([&] { sim.ApplyKrausOperator({id, invalid}, 0., 0, other); },
+                                      "An invalid later operator escaped validation");
+        Require(sim.getQubitsMap() == positions && sim.getBondDimensions() == bonds && !cuts && !routes && updates == 9,
+                "A scalar permutation routed, cut or misreported an update");
+    }
+
+    // Test all positions of the spectator, in a nontrivial argument order.
+    const int sites[] = {4, 0, 2};
+    for (int a = 0; a < 2; ++a)
+        for (int b = a + 1; b < 3; ++b)
+        {
+            MPSSimulator chain(5);
+            chain.ApplyGate(Gates::HadamardGate<>(), 0);
+            chain.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+            chain.ApplyGate(Gates::PauliXGate<>(), 4);
+            chain.setLimitBondDimension(1);
+            const auto before = chain.getRegisterStorage();
+            const auto expected = ApplyDense(before, swap, {sites[a], sites[b]});
+            auto positions = chain.getQubitsMap();
+            std::swap(positions[sites[a]], positions[sites[b]]);
+            Matrix op = Matrix::Zero(8, 8);
+            for (int j = 0; j < 8; ++j)
+            {
+                const int different = ((j >> a) ^ (j >> b)) & 1;
+                op(j ^ (different << a) ^ (different << b), j) = .5 * phase;
+            }
+            chain.ApplyGate(Gate(op, sites[0], sites[1], sites[2]));
+            Close(chain.getRegisterStorage(), Matrix(phase * expected), "Three-site SWAP lost a phase or spectator");
+            Require(chain.getQubitsMap() == positions && chain.getMaxBondDimension() == 2,
+                    "Unconditional three-site SWAP changed the wrong labels or spent a cut");
+        }
+
+    MPSSimulator sim(4);
+    sim.SetSeed(412);
+    auto reference = sim.CloneWithRandomState();
+    Throws<std::domain_error>([&] { sim.ApplyKrausOperatorSeeded({zero}, 0, 3); },
+                              "A zero seeded trajectory was accepted");
+    const Matrix local = Matrix::Identity(2, 2);
+    for (int i = 0; i < 32; ++i)
+        Require(sim.ApplyKrausOperatorSeeded({id, id}, 0, 3) == reference->ApplyKrausOperatorSeeded({local, local}, 0),
+                "A seeded identity did not consume exactly one draw");
+
+    sim.ApplyGate(Gates::HadamardGate<>(), 0);
+    sim.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+    sim.setStageIndependentGates(true);
+    sim.setLimitBondDimension(1);
+    const Vector before = sim.getRegisterStorage();
+    sim.ApplyGates({Gate(id, 0, 1), Gate(Gates::ControlledZGate<>().getRawOperatorMatrix(), 2, 3)});
+    Close(sim.getRegisterStorage(), before, "Staging spent a projection on an identity");
+    Matrix almostIdentity = id;
+    almostIdentity(3, 0) = 1E-14;
+    MPSSimulator weak(2);
+    weak.ApplyGate(Gate(almostIdentity, 0, 1));
+    Require(std::abs(weak.getRegisterStorage()[3] - 1E-14) < 1E-20, "Near-identity was treated as exact");
+}
+
 inline void CheckStagedPairs()
 {
-    const Matrix id = Matrix::Identity(4, 4);
+    const Matrix phase = Gates::ControlledZGate<>().getRawOperatorMatrix();
     for (bool cap : {false, true})
     {
         MPSSimulator sim(8);
@@ -367,7 +471,7 @@ inline void CheckStagedPairs()
             sim.setLimitBondDimension(1);
         auto serial = sim.Clone();
         sim.setStageIndependentGates(true);
-        const std::vector<Gate> gates{Gate(id, 7, 6), Gate(id, 3, 2), Gate(Unitary(4, 154), 4, 5),
+        const std::vector<Gate> gates{Gate(phase, 7, 6), Gate(phase, 3, 2), Gate(Unitary(4, 154), 4, 5),
                                       Gate(Unitary(4, 155), 0, 1), Gate(Unitary(4, 156), 0, 2)};
         sim.ApplyGates(gates);
         for (const auto &gate : gates)
@@ -501,6 +605,7 @@ inline bool Run()
         CheckGaugeSupport();
         CheckCutObserver();
         CheckRoutedObserverAssignment();
+        CheckLogicalPermutations();
         CheckStagedPairs();
         CheckMeetingPolicy();
         CheckCappedCircuit();

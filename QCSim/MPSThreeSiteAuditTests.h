@@ -564,8 +564,10 @@ inline void CheckRejectedFilterRollback()
     });
     reference->SetBondDimensionCallback([&](const auto &value) { referenceDimensions.push_back(value); });
     reference->SetBondDimensionSummaryCallback([&](auto value) { referenceMaxima.push_back(value); });
-    reference->ApplyGate(Gate(Matrix::Identity(8, 8), 0, 2, 4));
-    routed.ApplyGate(Gate(Matrix(Matrix::Identity(8, 8) * 0.5), 0, 2, 4));
+    Matrix phase = Matrix::Identity(8, 8);
+    phase(7, 7) = -1.;
+    reference->ApplyGate(Gate(phase, 0, 2, 4));
+    routed.ApplyGate(Gate(Matrix(phase * 0.5), 0, 2, 4));
     Close(routed.getRegisterStorage(), routedBefore, "Successful MPS filter changed normalized state");
     Require(notifications == 6, "Successful MPS filter changed per-swap bond notification counts");
     Require(observedDimensions == referenceDimensions && observedMaxima == referenceMaxima,

@@ -1262,8 +1262,7 @@ template <bool MPO, class Simulator> void CheckRoutedCutRollback()
     // Keep a scalar action on the occupied inputs while requiring a real
     // split. An exact identity can bypass routing and has no cuts to report.
     Matrix trial = .5 * Matrix::Identity(8, 8);
-    if constexpr (MPO)
-        trial(7, 7) = -.5;
+    trial(7, 7) = -.5;
     bonds.clear();
     filter(Gate(trial, 0, 1, 2));
     Require(bonds == std::vector<Eigen::Index>{1, 0}, "Adjacent filter lost or reordered its committed cuts");

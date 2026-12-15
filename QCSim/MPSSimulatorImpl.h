@@ -694,6 +694,18 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         return result;
     }
 
+    // Projecting orthonormal rows onto the columns of V loses a positive
+    // semidefinite Gram matrix. Its diagonal bounds every off-diagonal.
+    // A weak incoming Schmidt value can hide this loss in the weighted norm.
+    bool LostRightIsometry(IndexType site) const
+    {
+        if (site == 0 || lambdas[site - 1].tail(1)[0] >= std::sqrt(std::numeric_limits<double>::epsilon()))
+            return false;
+        const auto &b = gammas[site];
+        const Eigen::Map<const MatrixClass> rows(b.data(), b.dimension(0), 2 * b.dimension(2));
+        return (rows.rowwise().squaredNorm().array() - 1.).abs().maxCoeff() > DensityRounding;
+    }
+
     bool MeasureCanonicalQubit(IndexType qubit, double rndVal, IndexType next)
     {
         const auto [zeroMeasured, probability] = DrawCanonicalMeasurement(qubit, rndVal);
@@ -717,18 +729,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             for (IndexType q = qubit; q < next && lambdas[q].size() > 1; ++q)
             {
                 refresh(q);
-                // A tiny incoming Schmidt weight can hide an order-one loss
-                // of row orthogonality in the unweighted left tensor.
-                if (q > qubit && lambdas[q - 1].tail(1)[0] < std::sqrt(std::numeric_limits<double>::epsilon()))
-                {
-                    // The rows were orthonormal before projection onto V.
-                    // Their lost Gram matrix is positive semidefinite, so
-                    // its largest diagonal bounds every off-diagonal too.
-                    const auto &b = gammas[q];
-                    const Eigen::Map<const MatrixClass> rows(b.data(), b.dimension(0), 2 * b.dimension(2));
-                    if ((rows.rowwise().squaredNorm().array() - 1.).abs().maxCoeff() > DensityRounding)
-                        repair = q;
-                }
+                if (q > qubit && LostRightIsometry(q))
+                    repair = q;
             }
             // Rebuild these rows as right singular vectors. A gauge pass
             // preserves support and never applies a second rank cutoff.
@@ -1586,6 +1588,51 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     }
 
   private:
+    enum class ScalarAction
+    {
+        Other,
+        Identity,
+        Swap01,
+        Swap02,
+        Swap12
+    };
+
+    // Logical operations only. The physical simulator also uses an identity
+    // to split a particular bond, and a physical SWAP really moves tensors.
+    // Check every entry exactly: even a tiny coupling can be amplified later.
+    static ScalarAction ClassifyScalarAction(const MatrixClass &matrix)
+    {
+        const auto c = matrix(0, 0);
+        const IndexType dim = matrix.rows();
+        if (matrix(dim - 1, dim - 1) != c || !std::isfinite(c.real()) || !std::isfinite(c.imag()))
+            return ScalarAction::Other;
+        // Infer the putative exchange from the single-bit columns. In a
+        // triple it must act the same way for both values of the spectator.
+        IndexType a = 0, b = 0;
+        if (matrix(1, 1) != c)
+        {
+            a = 1;
+            b = dim == 4 || matrix(2, 1) == c ? 2 : 4;
+        }
+        else if (dim == 8 && matrix(2, 2) != c)
+        {
+            a = 2;
+            b = 4;
+        }
+        if (a && matrix(b, a) != c)
+            return ScalarAction::Other;
+        for (IndexType j = 0; j < dim; ++j)
+        {
+            const IndexType row = bool(j & a) != bool(j & b) ? j ^ (a | b) : j;
+            for (IndexType i = 0; i < dim; ++i)
+                if (matrix(i, j) != (i == row ? c : std::complex<double>{}))
+                    return ScalarAction::Other;
+        }
+        if (a == 0)
+            return ScalarAction::Identity;
+        return b == 2 ? ScalarAction::Swap01 : a == 1 ? ScalarAction::Swap02 : ScalarAction::Swap12;
+    }
+
     // A one-site unitary cancels against its adjoint in every Gram containing the site. A matrix accepted
     // by the looser gate tolerance (or marked unitary by the caller) can still accumulate a norm error.
     void ApplySingleQubitUnitary(IndexType site, const MatrixClass &matrix)
@@ -2941,8 +2988,26 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             return true;
         }
 
-        RunMaybeSingleThreaded(enableMultithreading, split);
-        return moved;
+        bool repaired = false;
+        RunMaybeSingleThreaded(enableMultithreading, [&]() {
+            split();
+            if (dontApplyGate || !canonicalFormExact || !LostRightIsometry(qubit1))
+                return;
+            // Make the affected site the right factor of its incoming
+            // bond. Only continue left if transferring the defect exposes
+            // another weak basis. No user compression or gate is repeated.
+            if (activeRollback.tensors)
+                activeRollback.tensors->SaveRest(*this);
+            IndexType q = qubit1;
+            do
+            {
+                --q;
+                DecomposeAndSetGammasImpl(ConstructTheta(gate, q, true, false, false), q, q + 1, SplitPurpose::Gauge,
+                                          lambdas[q].size());
+            } while (LostRightIsometry(q));
+            repaired = true;
+        });
+        return moved || repaired;
     }
 
     // ---- gauge mode (see ApplyKrausOperator) ----
@@ -3924,6 +3989,12 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             const IndexType a = placement ? (*placement)[target] : static_cast<IndexType>(target);
             const IndexType b = placement ? (*placement)[control] : static_cast<IndexType>(control);
             const IndexType first = std::min(a, b);
+            // A logical permutation changes the placement. A weak incoming
+            // bond may need a gauge repair outside its pair. Both go through
+            // the serial path before staging any more independent splits.
+            if ((placement && ClassifyScalarAction(m) != ScalarAction::Other) ||
+                (first && lambdas[first - 1].tail(1)[0] < std::sqrt(std::numeric_limits<double>::epsilon())))
+                break;
             if (std::abs(a - b) != 1 || std::any_of(pairs.begin(), pairs.begin() + count,
                                                     [&](const Pair &p) { return std::abs(p.first - first) < 2; }))
                 break;

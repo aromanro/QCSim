@@ -390,11 +390,13 @@ class MPSSimulator : public MPSSimulatorInterface,
         if (gateQubits > 1)
             MPSSimulatorImpl::RequireGateMatrixSize(gate.getRawOperatorMatrix(), gateQubits);
 
-        // A SWAP only exchanges where the two logical qubits live, so it is applied to the map:
-        // no routing, no tensor update, no truncation and no bond dimension change to report
-        if (gateQubits == 2 && gate.isSwapGate() && qubit != controllingQubit1)
+        if (gateQubits == 2 && qubit != controllingQubit1 &&
+            TryScalarGate(gate.getRawOperatorMatrix(), qubit, controllingQubit1))
         {
-            ExchangeQubitPositions(qubit, controllingQubit1);
+            // Named SWAPs historically only exchange labels. Matrix updates
+            // still report their final dimensions, with no intermediate cuts.
+            if (!gate.isSwapGate() && (bondDimensionCallback || bondDimensionSummaryCallback))
+                NotifyBondDimensions();
             return;
         }
 
@@ -441,6 +443,39 @@ class MPSSimulator : public MPSSimulatorInterface,
     }
 
   private:
+    using ScalarAction = MPSSimulatorImpl::ScalarAction;
+
+    static std::complex<double> ScaledCoefficient(std::complex<double> z, int exponent)
+    {
+        return {std::ldexp(z.real(), -exponent), std::ldexp(z.imag(), -exponent)};
+    }
+
+    void ApplyScalarAction(ScalarAction action, std::complex<double> c, IndexType qubit, IndexType other)
+    {
+        // The magnitude cancels on normalization. Preserve the selected
+        // coefficient's phase even if its squared norm is outside double.
+        if (c == std::complex<double>{})
+            throw std::domain_error("A zero operator cannot produce a normalized MPS");
+        if (c.imag() != 0. || c.real() < 0.)
+        {
+            const auto z = ScaledCoefficient(c, std::ilogb(std::max(std::abs(c.real()), std::abs(c.imag()))));
+            const auto phase = z / std::abs(z);
+            impl.ApplySingleQubitUnitary(qubitsMap[qubit], phase * MatrixClass::Identity(2, 2));
+        }
+        if (action != ScalarAction::Identity)
+            ExchangeQubitPositions(qubit, other);
+    }
+
+    bool TryScalarGate(const MatrixClass &matrix, IndexType qubit, IndexType other, IndexType third = 0)
+    {
+        const auto action = MPSSimulatorImpl::ClassifyScalarAction(matrix);
+        if (action == ScalarAction::Other)
+            return false;
+        ApplyScalarAction(action, matrix(0, 0), action == ScalarAction::Swap12 ? third : qubit,
+                          action == ScalarAction::Swap02 ? third : other);
+        return true;
+    }
+
     bool TryIsolatedControl(const MatrixClass &matrix, IndexType target, IndexType control)
     {
         const auto &site = impl.gammas[control];
@@ -475,8 +510,12 @@ class MPSSimulator : public MPSSimulatorInterface,
         const auto &matrix = gate.getRawOperatorMatrix();
         ThreeSite::Validate(matrix, static_cast<IndexType>(impl.getNrQubits()), qubit, controllingQubit1,
                             controllingQubit2);
-        if ((matrix.array() == std::complex<double>(0.)).all())
-            throw std::domain_error("A zero three-qubit operator cannot produce a normalized MPS");
+        if (TryScalarGate(matrix, qubit, controllingQubit1, controllingQubit2))
+        {
+            if (bondDimensionCallback || bondDimensionSummaryCallback)
+                NotifyBondDimensions();
+            return;
+        }
         if (!ThreeSite::IsUnitary(matrix))
         {
             WithRoutingRollback(
@@ -517,6 +556,48 @@ class MPSSimulator : public MPSSimulatorInterface,
     }
 
   private:
+    // Each c_k P_k has state-independent weight |c_k|^2. A trajectory
+    // applies just the selected permutation, even for a mixture of I and SWAP.
+    bool TryScalarTrajectory(const std::vector<MatrixClass> &kraus, double random, IndexType qubit, IndexType other,
+                             size_t &chosen)
+    {
+        if (kraus.empty())
+            return false;
+        double peak = 0.;
+        chosen = kraus.size();
+        for (size_t k = 0; k < kraus.size(); ++k)
+        {
+            const auto &matrix = kraus[k];
+            if (matrix.rows() != 4 || matrix.cols() != 4 ||
+                MPSSimulatorImpl::ClassifyScalarAction(matrix) == ScalarAction::Other)
+                return false;
+            const auto c = matrix(0, 0);
+            if (c != std::complex<double>{})
+            {
+                if (chosen == kraus.size())
+                    chosen = k;
+                peak = std::max({peak, std::abs(c.real()), std::abs(c.imag())});
+            }
+        }
+        if (chosen == kraus.size())
+            throw std::domain_error("No Kraus operator has any probability on this state");
+        // At zero the first nonzero branch wins, even below the scale of
+        // the largest coefficient. Use a common binary scale for other draws.
+        if (random != 0. && kraus.size() > 1)
+        {
+            const int exponent = std::ilogb(peak);
+            std::vector<double> weights(kraus.size());
+            double total = 0.;
+            for (size_t k = 0; k < kraus.size(); ++k)
+                total += weights[k] = std::norm(ScaledCoefficient(kraus[k](0, 0), exponent));
+            MPSSimulatorImpl::DrawOperator(weights.data(), weights.size(), total, 0., random, chosen);
+        }
+        const auto &selected = kraus[chosen];
+        ApplyScalarAction(selected(1, 1) == selected(0, 0) ? ScalarAction::Identity : ScalarAction::Swap01,
+                          selected(0, 0), qubit, other);
+        return true;
+    }
+
     size_t ApplyPairKraus(const std::vector<MatrixClass> &kraus, double random, IndexType qubit,
                           IndexType controllingQubit1, bool *committed)
     {
@@ -525,9 +606,17 @@ class MPSSimulator : public MPSSimulatorInterface,
             qubit == controllingQubit1)
             throw std::invalid_argument("Qubit index out of bounds");
         size_t chosen = 0;
+        MPSSimulatorImpl::RequireKrausDraw(random);
+        if (TryScalarTrajectory(kraus, random, qubit, controllingQubit1, chosen))
+        {
+            if (committed)
+                *committed = true;
+            if (bondDimensionCallback || bondDimensionSummaryCallback)
+                NotifyBondDimensions();
+            return chosen;
+        }
         if (abs(qubitsMap[qubit] - qubitsMap[controllingQubit1]) > 1)
         {
-            MPSSimulatorImpl::RequireKrausDraw(random);
             MPSSimulatorImpl::RequireTwoQubitKrausOperators(kraus);
             const auto routed = [&]() {
                 BringTwoQubitsTogether(qubit, controllingQubit1);
