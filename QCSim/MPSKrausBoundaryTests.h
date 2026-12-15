@@ -10,6 +10,47 @@ namespace QC
 {
 namespace MPSKrausBoundary
 {
+inline void SampleRotatedWeakBond()
+{
+    using namespace TensorNetworkRegression;
+    // Choose the first-site uniform in shot 1382 using this library's
+    // distribution. This seed puts the draw near 4.57e-9.
+    constexpr size_t seed = 15252, skip = 1382;
+    std::mt19937_64 engine(seed);
+    std::uniform_real_distribution<double> uniform(0., 1.);
+    for (size_t i = 0; i < 2 * skip; ++i)
+        uniform(engine);
+    const double draw = 1. - uniform(engine);
+    for (const double delta : {-1E-17, 1E-17})
+    {
+        TensorNetworks::MPSSimulator sim(2);
+        sim.ApplyGate(Gates::HadamardGate<>(), 0);
+        sim.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+        sim.ApplyGate(Gates::HadamardGate<>(), 0);
+        sim.ApplyGate(Gates::HadamardGate<>(), 1);
+        Matrix filter = Matrix::Identity(2, 2);
+        const double probability = draw + delta;
+        filter(0, 0) = std::sqrt(probability / (1. - probability));
+        sim.ApplyKrausOperator({filter}, .5, 1);
+        const Matrix state = sim.getRegisterStorage();
+        const double p0 = (std::norm(state(0, 0)) + std::norm(state(2, 0))) / state.squaredNorm();
+        Require((p0 > draw) == (delta > 0.), "Stored weak Bell sector did not bracket the draw");
+        sim.SetSeed(seed);
+        auto counts = sim.SampleCounts({0, 1}, skip + 1);
+        sim.SetSeed(seed);
+        const auto previous = sim.SampleCounts({0, 1}, skip);
+        const size_t earlier = previous.count(0) ? previous.at(0) : 0;
+        Require(counts[0] == earlier + size_t(draw < p0) && sim.MeasureNoCollapse().at(0) == (draw >= p0),
+                "MPS sampling lost the rotated weak Bell sector");
+        Close(sim.getRegisterStorage(), state, "Sampling changed the rotated Bell pair");
+        sim.SetSeed(seed);
+        sim.SampleCounts({0, 1}, skip);
+        const auto bits = sim.MeasureQubits({0, 1});
+        Require(bits.at(0) == (draw >= p0) && bits.at(1) == bits.at(0),
+                "Full MPS measurement lost the rotated weak Bell sector");
+    }
+}
+
 inline void RecoverWeakBond()
 {
     using namespace TensorNetworkRegression;
@@ -205,6 +246,7 @@ inline bool Run()
     {
         ScaledChannels();
         RecoverWeakBond();
+        SampleRotatedWeakBond();
         const Matrix id = Matrix::Identity(2, 2), pairId = Matrix::Identity(4, 4);
         Impl pair(2);
         Throws<std::domain_error>([&] { pair.ApplyKrausOperator({Matrix::Zero(4, 4)}, .5, 0, 1); },

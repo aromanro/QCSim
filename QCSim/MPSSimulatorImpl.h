@@ -3097,7 +3097,13 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     template <class Row> double SuffixWeight(IndexType bond, const MatrixClass &gram, const Row &row) const
     {
         const double weight = (row * gram.transpose()).dot(row).real();
-        if (weight > DensityRounding || EmptyPhysicalSlice(row))
+        // A rotated weak sector can cancel most of the diagonal contribution
+        // even above the absolute rounding floor. Check the size of those
+        // terms only for rare outcomes. A small row alone needs no extra QR.
+        constexpr double rare = 1E-3;
+        if (weight >= rare ||
+            (weight > DensityRounding && weight >= rare * row.cwiseAbs2().dot(gram.diagonal().real())) ||
+            EmptyPhysicalSlice(row))
             return std::max(weight, 0.);
         // A small residual of a quadratic form need not resolve the actual
         // branch. Accumulate the amplitudes first, then square them.

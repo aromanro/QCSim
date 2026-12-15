@@ -740,6 +740,118 @@ inline void TraceBoundariesAndCollapse()
     Require(sim.MeasureQubit(2) == scalar->MeasureQubit(2), "Full projection changed the next draw");
 }
 
+inline void JointSubsetCollapse()
+{
+    const std::set<Index> subset{0, 2, 5};
+    for (int e : {-550, 0, 550})
+    {
+        Simulator sim(6);
+        for (Index q = 0; q < 6; ++q)
+        {
+            sim.ApplyGate(Gates::RyGate<>(.61 + .15 * q), q);
+            sim.ApplyGate(Gates::RxGate<>(.27 + .06 * q), q);
+            if (q)
+                sim.ApplyGate(Gates::CNOTGate<>(), q, q - 1);
+        }
+        sim.ApplyAmplitudeDamping(3, .15);
+        sim.MoveAtBeginningOfChain({4, 1});
+        Matrix expected = sim.getDensityMatrix();
+        sim.ApplyOperator(Gates::SingleQubitGate<>(std::ldexp(1., e) * Matrix::Identity(2, 2)), 3);
+        sim.SetSeed(7123);
+        auto scalar = sim.CloneWithRandomState();
+        const auto bits = sim.MeasureQubits(subset);
+        const auto &mapping = scalar->getQubitsMap();
+        for (Index site = 0; site < 6; ++site)
+        {
+            const Index q = std::find(mapping.begin(), mapping.end(), site) - mapping.begin();
+            if (!subset.count(q))
+                continue;
+            Require(scalar->MeasureQubit(q) == bits.at(q), "Subset collapse changed the seeded outcome");
+            for (Index i = 0; i < expected.rows(); ++i)
+                if (bool((i >> q) & 1) != bits.at(q))
+                {
+                    expected.row(i).setZero();
+                    expected.col(i).setZero();
+                }
+        }
+        expected /= expected.trace();
+        Close(sim.getUnnormalizedDensityMatrix(), expected, "Joint projection disagrees with dense conditioning");
+        Close(scalar->getUnnormalizedDensityMatrix(), expected, "Scaled scalar collapse lost the conditional state");
+        Require(sim.MeasureNoCollapse() == scalar->MeasureNoCollapse(), "Joint projection changed the next RNG draw");
+    }
+
+    // The joint weight of 1101 fair bits cannot be represented by a double.
+    // Keep an unmeasured |+> in a gap and a Bell pair outside the interval.
+    Simulator wide(1104);
+    std::set<Index> selected;
+    for (Index q = 0; q <= 1102; ++q)
+    {
+        wide.ApplyGate(Gates::HadamardGate<>(), q);
+        if (q != 1 && q != 1102)
+            selected.insert(q);
+    }
+    wide.ApplyGate(Gates::CNOTGate<>(), 1103, 1102);
+    wide.SetSeed(413);
+    const auto outcome = wide.MeasureQubits(selected);
+    std::vector<bool> basis(1104);
+    for (auto [q, bit] : outcome)
+        basis[q] = bit;
+    Require(outcome.size() == selected.size(), "Long subset collapse omitted a bit");
+    Close(wide.Trace(), 1., "Rare joint projection lost its trace");
+    Close(wide.getBasisStateProbability(basis), .25, "Rare joint projection selected the wrong state");
+    Matrix spectator = Matrix::Zero(8, 8);
+    for (int r : {0, 1, 6, 7})
+        for (int c : {0, 1, 6, 7})
+            spectator(r, c) = .25;
+    Close(wide.PartialTrace({1, 1102, 1103}), spectator, "Projection damaged unmeasured coherence");
+    wide.ApplyGate(Gates::HadamardGate<>(), 1);
+    const auto next = wide.MeasureQubits({1, 1102});
+    Require(!next.at(1) && wide.MeasureQubit(1103) == next.at(1102), "Repeated partial collapse lost correlations");
+}
+
+inline void CollapseRollback()
+{
+    struct Inspectable : Implementation
+    {
+        using Implementation::Implementation;
+        using Implementation::rng;
+    };
+
+    // The first outcome has weight one for either bit. The next site's
+    // trace transfer cancels, but its individual branch weights overflow.
+    // An imported finite, nonphysical MPO can therefore fail mid-draw.
+    Inspectable sim(3);
+    sim.setToMixtureOfBasisStates(std::vector<std::pair<size_t, double>>{{0, .5}, {1, .5}});
+    auto before = std::static_pointer_cast<TensorNetworks::MPOSimulatorBaseState>(sim.getState());
+    auto &a = before->gammas[0], &b = before->gammas[1];
+    a.setZero();
+    b.setZero();
+    for (int bit = 0; bit < 2; ++bit)
+    {
+        a(0, bit, bit, 0) = 2.;
+        a(0, bit, bit, 1) = 1.;
+    }
+    b(0, 0, 0, 0) = std::numeric_limits<double>::max();
+    b(0, 1, 1, 0) = -b(0, 0, 0, 0);
+    b(1, 0, 0, 0) = 1.;
+    sim.setState(before);
+    sim.SetSeed(555);
+    const auto engine = sim.rng;
+    for (const auto &qubits : {std::set<Index>{0, 1}, std::set<Index>{0, 1, 2}})
+    {
+        Close(sim.GetProbability(0), .5, "Rollback fixture must be measurable at its first site");
+        Throws<std::runtime_error>([&] { sim.MeasureQubits(qubits); }, "Nonfinite late conditional accepted");
+        Require(sim.rng == engine, "A failed subset collapse consumed random draws");
+        const auto after = std::static_pointer_cast<TensorNetworks::MPOSimulatorBaseState>(sim.getState());
+        Require(after->scaleExponent == before->scaleExponent, "A failed projection changed the MPO scale");
+        for (size_t q = 0; q < before->gammas.size(); ++q)
+            Require(before->gammas[q].dimensions() == after->gammas[q].dimensions() &&
+                        std::equal(before->gammas[q].data(), before->gammas[q].data() + before->gammas[q].size(),
+                                   after->gammas[q].data()),
+                    "A failed subset collapse changed a tensor");
+    }
+}
+
 inline void SamplingCacheAndSavedStates()
 {
     Simulator sim(6), fresh(6);
@@ -925,6 +1037,21 @@ inline void NormalizationAndNoOpTrim()
 
 template <class Sim> void CheckBasisProbabilityNormalization()
 {
+    for (int e : {-550, 550})
+    {
+        Sim scaled(3);
+        scaled.ApplyGate(Gates::HadamardGate<>(), 0);
+        scaled.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+        scaled.ApplyOperator(Gates::SingleQubitGate<>(std::ldexp(1., e) * Matrix::Identity(2, 2)), 2);
+        Close(scaled.GetProbability(0), .5, "Raw global scale changed the marginal");
+        Close(scaled.getBasisStateProbability(3), .5, "Raw global scale changed the integer basis probability");
+        Close(scaled.getBasisStateProbability(std::vector<bool>{true, true}), .5,
+              "Raw global scale changed the vector basis probability");
+        const bool outcome = scaled.MeasureQubit(1);
+        Close(scaled.Trace(), 1., "Scaled single-site projection lost its trace");
+        Close(scaled.getBasisStateProbability(outcome ? 3 : 0), 1., "Scaled single-site collapse lost support");
+    }
+
     Sim sim(1);
     auto state = std::static_pointer_cast<TensorNetworks::MPOSimulatorBaseState>(sim.getState());
     for (const auto trace : {std::complex<double>{}, std::complex<double>{-1., 0.}, std::complex<double>{0., 1.},
@@ -937,7 +1064,20 @@ template <class Sim> void CheckBasisProbabilityNormalization()
                                    "Integer basis probability accepted an unsafe trace");
         Throws<std::runtime_error>([&] { sim.getBasisStateProbability(std::vector<bool>{false}); },
                                    "Vector basis probability accepted an unsafe trace");
+        Throws<std::runtime_error>([&] { sim.GetProbability(0); }, "Marginal accepted an unsafe trace");
+        Throws<std::runtime_error>([&] { sim.MeasureQubit(0); }, "Scalar collapse accepted an unsafe trace");
+        Throws<std::runtime_error>([&] { sim.MeasureQubits({0}); }, "Full collapse accepted an unsafe trace");
     }
+    // A positive external exponent cannot recover digits lost in cancellation.
+    state->gammas[0](0, 0, 0, 0) = 1.;
+    state->gammas[0](0, 1, 1, 0) = -1. + std::numeric_limits<double>::epsilon();
+    state->scaleExponent = 1100;
+    sim.setState(state);
+    Throws<std::runtime_error>([&] { sim.GetProbability(0); }, "Marginal accepted a cancellation residual");
+    Throws<std::runtime_error>([&] { sim.getBasisStateProbability(0); }, "Basis read accepted a cancellation residual");
+    Throws<std::runtime_error>([&] { sim.MeasureQubit(0); }, "Scalar collapse accepted a cancellation residual");
+    Throws<std::runtime_error>([&] { sim.MeasureQubits({0}); }, "Full collapse accepted a cancellation residual");
+    state->scaleExponent = 0;
     // Finite tensor entries can still overflow when contracted into a trace.
     state->gammas[0](0, 0, 0, 0) = std::numeric_limits<double>::max();
     state->gammas[0](0, 1, 1, 0) = std::numeric_limits<double>::max();
@@ -1945,6 +2085,28 @@ inline void CheckMeetingPolicy()
     Require(sim.GetPairRoutingMode() == 1 && sim.SetPairRoutingMode(2) && !sim.SetPairRoutingMode(-1) &&
                 !sim.SetPairRoutingMode(3) && sim.Clone()->GetPairRoutingMode() == 2,
             "The MPO cap-aware routing policy was not preserved");
+    {
+        Simulator chain(6);
+        for (int q = 0; q < 6; ++q)
+            chain.ApplyGate(Gates::RyGate<>(.75 + .119 * q), q);
+        for (int q = 0; q < 5; ++q)
+            chain.ApplyGate(Gates::CNOTGate<>(), q + 1, q);
+        Require(chain.SetPairRoutingMode(2) && chain.SetPairRoutingLookahead(0, 4) &&
+                    !chain.SetPairRoutingLookahead(1, 1) && !chain.SetPairRoutingLookahead(-1, 0) &&
+                    !chain.SetPairRoutingLookahead(0, 6),
+                "Invalid MPO lookahead was accepted");
+        auto planned = chain.Clone();
+        Require(chain.SetPairRoutingLookahead(-1, -1), "Could not clear the MPO lookahead");
+        planned->ApplyGate(Gates::CNOTGate<>(), 0, 5);
+        chain.ApplyGate(Gates::CNOTGate<>(), 0, 5);
+        Require(planned->getQubitsMap()[0] == 4 && planned->getQubitsMap()[4] == 3 && chain.getQubitsMap()[0] == 0,
+                "MPO routing did not place the following pair together");
+        planned->SetPairRoutingLookahead(-1, -1);
+        planned->ApplyGate(Gates::CNOTGate<>(), 0, 4);
+        chain.ApplyGate(Gates::CNOTGate<>(), 0, 4);
+        Close(planned->getUnnormalizedDensityMatrix(), chain.getUnnormalizedDensityMatrix(),
+              "Lookahead changed an exact MPO state");
+    }
     // The usual minimum-cost choice meets at 2. At 3 all swaps and
     // the final gate provably fit, using only the two exterior ranks.
     const int ranks[] = {4, 16, 4, 1, 1, 4, 1};
@@ -1960,6 +2122,7 @@ inline void CheckMeetingPolicy()
     sim.SetMeetingPositionCallback([](const auto &) { return 2; });
     sim.ApplyGate(Gates::CNOTGate<>(), 0, 5);
     Require(sim.getQubitsMap()[5] == 3, "The MPO routing policy overrode the callback");
+
     Close(smallest->getUnnormalizedDensityMatrix(), sim.getUnnormalizedDensityMatrix(),
           "Changing the MPO route altered the exact logical state");
 }
@@ -1997,6 +2160,8 @@ inline bool Run()
         {"sparse noncollapsing sampling", SparseSampling},
         {"automatic subset sampling", AutomaticSampling},
         {"scaled trace boundaries and mapped collapse", TraceBoundariesAndCollapse},
+        {"joint subset collapse", JointSubsetCollapse},
+        {"subset collapse rollback", CollapseRollback},
         {"transactional routing notifications", TransactionalNotifications},
         {"patch exception recovery", PatchExceptionRecovery},
         {"normalization and no-op trimming", NormalizationAndNoOpTrim},

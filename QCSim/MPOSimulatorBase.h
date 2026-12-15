@@ -812,10 +812,11 @@ class MPOSimulatorBase : public MPOSimulatorInterface
         if (qubit < 0 || qubit >= static_cast<IndexType>(gammas.size()))
             throw std::invalid_argument("Qubit index out of bounds");
 
-        const auto weights = LocalWeights(qubit);
-        const auto tr = weights[0] + weights[1];
-        RequireNormalizableTrace(tr);
-        return ClampProbability((weights[zeroVal ? 0 : 1] / tr).real());
+        int64_t exponent;
+        const auto weights = LocalWeights(qubit, exponent);
+        const auto total = MeasurementTotal(weights);
+        RequireMeasurementTrace(total, exponent);
+        return ClampProbability((weights[zeroVal ? 0 : 1] / total).real());
     }
 
     // samples a full computational basis outcome from the density matrix populations without
@@ -938,18 +939,25 @@ class MPOSimulatorBase : public MPOSimulatorInterface
 
     double getBasisStateProbability(size_t State) const override
     {
-        const std::complex<double> tr = Trace();
-        RequireNormalizableTrace(tr);
-
-        return ClampProbability((getBasisStateMatrixElement(State, State) / tr).real());
+        std::vector<bool> bits(gammas.size());
+        for (size_t q = 0; State && q < bits.size(); ++q, State >>= 1)
+            bits[q] = (State & 1) != 0;
+        return getBasisStateProbability(bits);
     }
 
     double getBasisStateProbability(const std::vector<bool> &State) const override
     {
-        const std::complex<double> tr = Trace();
-        RequireNormalizableTrace(tr);
-
-        return ClampProbability((getBasisStateMatrixElement(State, State) / tr).real());
+        const auto tr = TraceWithScale();
+        RequireMeasurementTrace(tr.value, tr.exponent - scaleExponent);
+        const auto entry = ContractScaledChain([&](IndexType q) {
+            const int bit = static_cast<size_t>(q) < State.size() && State[q];
+            return SiteSelectMatrix(q, bit, bit);
+        });
+        const auto ratio = ScaleByPowerOfTwo(entry.value / tr.value, entry.exponent - tr.exponent);
+        if (!IsFinite(ratio) ||
+            std::max(std::abs(ratio.real()), std::abs(ratio.imag())) >= 1. / std::numeric_limits<double>::epsilon())
+            throw std::runtime_error("Cannot resolve an MPO basis probability after trace cancellation");
+        return ClampProbability(ratio.real());
     }
 
     // this is costly (it builds the full 2^N x 2^N matrix) and it's meant only
@@ -1616,17 +1624,47 @@ class MPOSimulatorBase : public MPOSimulatorInterface
         return guard;
     }
 
-    std::array<std::complex<double>, 2> LocalWeights(IndexType q) const
+    // The global binary scale cancels from probabilities. Keep the legacy
+    // absolute safeguard for small, unfactored inputs (e.g. imported tensors).
+    void RequireMeasurementTrace(std::complex<double> total, int64_t exponent) const
+    {
+        // A factored attenuation may be ignored. A positive scale can
+        // compensate tiny prefixes left by earlier joint projections.
+        if (!exponent && scaleExponent <= 0)
+            return RequireNormalizableTrace(total);
+        if (IsFinite(total) && total.real() > 0.)
+        {
+            int e = 0;
+            const double fraction = std::frexp(total.real(), &e);
+            e += ClampExponent(exponent) + std::max(0, ClampExponent(scaleExponent));
+            constexpr int floor = 2 - std::numeric_limits<double>::digits; // epsilon = 0.5 * 2^floor
+            if (e > floor || (e == floor && fraction > .5))
+                return;
+        }
+        throw std::runtime_error("Cannot measure an MPO whose trace is not safely positive");
+    }
+
+    static std::complex<double> MeasurementTotal(const std::array<std::complex<double>, 2> &weights)
+    {
+        const auto total = weights[0] + weights[1];
+        // A large scale must not turn a cancellation residual into a probability.
+        const double reach = std::max(std::abs(weights[0].real()), std::abs(weights[0].imag()));
+        if (!IsFinite(total) ||
+            std::max(std::abs(total.real()), std::abs(total.imag())) <= std::numeric_limits<double>::epsilon() * reach)
+            throw std::runtime_error("Cannot measure an MPO with unresolved conditional weight");
+        return total;
+    }
+
+    // Return the common environment exponent separately. The overall
+    // scaleExponent cancels from both ratios and post-measurement states.
+    std::array<std::complex<double>, 2> LocalWeights(IndexType q, int64_t &exponent) const
     {
         const auto guard = PrepareBoundaries(q, q + 1);
         const auto &left = boundaries.prefix[q], &right = boundaries.suffix[q + 1];
-        const auto exponent = scaleExponent + left.exponent + right.exponent;
+        exponent = left.exponent + right.exponent;
         std::array<std::complex<double>, 2> weights;
         for (int b = 0; b < 2; ++b)
-        {
-            const auto weight = (left.value * MapSiteSlice(gammas[q], b, b) * right.value)(0, 0);
-            weights[b] = ScaleByPowerOfTwo(weight, exponent);
-        }
+            weights[b] = (left.value * MapSiteSlice(gammas[q], b, b) * right.value)(0, 0);
         return weights;
     }
 

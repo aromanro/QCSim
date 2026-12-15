@@ -84,7 +84,10 @@ inline Eigen::Index SupportedRank(const Eigen::MatrixXcd &input, const Eigen::Ve
     // Demand well resolved pivots after balancing. In particular, do not
     // restore cancellation noise in nearly dependent rows of comparable size.
     Eigen::FullPivLU<Eigen::MatrixXcd> lu(scaled);
-    lu.setThreshold(std::sqrt(std::numeric_limits<double>::epsilon()));
+    // Reserve a quarter of the significand for roundoff on the balanced
+    // matrix. A sqrt(epsilon) threshold loses resolved weak rotations.
+    const double eps = std::numeric_limits<double>::epsilon();
+    lu.setThreshold(std::sqrt(eps * std::sqrt(eps)));
     if (lu.rank() <= rank)
         return rank;
     // Balancing cannot tell us where an independent direction occurs in

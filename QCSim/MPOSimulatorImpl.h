@@ -464,18 +464,15 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         InvalidateCanonicalForm();
         const IndexType nrBonds = static_cast<IndexType>(lambdas.size());
 
-        // QR transfers every component to the left neighbor, without consulting stale
-        // lambdas or dropping small directions that a large left environment may amplify.
+        // Prepare orthonormal left environments. On the way back, split
+        // just the center site. Projecting a pair through a nearly singular
+        // left spectrum can destroy the isometry of a measured site.
         RunMaybeSingleThreaded(enableMultithreading, [&]() {
+            for (IndexType site = 0; site < nrBonds; ++site)
+                LeftCanonicalizeSite(site);
             for (IndexType site = nrBonds; site > 0; --site)
-                RightCanonicalizeSite(site);
+                RestoreSchmidtBond(site);
         });
-
-        // With orthonormal right environments, the left-to-right SVDs now see the
-        // actual operator Schmidt weights. The gauge sweep keeps all positive
-        // directions up to the existing bond dimension.
-        for (IndexType bond = 0; bond < nrBonds; ++bond)
-            ResplitBond(bond, false);
         canonicalFormValid = true;
         centerFirst = centerLast = 0;
     }
@@ -655,39 +652,19 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         if (qubit < 0 || qubit >= static_cast<IndexType>(gammas.size()))
             throw std::invalid_argument("Qubit index out of bounds");
 
-        const auto weights = LocalWeights(qubit);
-        const auto tr = weights[0] + weights[1];
-        RequireNormalizableTrace(tr);
-        const double prob0 = ResolvedProbability(ValidMeasurementProbability((weights[0] / tr).real()));
-        // the number is drawn whatever the probability, so that the sequence of a seed does not depend on it
-        const double drawn = uniformZeroOne(rng);
-        const bool zeroMeasured = prob0 >= 1. || drawn < prob0;
-
-        // Normalize by the actual post-projection trace, rather than by the probability
-        // normalized against the input trace. This also handles deliberately unnormalized MPOs:
-        // the outcome taken has a probability above the rounding, so its trace is not compared
-        // with a fixed bound, which would refuse ordinary outcomes of an operator of small trace.
-        // Only its size is checked: a truncated operator that is no longer Hermitian has a
-        // complex trace here, and is divided by it as before.
-        const int bit = zeroMeasured ? 0 : 1;
-        const auto postTrace = weights[bit];
-        if (!IsFinite(postTrace) || !(std::abs(postTrace) >= std::numeric_limits<double>::min()))
-            throw std::runtime_error("Cannot collapse an MPO state onto a zero-probability outcome");
-
-        const auto &source = gammas[qubit];
-        const IndexType L = source.dimension(0), R = source.dimension(3);
-        TensorType collapsedGamma(L, 2, 2, R);
-        collapsedGamma.setZero();
-        const int e = OutOfRangeExponent(std::abs(postTrace));
-        const auto factor = 1. / ScaleByPowerOfTwo(postTrace, -e);
-        for (IndexType r = 0; r < R; ++r)
-            for (IndexType l = 0; l < L; ++l)
-                collapsedGamma(l, bit, bit, r) = source(l, bit, bit, r) * factor;
-        gammas[qubit] = std::move(collapsedGamma);
-        scaleExponent -= e;
+        int64_t exponent;
+        const auto weights = LocalWeights(qubit, exponent);
+        const auto total = MeasurementTotal(weights);
+        RequireMeasurementTrace(total, exponent);
+        const double prob0 = ResolvedProbability(ValidMeasurementProbability((weights[0] / total).real()));
+        // Check before consuming a draw. All remaining operations are local
+        // and allocation-free, including for a deterministic outcome.
+        if ((prob0 > 0. && weights[0] == 0.) || (prob0 < 1. && weights[1] == 0.))
+            throw std::runtime_error("Cannot collapse an MPO onto a zero-probability outcome");
+        const bool bit = uniformZeroOne(rng) >= prob0 && prob0 < 1.;
+        ProjectSite(gammas[qubit], bit, CollapseFactor(weights[bit], exponent));
         InvalidateCanonicalForm(qubit, qubit);
-
-        return !zeroMeasured;
+        return bit;
     }
 
     std::unordered_map<IndexType, bool> MeasureQubits(const std::set<IndexType> &qubits) override
@@ -696,44 +673,106 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             if (qubit < 0 || qubit >= static_cast<IndexType>(gammas.size()))
                 throw std::invalid_argument("Qubit index out of bounds");
 
-        std::unordered_map<IndexType, bool> res;
-        if (qubits.size() == gammas.size())
+        std::unordered_map<IndexType, bool> result;
+        if (qubits.empty())
+            return result;
+        const auto first = *qubits.begin(), last = *qubits.rbegin();
+        if (qubits.size() == 1 && gammas.size() > 1)
         {
-            // Same physical order and one draw per site as scalar projection.
-            // A full outcome leaves just a product of diagonal projectors.
-            RequireNormalizableTrace(Trace());
-            auto guard = PrepareBoundaries(0, 1);
-            MatrixClass left = MatrixClass::Ones(1, 1), rows[2];
-            std::vector<bool> bits(gammas.size());
-            for (const auto q : qubits)
-            {
-                const auto &right = boundaries.suffix[q + 1].value;
-                for (int b = 0; b < 2; ++b)
-                    rows[b].noalias() = left * MapSiteSlice(gammas[q], b, b);
-                const auto w0 = (rows[0] * right)(0, 0), w1 = (rows[1] * right)(0, 0);
-                const auto total = w0 + w1;
-                if (!IsFinite(total) || total == std::complex<double>{})
-                    throw std::runtime_error("Cannot collapse an MPO with zero or non-finite conditional weight");
-                const double p0 = ResolvedProbability(ValidMeasurementProbability((w0 / total).real()));
-                const bool bit = uniformZeroOne(rng) >= p0;
-                bits[q] = res[q] = bit;
-                left.swap(rows[bit]);
-                RescaleSamplingEnvironment(left);
-            }
-            guard.unlock();
-            setToBasisState(bits);
-            return res;
+            auto &outcome = result[first];
+            outcome = MeasureQubit(first);
+            return result;
         }
 
-        // Ascending projections only invalidate prefixes to the right of q.
-        // The following site reuses its suffix and extends the prefix once.
-        for (const auto qubit : qubits)
-            res[qubit] = MeasureQubit(qubit);
+        // Draw in physical order without touching the live tensors or RNG.
+        // Each row represents all projections so far, with gaps traced out.
+        // Its binary exponent also recovers the joint weight at the last
+        // site, even when that outcome has probability below double range.
+        auto nextRng = rng;
+        result.reserve(qubits.size());
+        const bool full = qubits.size() == gammas.size();
+        std::vector<bool> bits(full ? gammas.size() : 0);
+        auto guard = PrepareBoundaries(first, first + 1);
+        MatrixClass left = boundaries.prefix[first].value, rows[2], gap;
+        int64_t exponent = boundaries.prefix[first].exponent;
+        IndexType current = first;
+        ScaledScalar joint{};
+        for (const auto q : qubits)
+        {
+            for (; current < q; ++current)
+            {
+                const Eigen::Map<const Eigen::RowVectorXcd> prefix(left.data(), left.size());
+                ContractPauliSite(gammas[current], 'I', prefix, gap);
+                RescaleIfOutOfRange(gap, exponent);
+                left.swap(gap);
+            }
+            current = q + 1;
+            const auto &right = boundaries.suffix[q + 1];
+            std::array<std::complex<double>, 2> weights;
+            for (int b = 0; b < 2; ++b)
+            {
+                rows[b].noalias() = left * MapSiteSlice(gammas[q], b, b);
+                weights[b] = (rows[b] * right.value)(0, 0);
+            }
+            const auto total = MeasurementTotal(weights);
+            if (q == first)
+                RequireMeasurementTrace(total, exponent + right.exponent);
+            const double p0 = ResolvedProbability(ValidMeasurementProbability((weights[0] / total).real()));
+            const bool bit = uniformZeroOne(nextRng) >= p0 && p0 < 1.;
+            result.emplace(q, bit);
+            if (full)
+                bits[q] = bit;
+            if (q == last)
+                joint = {weights[bit], exponent + right.exponent};
+            else
+            {
+                left.swap(rows[bit]);
+                RescaleIfOutOfRange(left, exponent);
+            }
+        }
+        guard.unlock();
 
-        return res;
+        if (!IsFinite(joint.value) || joint.value == 0.)
+            throw std::runtime_error("Cannot collapse an MPO onto a zero-probability outcome");
+        if (full)
+            setToBasisState(bits);
+        else
+        {
+            // No later calculation can reject the branch. Apply all
+            // projectors in place and normalize exactly once.
+            const auto factor = CollapseFactor(joint.value, joint.exponent);
+            for (const auto &[q, bit] : result)
+                ProjectSite(gammas[q], bit, q == last ? factor : 1.);
+            InvalidateCanonicalForm(first, last);
+        }
+        rng = nextRng;
+        return result;
     }
 
   private:
+    // The global scale cancels. Put the inverse binary magnitude into
+    // the MPO exponent and keep the remaining complex multiplier bounded
+    // so the projection cannot overflow even on a large local tensor.
+    std::complex<double> CollapseFactor(std::complex<double> weight, int64_t exponent)
+    {
+        const double peak = std::max(std::abs(weight.real()), std::abs(weight.imag()));
+        const int e = std::ilogb(peak) - (weight.imag() != 0.);
+        scaleExponent = -exponent - e;
+        return 1. / ScaleByPowerOfTwo(weight, -e);
+    }
+
+    static void ProjectSite(TensorType &gamma, bool bit, std::complex<double> factor)
+    {
+        const IndexType L = gamma.dimension(0);
+        for (IndexType r = 0; r < gamma.dimension(3); ++r)
+        {
+            auto *block = gamma.data() + 4 * L * r;
+            std::fill_n(block + (bit ? 0 : L), 3 * L, std::complex<double>{});
+            if (factor != 1.)
+                Eigen::Map<VectorClass>(block + (bit ? 3 * L : 0), L) *= factor;
+        }
+    }
+
     class ScopedFlag
     {
         bool &flag;
@@ -964,6 +1003,81 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             return;
         const Eigen::Tensor<std::complex<double>, 6> theta = ContractTwoQubits(first);
         DecomposeAndSetGammas(ReshapeSwappedTheta(theta), first, first + 1, false, false);
+    }
+
+    // Views into the reused solver, valid until the next split.
+    struct RightSpectrum
+    {
+        const MatrixClass &vectors;
+        const LambdaType &values;
+        IndexType nonzero;
+        double threshold;
+    };
+
+    RightSpectrum FactorRight(const MatrixClass &input)
+    {
+        const auto result = [](const auto &solver) -> RightSpectrum {
+            if (solver.info() != Eigen::Success)
+                throw std::runtime_error("MPO SVD failed (non-finite or numerically invalid input)");
+            return {solver.matrixV(), solver.singularValues(), solver.nonzeroSingularValues(), solver.threshold()};
+        };
+#ifdef USE_FAST_SVD
+        if (input.rows() >= blockSizeLimit || input.cols() >= blockSizeLimit)
+        {
+            ComputeTensorBondSVD(SVD, input, enableMultithreading);
+            return result(SVD);
+        }
+#endif
+        jacobiSVD.compute(input);
+        return result(jacobiSVD);
+    }
+
+    // Both exteriors are isometries, so this site's singular values are
+    // the Schmidt weights of the whole operator. Carry U*S to the left
+    // as input*V. Neither a neighboring lambda nor its inverse is needed.
+    void RestoreSchmidtBond(IndexType site)
+    {
+        const auto &gamma = gammas[site];
+        const IndexType L = gamma.dimension(0), R = gamma.dimension(3);
+        const int slice = ProjectedSlice(gamma.data(), L, R);
+        MatrixClass input(L, slice < 0 ? 4 * R : R);
+        if (slice < 0)
+            input = Eigen::Map<const MatrixClass>(gamma.data(), L, 4 * R);
+        else
+            input = MapSiteSlice(gamma, slice / 2, slice % 2);
+
+        const auto spectrum = FactorRight(input);
+        const auto &values = spectrum.values;
+        const IndexType rank = std::max<IndexType>(1, PositiveRank(values, L));
+        const auto V = spectrum.vectors.leftCols(rank);
+        LambdaType weights = values.head(rank);
+        const int e = OutOfRangeExponent(weights[0]);
+        if (e)
+            ThreeSite::ScalePowerOfTwo(weights, -e);
+
+        MatrixClass transfer = input * V;
+        int64_t removed = 0;
+        RescaleIfOutOfRange(transfer, removed);
+        const auto &previous = gammas[site - 1];
+        const IndexType rows = 4 * previous.dimension(0);
+        TensorType left(previous.dimension(0), 2, 2, rank), right(rank, 2, 2, R);
+        Eigen::Map<MatrixClass>(left.data(), rows, rank).noalias() =
+            Eigen::Map<const MatrixClass>(previous.data(), rows, L) * transfer;
+        if (slice < 0)
+            Eigen::Map<MatrixClass>(right.data(), rank, 4 * R) = V.adjoint();
+        else
+        {
+            right.setZero();
+            // The compact slice index uses ket*2+bra, while storage is column-major.
+            const int physical = slice / 2 + 2 * (slice % 2);
+            Eigen::Map<MatrixClass, 0, Eigen::OuterStride<>>(right.data() + physical * rank, rank, R,
+                                                             Eigen::OuterStride<>(4 * rank)) = V.adjoint();
+        }
+        gammas[site - 1] = std::move(left);
+        gammas[site] = std::move(right);
+        lambdas[site - 1] = std::move(weights);
+        bondDimensions.Update(site - 1, rank);
+        scaleExponent += removed;
     }
 
     void RightCanonicalizeSite(IndexType site)
@@ -1704,27 +1818,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
                 compact.col(i) = full.col(column(i));
         }
         const MatrixClass &input = projected ? compact : full;
-#ifdef USE_FAST_SVD
-        const bool computeWithJacobi = input.rows() < blockSizeLimit && input.cols() < blockSizeLimit;
-        if (computeWithJacobi)
-            jacobiSVD.compute(input);
-        else
-            ComputeTensorBondSVD(SVD, input, enableMultithreading);
-        if ((computeWithJacobi ? jacobiSVD.info() : SVD.info()) != Eigen::Success)
-            throw std::runtime_error("MPO three-site SVD failed");
-        const auto &raw = computeWithJacobi ? jacobiSVD.singularValues() : SVD.singularValues();
-        const auto &V = computeWithJacobi ? jacobiSVD.matrixV() : SVD.matrixV();
-        const IndexType nonzero = computeWithJacobi ? jacobiSVD.nonzeroSingularValues() : SVD.nonzeroSingularValues();
-        const double threshold = computeWithJacobi ? jacobiSVD.threshold() : SVD.threshold();
-#else
-        jacobiSVD.compute(input);
-        if (jacobiSVD.info() != Eigen::Success)
-            throw std::runtime_error("MPO three-site SVD failed");
-        const auto &raw = jacobiSVD.singularValues();
-        const auto &V = jacobiSVD.matrixV();
-        const IndexType nonzero = jacobiSVD.nonzeroSingularValues();
-        const double threshold = jacobiSVD.threshold();
-#endif
+        const auto [V, raw, nonzero, threshold] = FactorRight(input);
         const int exponent = OutOfRangeExponent(raw.size() > 0 ? raw[0] : 0.);
         LambdaType scaled;
         if (exponent)
@@ -1963,15 +2057,13 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         return true;
     }
 
-    // ReCanonicalize has already prepared the right block and is restoring
-    // left weights in order. Other sweeps must prepare each post-cut exterior.
-    bool ResplitBond(IndexType bond, bool compress = true)
+    bool ResplitBond(IndexType bond)
     {
-        const bool canonicalWeights = !compress || canonicalFormValid;
+        const bool canonicalWeights = canonicalFormValid;
         if (!canonicalWeights)
             PrepareBond(bond);
         const auto theta = ReshapeTheta(ContractTwoQubits(bond));
-        return DecomposeAndSetGammas(theta, bond, bond + 1, compress, canonicalWeights, gammas[bond].dimension(3));
+        return DecomposeAndSetGammas(theta, bond, bond + 1, true, canonicalWeights, gammas[bond].dimension(3));
     }
 
     // Applies the configured limits to every bond that needs it. Returns whether anything was cut.
@@ -2017,9 +2109,8 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
     }
 
     // SVD the (already built) theta matrix and write back the two new site tensors and the
-    // lambda in between. Shared by two-qubit gates, Trim, and ReCanonicalize. User-requested
-    // chi / entanglement cuts are applied only when applyUserCompression is true (the
-    // default); ReCanonicalize passes false so it is a gauge restore.
+    // lambda in between. Shared by two-qubit gates and Trim. Overlap
+    // reordering bypasses user limits.
     // Returns true when a user-requested cut actually dropped singular values.
     //
     // This is Hastings' method: theta = B1 B2 (with the gate applied) does not contain the left lambda.
@@ -2074,36 +2165,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             compact = full.middleCols(slice * R, R);
         const MatrixClass &svdMatrix = slice < 0 ? full : compact;
 
-#ifdef USE_FAST_SVD
-        const bool computeWithJacobi = svdMatrix.rows() < blockSizeLimit && svdMatrix.cols() < blockSizeLimit;
-#endif
-
-        // only V is computed, U is not needed
-#ifdef USE_FAST_SVD
-        if (computeWithJacobi)
-#endif
-            jacobiSVD.compute(svdMatrix);
-#ifdef USE_FAST_SVD
-        else
-            ComputeTensorBondSVD(SVD, svdMatrix, enableMultithreading);
-
-        // A failed decomposition (non-finite input) leaves the previous results in the reused SVD
-        // objects; never read them.
-        if ((computeWithJacobi ? jacobiSVD.info() : SVD.info()) != Eigen::Success)
-            throw std::runtime_error("MPO two-site SVD failed (non-finite or numerically invalid input)");
-        const MatrixClass &VmatrixFull = computeWithJacobi ? jacobiSVD.matrixV() : SVD.matrixV();
-        const LambdaType &SvaluesFull = computeWithJacobi ? jacobiSVD.singularValues() : SVD.singularValues();
-        const double rankThreshold = computeWithJacobi ? jacobiSVD.threshold() : SVD.threshold();
-        const IndexType nonzeroValues =
-            computeWithJacobi ? jacobiSVD.nonzeroSingularValues() : SVD.nonzeroSingularValues();
-#else
-        if (jacobiSVD.info() != Eigen::Success)
-            throw std::runtime_error("MPO two-site SVD failed (non-finite or numerically invalid input)");
-        const MatrixClass &VmatrixFull = jacobiSVD.matrixV();
-        const LambdaType &SvaluesFull = jacobiSVD.singularValues();
-        const double rankThreshold = jacobiSVD.threshold();
-        const IndexType nonzeroValues = jacobiSVD.nonzeroSingularValues();
-#endif
+        const auto [VmatrixFull, SvaluesFull, nonzeroValues, rankThreshold] = FactorRight(svdMatrix);
         // The singular values carry the norm of the operator (2^-n/2 for a maximally mixed
         // chain): squared weights and Eigen's DBL_MIN rank floor would fail far from 1. Rank
         // decisions use them scaled by a power of two, which changes nothing in ordinary ranges.
@@ -2112,18 +2174,8 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         if (valuesExponent)
             ThreeSite::ScalePowerOfTwo(Svalues, -valuesExponent);
 
-        // ReCanonicalize only changes the gauge. A positive direction below
-        // the numerical threshold may become important after a later filter.
-        // Its rank cannot exceed the old joining bond, even if roundoff
-        // gives the contracted pair extra positive singular values.
-        IndexType numericalRank;
-        if (!applyUserCompression && rankBound != std::numeric_limits<IndexType>::max())
-            numericalRank = PositiveRank(SvaluesFull, rankBound);
-        else
-        {
-            numericalRank = NumericalRank(Svalues, nonzeroValues, rankThreshold);
-            numericalRank = std::min<IndexType>(SupportedRank(svdMatrix, Svalues, numericalRank), rankBound);
-        }
+        const IndexType numericalRank = std::min<IndexType>(
+            SupportedRank(svdMatrix, Svalues, NumericalRank(Svalues, nonzeroValues, rankThreshold)), rankBound);
 
         // If user-requested compression is enabled, further reduce the rank according to
         // the configured truncation mode, applied on the (still descending-sorted) singular values.

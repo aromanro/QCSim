@@ -731,18 +731,18 @@ class MPOSimulator : public MPOSimulatorInterface,
 
     double getBasisStateProbability(size_t State) const override
     {
-        const std::complex<double> tr = Trace();
-        impl.RequireNormalizableTrace(tr);
-
-        return ClampProbability((getBasisStateMatrixElement(State, State) / tr).real());
+        std::vector<bool> physical(getNrQubits());
+        for (size_t q = 0; State && q < physical.size(); ++q, State >>= 1)
+            physical[qubitsMap[q]] = (State & 1) != 0;
+        return impl.getBasisStateProbability(physical);
     }
 
     double getBasisStateProbability(const std::vector<bool> &State) const override
     {
-        const std::complex<double> tr = Trace();
-        impl.RequireNormalizableTrace(tr);
-
-        return ClampProbability((getBasisStateMatrixElement(State, State) / tr).real());
+        std::vector<bool> physical(getNrQubits());
+        for (size_t q = 0; q < State.size(); ++q)
+            physical[qubitsMap.at(q)] = State[q];
+        return impl.getBasisStateProbability(physical);
     }
 
     std::complex<double> Trace() const override
@@ -998,6 +998,8 @@ class MPOSimulator : public MPOSimulatorInterface,
 
         sim->useOptimalMeetingPosition = useOptimalMeetingPosition;
         sim->pairRoutingMode = pairRoutingMode;
+        sim->nextPairA = nextPairA;
+        sim->nextPairB = nextPairB;
         sim->meetingPositionCallback = meetingPositionCallback;
         sim->bondDimensionCallback = bondDimensionCallback;
         sim->bondDimensionSummaryCallback = bondDimensionSummaryCallback;
@@ -1076,6 +1078,18 @@ class MPOSimulator : public MPOSimulatorInterface,
         if (mode < 0 || mode > 2)
             return false;
         pairRoutingMode = mode;
+        return true;
+    }
+
+    // In pair mode 2, prefer certified paths that leave the following
+    // pair close together. Update before each gate. (-1,-1) clears the hint.
+    bool SetPairRoutingLookahead(IndexType a, IndexType b)
+    {
+        if ((a != -1 || b != -1) &&
+            (a < 0 || b < 0 || a == b || size_t(a) >= qubitsMap.size() || size_t(b) >= qubitsMap.size()))
+            return false;
+        nextPairA = a;
+        nextPairB = b;
         return true;
     }
 
@@ -1734,9 +1748,13 @@ class MPOSimulator : public MPOSimulatorInterface,
         const auto bond = [&](IndexType i) -> double {
             return i < 0 || i + 1 >= static_cast<IndexType>(qubitsMap.size()) ? 1. : double(impl.getBondDimension(i));
         };
+        const bool hint = pairRoutingMode == 2 && size_t(nextPairA) < qubitsMap.size() &&
+                          size_t(nextPairB) < qubitsMap.size() && !detail::CheapRoutingSite(impl.gammas[realq1 + 1]) &&
+                          !detail::CheapRoutingSite(impl.gammas[realq2 - 1]);
         return detail::EstimateMeetingPosition(
             bond, realq1, realq2, 4,
-            pairRoutingMode == 2 && impl.limitSize ? double(impl.chi) : std::numeric_limits<double>::infinity());
+            pairRoutingMode == 2 && impl.limitSize ? double(impl.chi) : std::numeric_limits<double>::infinity(),
+            hint ? qubitsMap[nextPairA] : IndexType(-1), hint ? qubitsMap[nextPairB] : IndexType(-1));
     }
 
     MPOSimulatorImpl impl;
@@ -1746,6 +1764,7 @@ class MPOSimulator : public MPOSimulatorInterface,
 
     bool useOptimalMeetingPosition = true;
     int pairRoutingMode = 1;
+    IndexType nextPairA = -1, nextPairB = -1;
 
     MeetingPositionCallback meetingPositionCallback;
     BondDimensionCallback bondDimensionCallback;

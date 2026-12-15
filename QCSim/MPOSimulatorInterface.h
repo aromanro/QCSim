@@ -147,7 +147,7 @@ class MPOSimulatorInterface
     // With a zero threshold and all bonds within the cap, leaves the tensors unchanged.
     virtual void Trim() = 0;
     // Restores the canonical form (right orthonormal B tensors, operator Schmidt values on the bonds)
-    // by QR followed by two-site SVDs. Keeps positive singular values up to the current bond
+    // by QR followed by single-site SVDs. Keeps positive singular values up to the current bond
     // dimension, bypassing the numerical rank threshold and user limits. Use Trim for compression.
     virtual void ReCanonicalize() = 0;
 
@@ -299,10 +299,10 @@ class MPOSimulatorInterface
         ApplyKrausOperators({E0, E1}, qubit);
     }
 
-    // Measures and collapses. The probabilities are relative to the trace, so an operator that is
-    // not normalized is measured like the state it is a multiple of (its trace has to be safely
-    // positive, as for the reads). An outcome whose probability is below 1e-12 is never taken:
-    // that is the rounding of the contractions, and the collapse would normalize it into the state.
+    // Probabilities are relative to a safely positive trace. A separately stored positive
+    // scale cancels even if the absolute trace overflows or underflows. Collapse suppresses
+    // conditional outcomes below 1e-12. A subset uses one draw per requested site in physical
+    // order and one joint projection. Failed conditionals leave the state and RNG unchanged.
     virtual bool MeasureQubit(IndexType qubit) = 0;
     virtual std::unordered_map<IndexType, bool> MeasureQubits(const std::set<IndexType> &qubits) = 0;
     virtual double GetProbability(IndexType qubit, bool zeroVal = true) const = 0;

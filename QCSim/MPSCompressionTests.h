@@ -12,6 +12,26 @@ using TensorNetworks::MPSSimulator;
 
 inline void CheckWeakDirections()
 {
+    // A weak row can be almost parallel to the dominant one. Resolve
+    // its small rotation, then amplify the difference into a population.
+    {
+        MPSSimulator rotated(2);
+        const double w = std::ldexp(1., -65), angle = std::ldexp(1., -28);
+        rotated.ApplyGate(Gates::RyGate<>(2. * std::atan(w)), 0);
+        rotated.ApplyGate(Gates::HadamardGate<>(), 1);
+        rotated.ApplyGate(Gates::ControlledRyGate<>(angle), 1, 0);
+        Require(rotated.getMaxBondDimension() == 2, "A resolved weak rotation was discarded");
+        Matrix attenuate = Matrix::Identity(2, 2);
+        attenuate(0, 0) = w;
+        rotated.ApplyKrausOperator({attenuate}, .5, 0);
+        rotated.ApplyGate(Gates::HadamardGate<>(), 1);
+        attenuate(0, 0) = angle / 4.;
+        rotated.ApplyKrausOperator({attenuate}, .5, 1);
+        Vector expected(4);
+        expected << 1., 1., 0., -2.;
+        Require((rotated.getRegisterStorage() - expected.normalized()).norm() < 2E-6,
+                "Amplifying a weak rotation did not recover its phase and amplitude");
+    }
     constexpr double a = 1E-17;
     const auto prepare = [=](MPSSimulator &sim) {
         sim.ApplyGate(Gates::RyGate<>(2. * std::atan(a)), 0);
@@ -431,6 +451,27 @@ inline void CheckMeetingPolicy()
     Require(sim.GetPairRoutingMode() == 1 && sim.SetPairRoutingMode(2) && !sim.SetPairRoutingMode(-1) &&
                 !sim.SetPairRoutingMode(3) && sim.Clone()->GetPairRoutingMode() == 2,
             "The MPS cap-aware routing policy was not preserved");
+    {
+        MPSSimulator chain(6);
+        for (int q = 0; q < 6; ++q)
+            chain.ApplyGate(Gates::RyGate<>(.75 + .119 * q), q);
+        for (int q = 0; q < 5; ++q)
+            chain.ApplyGate(Gates::CNOTGate<>(), q + 1, q);
+        Require(chain.SetPairRoutingMode(2) && chain.SetPairRoutingLookahead(0, 4) &&
+                    !chain.SetPairRoutingLookahead(1, 1) && !chain.SetPairRoutingLookahead(-1, 0) &&
+                    !chain.SetPairRoutingLookahead(0, 6),
+                "Invalid MPS lookahead was accepted");
+        auto planned = chain.Clone();
+        Require(chain.SetPairRoutingLookahead(-1, -1), "Could not clear the MPS lookahead");
+        planned->ApplyGate(Gates::CNOTGate<>(), 0, 5);
+        chain.ApplyGate(Gates::CNOTGate<>(), 0, 5);
+        Require(planned->getQubitsMap()[0] == 4 && planned->getQubitsMap()[4] == 3 && chain.getQubitsMap()[0] == 0,
+                "MPS routing did not place the following pair together");
+        planned->SetPairRoutingLookahead(-1, -1);
+        planned->ApplyGate(Gates::CNOTGate<>(), 0, 4);
+        chain.ApplyGate(Gates::CNOTGate<>(), 0, 4);
+        Close(planned->getRegisterStorage(), chain.getRegisterStorage(), "Lookahead changed an exact MPS state");
+    }
     // The usual minimum-cost choice meets at 2. At 3 all swaps and
     // the final gate provably fit, using only the two exterior ranks.
     const int ranks[] = {2, 4, 2, 1, 1, 2, 1};
@@ -446,6 +487,7 @@ inline void CheckMeetingPolicy()
     sim.SetMeetingPositionCallback([](const auto &) { return 2; });
     sim.ApplyGate(Gates::CNOTGate<>(), 0, 5);
     Require(sim.getQubitsMap()[5] == 3, "The MPS routing policy overrode the callback");
+
     Close(smallest->getRegisterStorage(), sim.getRegisterStorage(),
           "Changing the MPS route altered the exact logical state");
 }
