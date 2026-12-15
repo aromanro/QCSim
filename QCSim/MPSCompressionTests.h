@@ -345,6 +345,13 @@ inline void CheckCutObserver()
     Close(cuts[0].firstOmitted, .5, "MPS first omitted direction diagnostic");
     clone->RepairGauge();
     Require(cuts.size() == 1, "MPS gauge repair reported a user cut");
+    sim.dontLimitBondDimension();
+    sim.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+    Require(cuts.size() == 2 && cuts[1].retainedRank == 2 && cuts[1].firstOmitted == 0. && cuts[1].gap == 0.,
+            "A full-rank split reported a gap to a nonexistent value");
+    Require(sim.getUseGramSplit(), "MPS guarded solver default changed");
+    sim.setUseGramSplit(false);
+    Require(!sim.Clone()->getUseGramSplit(), "MPS clone lost the direct solver selection");
 }
 
 inline void CheckMeetingPolicy()

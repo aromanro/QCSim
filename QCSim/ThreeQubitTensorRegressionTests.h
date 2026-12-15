@@ -1217,6 +1217,51 @@ template <class Simulator> void CheckWeakTable()
     }
 }
 
+template <bool MPO, class Simulator> void CheckRoutedCutRollback()
+{
+    Simulator sim(4);
+    sim.ApplyGate(Gates::HadamardGate<>(), 0);
+    sim.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+    const Matrix before = Storage<MPO>(sim);
+    const auto placement = sim.getQubitsMap();
+    std::vector<Eigen::Index> bonds;
+    sim.setCutObserver([&](const auto &cut) { bonds.push_back(cut.bond); });
+    const auto filter = [&](const Gate &gate) {
+        if constexpr (MPO)
+            sim.ApplyOperatorAndNormalize(gate);
+        else
+            sim.ApplyGate(gate);
+    };
+    using Refusal = std::conditional_t<MPO, std::runtime_error, std::domain_error>;
+
+    // Both routes swap the entangled first pair before discovering that
+    // selecting |1> on the last qubit leaves nothing to normalize.
+    Matrix project = Matrix::Identity(8, 8);
+    project.topLeftCorner(4, 4).setZero();
+    Throws<Refusal>([&] { filter(Gate(project, 0, 2, 3)); }, "Accepted an empty three-site branch");
+    Require(bonds.empty() && sim.getQubitsMap() == placement, "Refused three-site route published tentative cuts");
+    Close(Storage<MPO>(sim), before, "Refused three-site route changed the state");
+
+    decltype(sim.Clone()) clone;
+    sim.SetMeetingPositionCallback([&](const auto &) {
+        clone = sim.Clone();
+        return 1;
+    });
+    project = Matrix::Identity(4, 4);
+    project.topLeftCorner(2, 2).setZero();
+    Throws<Refusal>([&] { filter(Gate(project, 0, 3)); }, "Accepted an empty two-site branch");
+    Require(bonds.empty() && sim.getQubitsMap() == placement, "Refused two-site route published tentative cuts");
+    Close(Storage<MPO>(sim), before, "Refused two-site route changed the state");
+    Require(bool(clone), "Two-site filter skipped the requested route");
+    clone->ApplyGate(Gates::CNOTGate<>(), 1, 0);
+    Require(bonds == std::vector<Eigen::Index>{0}, "A clone inherited its source's pending cuts");
+
+    bonds.clear();
+    filter(Gate(Matrix(.5 * Matrix::Identity(8, 8)), 0, 2, 3));
+    Require(bonds == std::vector<Eigen::Index>{0, 2, 1}, "Committed route lost or reordered its cuts");
+    Close(Storage<MPO>(sim), before, "Committing a normalized scalar changed the state");
+}
+
 template <class Simulator> void CheckIsolatedControls()
 {
     for (bool on : {false, true})
@@ -1252,6 +1297,7 @@ inline bool Run(bool mpo)
             CheckWideTables<true, TensorNetworks::MPOSimulatorImpl>();
             CheckWeakTable<TensorNetworks::MPOSimulator>();
             CheckIsolatedControls<TensorNetworks::MPOSimulator>();
+            CheckRoutedCutRollback<true, TensorNetworks::MPOSimulator>();
         }
         else
         {
@@ -1263,6 +1309,7 @@ inline bool Run(bool mpo)
             CheckWideTables<false, TensorNetworks::MPSSimulatorImpl>();
             CheckWeakTable<TensorNetworks::MPSSimulator>();
             CheckIsolatedControls<TensorNetworks::MPSSimulator>();
+            CheckRoutedCutRollback<false, TensorNetworks::MPSSimulator>();
         }
         std::cout << "Three-qubit tensor routing, contractions, splits and lifecycle: passed\n";
         return true;

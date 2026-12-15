@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
@@ -168,6 +169,28 @@ class MPOSimulator : public MPOSimulatorInterface,
     void setCutObserver(TensorCutObserver observer)
     {
         impl.setCutObserver(std::move(observer));
+    }
+
+    // 0 preserves the original right-first split, 1 starts at the left bond,
+    // 2 at the right bond, 3 selects the sweep retaining more operator weight.
+    bool setThreeQubitCutOrder(int order)
+    {
+        return impl.setThreeQubitCutOrder(order);
+    }
+
+    int getThreeQubitCutOrder() const
+    {
+        return impl.getThreeQubitCutOrder();
+    }
+
+    void setOptimizeThreeQubitCuts(bool enable)
+    {
+        impl.setOptimizeThreeQubitCuts(enable);
+    }
+
+    bool getOptimizeThreeQubitCuts() const
+    {
+        return impl.getOptimizeThreeQubitCuts();
     }
 
     // Opt in before evolution to retain weak computed directions. Explicit compression limits still apply.
@@ -950,7 +973,8 @@ class MPOSimulator : public MPOSimulatorInterface,
         sim->impl.singularValueThreshold = impl.singularValueThreshold;
         sim->impl.truncationMode = impl.truncationMode;
         sim->impl.setKeepNonzeroSingularValues(impl.getKeepNonzeroSingularValues());
-        sim->impl.setCutObserver(impl.cutObserver);
+        sim->impl.setThreeQubitCutOrder(impl.getThreeQubitCutOrder());
+        sim->impl.cutObserver = impl.cutObserver;
         sim->impl.setSparseSampling(impl.getSparseSampling());
         sim->impl.krausCompletenessCheck = impl.krausCompletenessCheck;
         sim->impl.restoreTraceAfterTruncation = impl.restoreTraceAfterTruncation;
@@ -1090,6 +1114,7 @@ class MPOSimulator : public MPOSimulatorInterface,
         aligned->impl.RestoreCanonicalMetadata(impl.GetCanonicalMetadata());
         aligned->impl.enableMultithreading = impl.enableMultithreading;
         aligned->impl.setKeepNonzeroSingularValues(impl.getKeepNonzeroSingularValues());
+        aligned->impl.setThreeQubitCutOrder(impl.getThreeQubitCutOrder());
         aligned->qubitsMap = qubitsMap;
         aligned->qubitsMapInv = qubitsMapInv;
         if (std::all_of(impl.lambdas.begin(), impl.lambdas.end(),
@@ -1139,9 +1164,12 @@ class MPOSimulator : public MPOSimulatorInterface,
         auto originalInverse = qubitsMapInv;
         const auto originalMetadata = impl.GetCanonicalMetadata();
         const int64_t originalExponent = impl.scaleExponent;
-        MPOSimulatorImpl::ScopedFlag notificationGuard(suppressBondNotifications);
+        std::optional<detail::RoutedCuts> cuts;
+        if (impl.cutObserver)
+            cuts.emplace(impl.cutObserver);
         try
         {
+            MPOSimulatorImpl::ScopedFlag notificationGuard(suppressBondNotifications);
             operation();
         }
         catch (...)
@@ -1154,6 +1182,8 @@ class MPOSimulator : public MPOSimulatorInterface,
             impl.RestoreCanonicalMetadata(originalMetadata);
             throw;
         }
+        if (cuts)
+            cuts->Commit();
     }
 
     static size_t ValidateOperatorMatrix(const MatrixClass &op)

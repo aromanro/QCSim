@@ -70,19 +70,44 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
 
     void setCutObserver(TensorCutObserver observer)
     {
-        cutObserver = std::move(observer);
+        cutObserver.callback = std::move(observer);
     }
 
     // The usual right-first sweep is cheaper. When it truncates, this
     // option also tries the opposite direction and compares retained mass.
     void setOptimizeThreeQubitCuts(bool enable)
     {
-        optimizeThreeQubitCuts = enable;
+        threeQubitCutOrder = enable ? 3 : 0;
     }
 
     bool getOptimizeThreeQubitCuts() const
     {
-        return optimizeThreeQubitCuts;
+        return threeQubitCutOrder == 3;
+    }
+
+    // 0 preserves the original sweep. 1 splits the left bond first,
+    // 2 the right bond first, and 3 compares both retained weights.
+    bool setThreeQubitCutOrder(int order)
+    {
+        if (order < 0 || order > 3)
+            return false;
+        threeQubitCutOrder = order;
+        return true;
+    }
+
+    int getThreeQubitCutOrder() const
+    {
+        return threeQubitCutOrder;
+    }
+
+    void setUseGramSplit(bool enable)
+    {
+        useGramSplit = enable;
+    }
+
+    bool getUseGramSplit() const
+    {
+        return useGramSplit;
     }
 
     void setStageIndependentGates(bool enable)
@@ -2008,7 +2033,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
 
     ThreeSite::Split SplitThreeSite(const MatrixClass &theta, IndexType leftDimension, const LambdaType *leftLambda,
                                     double &required, double *retained = nullptr,
-                                    IndexType repairRank = std::numeric_limits<IndexType>::max())
+                                    IndexType repairRank = std::numeric_limits<IndexType>::max(),
+                                    TensorCut *cut = nullptr)
     {
         // A rare postselected branch can be far below sqrt(DBL_MIN). Normalize
         // its common scale before the SVD and squared-weight rank decisions.
@@ -2034,6 +2060,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         const auto [V, values, rank] = SplitWithSupport(theta, leftLambda ? weighted : *unweighted, expandedV, true);
         const bool compress = repairRank == std::numeric_limits<IndexType>::max();
         const IndexType kept = KeptBondDimension(values, rank, compress, repairRank);
+        if (cut)
+            *cut = MakeTensorCut(0, theta.rows(), theta.cols(), values, rank, kept);
         ThreeSite::Split result;
         result.lambda = values.head(kept);
         const double norm = result.lambda.stableNorm();
@@ -2056,14 +2084,19 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     // Project the whole block at the first bond before splitting the second.
     // Both sequential projections are orthogonal in the weighted basis, so
     // their retained fractions multiply. Rebuild the first site's factors
-    // only if the alternative wins, without applying the cutoff twice.
+    // without applying the cutoff twice. Only report the two physical cuts.
     void TryLeftFirst(const MatrixClass &theta, IndexType L, const LambdaType *weights, double currentMass,
-                      ThreeSite::Split &left, ThreeSite::Split &last, double &leftRequired, double &lastRequired)
+                      ThreeSite::Split &left, ThreeSite::Split &last, double &leftRequired, double &lastRequired,
+                      TensorCut *cuts)
     {
         const MatrixClass block = Eigen::Map<const MatrixClass>(theta.data(), 2 * L, 2 * theta.cols());
-        double initialRequired, trialRequired, initialMass, trialMass;
-        const auto initial = SplitThreeSite(block, L, weights, initialRequired, &initialMass);
-        if (initialMass <= currentMass)
+        const bool compare = getOptimizeThreeQubitCuts();
+        constexpr auto full = std::numeric_limits<IndexType>::max();
+        TensorCut trialCuts[2]{};
+        double initialRequired, trialRequired, initialMass = 1., trialMass = 1.;
+        const auto initial = SplitThreeSite(block, L, weights, initialRequired, compare ? &initialMass : nullptr,
+                                            full, cuts ? trialCuts : nullptr);
+        if (compare && initialMass <= currentMass)
             return; // the second projection cannot increase the retained mass
         MatrixClass projected = initial.left * initial.right;
         // Numerical singular vectors must not introduce support on a
@@ -2072,16 +2105,23 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             if (EmptyPhysicalSlice(block.col(j)))
                 projected.col(j).setZero();
         projected.resize(theta.rows(), theta.cols());
-        auto trialLast = SplitThreeSite(projected, L, weights, trialRequired, &trialMass);
+        auto trialLast = SplitThreeSite(projected, L, weights, trialRequired, compare ? &trialMass : nullptr,
+                                        full, cuts ? trialCuts + 1 : nullptr);
         const double tolerance = 64. * std::numeric_limits<double>::epsilon();
-        if (initialMass * trialMass <= currentMass * (1. + tolerance))
+        if (compare && initialMass * trialMass <= currentMass * (1. + tolerance))
             return;
 
         trialLast.left.resize(2 * L, 2 * trialLast.lambda.size());
-        double repairRequired, repairMass;
-        auto trialLeft = SplitThreeSite(trialLast.left, L, weights, repairRequired, &repairMass, initial.lambda.size());
-        if (initialMass * trialMass * repairMass <= currentMass * (1. + tolerance))
+        double repairRequired, repairMass = 1.;
+        auto trialLeft = SplitThreeSite(trialLast.left, L, weights, repairRequired, compare ? &repairMass : nullptr,
+                                        initial.lambda.size());
+        if (compare && initialMass * trialMass * repairMass <= currentMass * (1. + tolerance))
             return;
+        if (cuts)
+        {
+            trialCuts[1].bond = 1;
+            std::copy_n(trialCuts, 2, cuts);
+        }
         trialLeft.truncated = initial.truncated;
         left = std::move(trialLeft);
         last = std::move(trialLast);
@@ -2395,14 +2435,24 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             }
             ThreeSite::Apply<2>(theta, extremeScale ? scaledGate : op, first, target, control1, control2, L, R);
             const LambdaType *weights = canonicalWeights && first > 0 ? &lambdas[first - 1] : nullptr;
-            // Peel off the right site, then the middle. Both are thin-V Hastings
-            // updates: the retained left block is theta*V, never lambda^-1*U*S.
-            double lastRequired, leftRequired, lastMass = 1., leftMass = 1.;
-            auto last = SplitThreeSite(theta, L, weights, lastRequired, optimizeThreeQubitCuts ? &lastMass : nullptr);
-            last.left.resize(2 * L, 2 * last.lambda.size());
-            auto left = SplitThreeSite(last.left, L, weights, leftRequired, optimizeThreeQubitCuts ? &leftMass : nullptr);
-            if (optimizeThreeQubitCuts && (left.truncated || last.truncated))
-                TryLeftFirst(theta, L, weights, lastMass * leftMass, left, last, leftRequired, lastRequired);
+            // Preserve the usual right-first sweep unless explicitly overridden.
+            const bool compare = getOptimizeThreeQubitCuts();
+            TensorCut cuts[2]{};
+            ThreeSite::Split last, left;
+            double lastRequired = 0., leftRequired = 0., lastMass = 1., leftMass = 1.;
+            if (threeQubitCutOrder != 1)
+            {
+                constexpr auto full = std::numeric_limits<IndexType>::max();
+                last = SplitThreeSite(theta, L, weights, lastRequired, compare ? &lastMass : nullptr,
+                                      full, cutObserver ? cuts : nullptr);
+                cuts[0].bond = 1;
+                last.left.resize(2 * L, 2 * last.lambda.size());
+                left = SplitThreeSite(last.left, L, weights, leftRequired, compare ? &leftMass : nullptr,
+                                      full, cutObserver ? cuts + 1 : nullptr);
+            }
+            if (threeQubitCutOrder == 1 || (compare && (left.truncated || last.truncated)))
+                TryLeftFirst(theta, L, weights, lastMass * leftMass, left, last, leftRequired, lastRequired,
+                             cutObserver ? cuts : nullptr);
             const IndexType lastBond = last.lambda.size();
             const IndexType firstBond = left.lambda.size();
             GammaType a(L, 2, firstBond), b(firstBond, 2, lastBond), c(lastBond, 2, R);
@@ -2451,6 +2501,12 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                     leftValid = first + 2;
                 }
             }
+            if (cutObserver)
+                for (auto &cut : cuts)
+                {
+                    cut.bond += first;
+                    ReportTensorCut(cutObserver, cut);
+                }
         });
     }
 
@@ -3294,9 +3350,10 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
 
     // See setThreeQubitEnvironmentRefresh.
     bool refreshThreeSiteEnvironments = false;
-    bool optimizeThreeQubitCuts = false;
+    int threeQubitCutOrder = 0;
+    bool useGramSplit = true;
     bool stageIndependentGates = false;
-    TensorCutObserver cutObserver;
+    detail::CutObserver cutObserver;
     // Explicit environments: leftEnv[bond] is current for bond < leftValid, rightEnv[bond] for bond >= rightValid.
     bool gaugeMode = false;
     // The gauge mode was entered by a read on a chain whose canonical form is approximate, and no Kraus operator
@@ -3591,6 +3648,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     // cut. Weak, tied or effectively rank-deficient cuts go to the direct SVD.
     bool TryCappedSpectrum(const MatrixClass &weighted, MatrixClass &vectors, LambdaType &kept) const
     {
+        if (!useGramSplit)
+            return false;
         const IndexType n = weighted.cols(), cap = n / 2;
         if (EmptyPhysicalSlice(weighted.leftCols(cap)) || EmptyPhysicalSlice(weighted.rightCols(cap)))
             return false;
@@ -3629,8 +3688,13 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         // it multiplies the subspace error in the reconstructed state. This
         // requires a singular-value gap of at least 5e-5 times sigma_max.
         const double largest = weights[n - 1];
-        if (!(largest > 0.) || weights[cap - 1] < 1E-8 * largest ||
-            weights[cap] - weights[cap - 1] < 1E-4 * std::sqrt(weights[cap] * largest))
+        constexpr double eps = std::numeric_limits<double>::epsilon();
+        const double noise = 64. * n * eps * largest;
+        const double tolerance = std::max(noise, std::sqrt(eps) * largest);
+        if (!(largest > std::numeric_limits<double>::min()) || weights[0] < -noise ||
+            !(weights[cap - 1] > tolerance) ||
+            !(weights[cap] - weights[cap - 1] >
+              std::max(tolerance, 1E-4 * std::sqrt(weights[cap]) * std::sqrt(largest))))
             return false;
         kept = weights.tail(cap).reverse().cwiseSqrt();
         vectors = basis.rightCols(cap).rowwise().reverse();

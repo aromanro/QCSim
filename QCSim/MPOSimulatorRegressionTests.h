@@ -1428,8 +1428,12 @@ inline void ProjectedSupport()
         check();
         sim.ReCanonicalize();
         check();
-        sim.ApplyGate(Gates::AppliedGate<>(Matrix(Matrix::Identity(8, 8)), 0, 1, 2));
-        check();
+        for (int order : {1, 2})
+        {
+            sim.setThreeQubitCutOrder(order);
+            sim.ApplyGate(Gates::AppliedGate<>(Matrix(Matrix::Identity(8, 8)), 0, 1, 2));
+            check();
+        }
         sim.ApplyGate(Gates::CNOTGate<>(), 2, 0);
         check();
     }
@@ -1510,6 +1514,56 @@ inline void DisjointCuts()
         }
 }
 
+inline void ThreeSiteCutOrders()
+{
+    // At cap one, the pair (.33, .27) survives one sweep's first cut
+    // but only .33 survives both. The other sweep can retain .40.
+    const Gates::AppliedGate<> filter(Matrix(.5 * Matrix::Identity(8, 8)), 0, 1, 2);
+    // If both sweeps retain .40 they produce different basis states. Prefer
+    // the right cut first whenever the retained weights agree.
+    const std::pair<size_t, bool> cases[] = {{6, false}, {3, false}, {6, true}};
+    for (const auto &[middle, tie] : cases)
+        for (int order = tie ? 3 : 0; order < 4; ++order)
+        {
+            Simulator sim(3);
+            sim.setToMixtureOfBasisStates(std::vector<std::pair<size_t, double>>{
+                {0, tie ? .40 : .33}, {middle, tie ? .20 : .27}, {5, .40}});
+            sim.setLimitBondDimension(1);
+            Require(sim.getThreeQubitCutOrder() == 0 && sim.setThreeQubitCutOrder(order) &&
+                        !sim.setThreeQubitCutOrder(-1) && sim.getThreeQubitCutOrder() == order &&
+                        sim.Clone()->getThreeQubitCutOrder() == order,
+                    "Three-site order validation or cloning failed");
+            std::vector<TensorNetworks::TensorCut> cuts;
+            sim.setCutObserver([&](const auto &cut) { cuts.push_back(cut); });
+            if (tie)
+            {
+                const auto before = sim.getUnnormalizedDensityMatrix();
+                const Gates::AppliedGate<> tiny(Matrix(1E-12 * Matrix::Identity(8, 8)), 0, 1, 2);
+                Throws<std::runtime_error>([&]() { sim.ApplyOperatorAndNormalize(tiny); },
+                                           "Unresolved three-site branch was accepted");
+                Require(cuts.empty(), "Failed three-site postselection reported trial cuts");
+                Close(sim.getUnnormalizedDensityMatrix(), before, "Failed cut search changed the input");
+            }
+            sim.ApplyOperator(filter);
+            const bool rightFirst = order == 3 ? middle == 6 : order != 1;
+            const bool better = rightFirst == (middle == 6);
+            Require(cuts.size() == 2 && cuts[0].bond == Index(rightFirst) && cuts[1].bond == Index(!rightFirst) &&
+                        cuts[0].retainedRank == 1 && cuts[1].retainedRank == 1 && cuts[0].discardedWeight > 0. &&
+                        cuts[1].discardedWeight > 0.,
+                    "Three-site diagnostics must report only the selected sweep");
+            Matrix expected = Matrix::Zero(8, 8);
+            const Index state = better ? 5 : 0;
+            expected(state, state) = .25 * (better ? .40 : .33);
+            Close(sim.getUnnormalizedDensityMatrix(), expected, "Three-site retained mass changed");
+            sim.ReCanonicalize();
+            Close(sim.getUnnormalizedDensityMatrix(), expected, "Transport changed three-site retained mass");
+            sim.setOptimizeThreeQubitCuts(true);
+            Require(sim.getOptimizeThreeQubitCuts() && sim.getThreeQubitCutOrder() == 3, "Cut search not selected");
+            sim.setOptimizeThreeQubitCuts(false);
+            Require(sim.getThreeQubitCutOrder() == 0, "Failed to restore default cut order");
+        }
+}
+
 inline void CheckMeetingPolicy()
 {
     Simulator sim(6);
@@ -1533,6 +1587,7 @@ inline bool Run()
     std::cout << "\nMPO regression tests (sampling seeds 0x4D504F01 to 0x4D504F04)" << std::endl;
     const std::pair<const char *, void (*)()> tests[] = {
         {"weak operator directions", WeakOperatorDirections},
+        {"three-site cut orders", ThreeSiteCutOrders},
         {"meeting-position policy", CheckMeetingPolicy},
         {"repeated normalized filters", RepeatedNormalizedFilters},
         {"exact projected support", ProjectedSupport},

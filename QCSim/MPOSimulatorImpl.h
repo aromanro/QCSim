@@ -32,7 +32,30 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
 
     void setCutObserver(TensorCutObserver observer)
     {
-        cutObserver = std::move(observer);
+        cutObserver.callback = std::move(observer);
+    }
+
+    bool setThreeQubitCutOrder(int order)
+    {
+        if (order < 0 || order > 3)
+            return false;
+        threeQubitCutOrder = order;
+        return true;
+    }
+
+    int getThreeQubitCutOrder() const
+    {
+        return threeQubitCutOrder;
+    }
+
+    void setOptimizeThreeQubitCuts(bool enable)
+    {
+        threeQubitCutOrder = enable ? 3 : 0;
+    }
+
+    bool getOptimizeThreeQubitCuts() const
+    {
+        return threeQubitCutOrder == 3;
     }
 
     // The usual relative numerical rank filter also removes the small diagonal of
@@ -1074,6 +1097,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
                                         IndexType controllingQubit1, IndexType controllingQubit2 = 0)
     {
         const auto traceBefore = Trace();
+        std::array<TensorCut, 2> cuts{};
         bool truncated = false;
         {
             // The patches wait until the weight is judged: restoring the trace after a truncation would put a
@@ -1083,7 +1107,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             ScopedFlag deferred(deferPostTruncationPatches);
             truncatedWhileDeferred = false;
             if (operatorQubits == 3)
-                ApplyThreeQubitGate(op, qubit, controllingQubit1, controllingQubit2);
+                ApplyThreeQubitGate(op, qubit, controllingQubit1, controllingQubit2, &cuts);
             else
                 ApplyValidatedOperator(op, operatorQubits, qubit, controllingQubit1);
             truncated = truncatedWhileDeferred;
@@ -1099,6 +1123,9 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
                 throw std::runtime_error("Cannot normalize an MPO state: its truncation left no positive trace");
         }
         ScaleSite(canonicalFormValid ? 0 : centerFirst, 1. / trace);
+        if (operatorQubits == 3 && cutObserver)
+            for (const auto &cut : cuts)
+                ReportTensorCut(cutObserver, cut);
     }
 
     template <class OperatorsContainer>
@@ -1396,8 +1423,22 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         InvalidateCanonicalForm(qubit1, qubit2);
     }
 
+    struct ThreeSiteSweep
+    {
+        ThreeSite::Split left, last;
+        std::array<TensorCut, 2> cuts{};
+        int64_t removed;
+        double retained = 1.;
+        bool leftFirst;
+
+        bool Truncated() const
+        {
+            return left.truncated || last.truncated;
+        }
+    };
+
     ThreeSite::Split SplitThreeSite(const MatrixClass &theta, IndexType leftDimension, const LambdaType *leftLambda,
-                                    int64_t &removed)
+                                    ThreeSiteSweep &sweep, IndexType bond, int step, int outerSlice = -1)
     {
         MatrixClass weighted;
         if (leftLambda)
@@ -1421,13 +1462,23 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         const auto R = theta.cols() / 4;
         const int slice = ProjectedSlice(theta.data(), theta.rows(), R);
         MatrixClass compact;
-        if (slice >= 0)
+        const bool projected = slice >= 0 || outerSlice >= 0;
+        const auto column = [=](IndexType i) -> IndexType {
+            if (outerSlice < 0)
+                return 4 * i + slice;
+            if (slice >= 0)
+                return 16 * i + 4 * outerSlice + slice;
+            return 16 * (i / 4) + 4 * outerSlice + i % 4;
+        };
+        if (projected)
         {
-            compact.resize(theta.rows(), R);
-            for (IndexType r = 0; r < R; ++r)
-                compact.col(r) = full.col(4 * r + slice);
+            // In a left-first sweep the right block contains two physical
+            // sites. Keep both support constraints when packing its columns.
+            compact.resize(theta.rows(), slice >= 0 && outerSlice >= 0 ? R / 4 : R);
+            for (IndexType i = 0; i < compact.cols(); ++i)
+                compact.col(i) = full.col(column(i));
         }
-        const MatrixClass &input = slice < 0 ? full : compact;
+        const MatrixClass &input = projected ? compact : full;
 #ifdef USE_FAST_SVD
         const bool computeWithJacobi = input.rows() < blockSizeLimit && input.cols() < blockSizeLimit;
         if (computeWithJacobi)
@@ -1450,31 +1501,43 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         const double threshold = jacobiSVD.threshold();
 #endif
         const int exponent = OutOfRangeExponent(raw.size() > 0 ? raw[0] : 0.);
-        LambdaType values = raw;
+        LambdaType scaled;
         if (exponent)
-            ThreeSite::ScalePowerOfTwo(values, -exponent);
+        {
+            scaled = raw;
+            ThreeSite::ScalePowerOfTwo(scaled, -exponent);
+        }
+        const auto &values = exponent ? scaled : raw;
         const IndexType rank = SupportedRank(input, values, NumericalRank(values, nonzero, threshold));
         IndexType kept =
             limitEntanglement ? ComputeCompressedRank(values, rank, truncationMode, singularValueThreshold) : rank;
         kept = std::max<IndexType>(1, limitSize ? std::min(chi, kept) : kept);
+        if (cutObserver && values[0] > 0.)
+            sweep.cuts[step] = MakeTensorCut(bond, input.rows(), input.cols(), values, rank, kept);
+        // Multiply conditional retained fractions so rescaling between cuts
+        // does not change the comparison of Hilbert-Schmidt weights.
+        if (threeQubitCutOrder == 3 && kept < rank)
+            sweep.retained *= values.head(kept).squaredNorm() / values.squaredNorm();
         ThreeSite::Split result;
         result.lambda = values.head(kept);
-        if (slice < 0)
+        if (!projected)
             result.right = V.leftCols(kept).adjoint();
         else
         {
             result.right = MatrixClass::Zero(kept, theta.cols());
-            for (IndexType r = 0; r < R; ++r)
-                result.right.col(4 * r + slice) = V.row(r).head(kept).adjoint();
+            for (IndexType i = 0; i < compact.cols(); ++i)
+                result.right.col(column(i)) = V.row(i).head(kept).adjoint();
         }
         result.left.noalias() = theta * result.right.adjoint();
-        RescaleIfOutOfRange(result.left, removed);
+        RescaleIfOutOfRange(result.left, sweep.removed);
         result.truncated = kept < rank;
         return result;
     }
 
-    void ApplyThreeQubitGate(const MatrixClass &gate, IndexType target, IndexType control1, IndexType control2)
+    void ApplyThreeQubitGate(const MatrixClass &gate, IndexType target, IndexType control1, IndexType control2,
+                             std::array<TensorCut, 2> *deferredCuts = nullptr)
     {
+        std::array<TensorCut, 2> cuts{};
         const IndexType first = std::min({target, control1, control2});
         InvalidateTraceBoundaries();
         const bool canonicalWeights = canonicalFormValid;
@@ -1503,11 +1566,47 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             ThreeSite::Apply<4>(theta, operation, first, target, control1, control2, L, R);
             RescaleIfOutOfRange(theta, removed);
             const LambdaType *weights = canonicalWeights && first > 0 ? &lambdas[first - 1] : nullptr;
-            auto last = SplitThreeSite(theta, L, weights, removed);
-            const IndexType lastBond = last.lambda.size();
-            const MatrixClass pair = Eigen::Map<const MatrixClass>(last.left.data(), 4 * L, 4 * lastBond);
-            auto left = SplitThreeSite(pair, L, weights, removed);
-            const IndexType firstBond = left.lambda.size();
+            auto split = [&](bool leftFirst, double best = 0.) {
+                ThreeSiteSweep sweep;
+                sweep.leftFirst = leftFirst;
+                sweep.removed = removed;
+                auto &left = sweep.left;
+                auto &last = sweep.last;
+                if (leftFirst)
+                {
+                    const int outerSlice = ProjectedSlice(theta.data(), 16 * L, R);
+                    theta.resize(4 * L, 16 * R);
+                    left = SplitThreeSite(theta, L, weights, sweep, first, 0, outerSlice);
+                    // A second orthogonal projection can only lower this score.
+                    if (sweep.retained <= best)
+                        return sweep;
+                    const IndexType bond = left.lambda.size();
+                    left.right.resize(4 * bond, 4 * R);
+                    last = SplitThreeSite(left.right, bond, &left.lambda, sweep, first + 1, 1);
+                    left.right = std::move(last.left);
+                }
+                else
+                {
+                    last = SplitThreeSite(theta, L, weights, sweep, first + 1, 0);
+                    last.left.resize(4 * L, 4 * last.lambda.size());
+                    left = SplitThreeSite(last.left, L, weights, sweep, first, 1);
+                }
+                last.left.resize(0, 0);
+                return sweep;
+            };
+            auto chosen = split(threeQubitCutOrder == 1);
+            if (threeQubitCutOrder == 3 && chosen.Truncated())
+            {
+                const double best = chosen.retained * (1. + 128. * std::numeric_limits<double>::epsilon());
+                auto trial = split(true, best);
+                if (trial.retained > best)
+                    chosen = std::move(trial);
+            }
+            if (cutObserver)
+                cuts = chosen.cuts;
+            auto &left = chosen.left;
+            auto &last = chosen.last;
+            const IndexType firstBond = left.lambda.size(), lastBond = last.lambda.size();
             TensorType a(L, 2, 2, firstBond), b(firstBond, 2, 2, lastBond), c(lastBond, 2, 2, R);
             std::copy(left.left.data(), left.left.data() + left.left.size(), a.data());
             std::copy(left.right.data(), left.right.data() + left.right.size(), b.data());
@@ -1519,20 +1618,32 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             lambdas[first + 1] = std::move(last.lambda);
             bondDimensions.Update(first, firstBond);
             bondDimensions.Update(first + 1, lastBond);
-            scaleExponent += removed;
-            truncated = left.truncated || last.truncated;
+            scaleExponent += chosen.removed;
+            truncated = chosen.Truncated();
+            // The final projection of a left-first sweep can disturb the
+            // middle tensor's right isometry. Include it in center transport.
+            const IndexType lastDirty = first + (chosen.leftFirst && last.truncated ? 1 : 0);
             if (!canonicalWeights)
             {
                 canonicalFormValid = false;
-                centerFirst = centerLast = first;
+                centerFirst = first;
+                centerLast = lastDirty;
             }
             else if (truncated)
-                InvalidateCanonicalForm(first, first);
-            if (extremeGate || !(gate.adjoint() * gate).isIdentity(1E-12))
+                InvalidateCanonicalForm(first, lastDirty);
+            else if (extremeGate || !ThreeSite::IsBoundedUnitary(gate))
                 InvalidateCanonicalForm(first, first);
         });
         // Both splits must be committed before hermitization/trace restoration.
         ApplyPostTruncationPatches(truncated);
+        if (cutObserver)
+        {
+            if (deferredCuts)
+                *deferredCuts = cuts;
+            else
+                for (const auto &cut : cuts)
+                    ReportTensorCut(cutObserver, cut);
+        }
     }
 
     void ApplyTwoQubitGate(const MatrixClass &gate, IndexType qubit, IndexType controllingQubit1)
@@ -2145,7 +2256,8 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
     constexpr static double krausCompletenessTolerance = 1E-10;
     Eigen::JacobiSVD<MatrixClass, Eigen::DecompositionOptions::ComputeThinV> jacobiSVD;
     bool keepNonzeroSingularValues = false;
-    TensorCutObserver cutObserver;
+    int threeQubitCutOrder = 0;
+    detail::CutObserver cutObserver;
     bool applyingPostTruncationPatches = false;
     // Set while a normalized operator is applied: a truncation is then only recorded, see ApplyPostTruncationPatches.
     bool deferPostTruncationPatches = false;

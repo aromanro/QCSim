@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <optional>
 #include <unordered_set>
 #include <vector>
 
@@ -195,6 +196,26 @@ class MPSSimulator : public MPSSimulatorInterface,
     bool getOptimizeThreeQubitCuts() const
     {
         return impl.getOptimizeThreeQubitCuts();
+    }
+
+    bool setThreeQubitCutOrder(int order)
+    {
+        return impl.setThreeQubitCutOrder(order);
+    }
+
+    int getThreeQubitCutOrder() const
+    {
+        return impl.getThreeQubitCutOrder();
+    }
+
+    void setUseGramSplit(bool enable)
+    {
+        impl.setUseGramSplit(enable);
+    }
+
+    bool getUseGramSplit() const
+    {
+        return impl.getUseGramSplit();
     }
 
     void setStageIndependentGates(bool enable)
@@ -457,11 +478,13 @@ class MPSSimulator : public MPSSimulatorInterface,
             throw std::domain_error("A zero three-qubit operator cannot produce a normalized MPS");
         if (!ThreeSite::IsUnitary(matrix))
         {
-            WithRoutingRollback([&]() {
-                BringThreeQubitsTogether(qubit, controllingQubit1, controllingQubit2);
-                impl.ApplyThreeQubitGate(gate, qubitsMap[qubit], qubitsMap[controllingQubit1],
-                                         qubitsMap[controllingQubit2], false);
-            });
+            WithRoutingRollback(
+                [&]() {
+                    BringThreeQubitsTogether(qubit, controllingQubit1, controllingQubit2);
+                    impl.ApplyThreeQubitGate(gate, qubitsMap[qubit], qubitsMap[controllingQubit1],
+                                             qubitsMap[controllingQubit2], false);
+                },
+                qubitsMap[qubit], qubitsMap[controllingQubit1], nullptr, qubitsMap[controllingQubit2]);
             return;
         }
         BringThreeQubitsTogether(qubit, controllingQubit1, controllingQubit2);
@@ -742,7 +765,8 @@ class MPSSimulator : public MPSSimulatorInterface,
         sim->impl.environmentCacheBytes = impl.environmentCacheBytes;
         sim->impl.checkpoints = impl.checkpoints;
         sim->impl.cutObserver = impl.cutObserver;
-        sim->impl.optimizeThreeQubitCuts = impl.optimizeThreeQubitCuts;
+        sim->impl.threeQubitCutOrder = impl.threeQubitCutOrder;
+        sim->impl.useGramSplit = impl.useGramSplit;
         sim->impl.stageIndependentGates = impl.stageIndependentGates;
         sim->impl.enableMultithreading = impl.enableMultithreading;
         sim->impl.refreshThreeSiteEnvironments = impl.refreshThreeSiteEnvironments;
@@ -991,16 +1015,19 @@ class MPSSimulator : public MPSSimulatorInterface,
     // A refused operation must hide its tentative swaps and cuts from observers. Queue their historical
     // payloads until the outer operation commits. A nested refusal removes only its own events.
     template <class Operation>
-    void WithRoutingRollback(Operation &&operation, IndexType site1 = -1, IndexType site2 = -1,
-                             bool *operationCommitted = nullptr)
+    void WithRoutingRollback(Operation &&operation, IndexType site1, IndexType site2,
+                             bool *operationCommitted = nullptr, IndexType site3 = -1)
     {
         // A meeting callback can change any site. The three-site algorithm can also sweep outside its route.
-        const bool local = site1 >= 0 && !meetingPositionCallback;
+        const bool local = site3 < 0 && !meetingPositionCallback;
         const size_t first = local ? static_cast<size_t>(std::min(site1, site2)) : 0;
         const size_t end = local ? static_cast<size_t>(std::max(site1, site2)) + 1 : qubitsMap.size();
         MPSSimulatorImpl::SavedRange<IndexType> previousInverse(qubitsMapInv, first, end);
         // A callback can replace the chain with one of another size. Keep both full maps in that case.
         auto previousMap = local ? std::vector<IndexType>{} : qubitsMap;
+        std::optional<detail::RoutedCuts> cuts;
+        if (impl.cutObserver && (site3 < 0 || std::max({site1, site2, site3}) - std::min({site1, site2, site3}) > 2))
+            cuts.emplace(impl.cutObserver);
         const bool nested = routingNotifications.active;
         const size_t firstEvent = routingNotifications.events.size();
         routingNotifications.active = true;
@@ -1030,12 +1057,12 @@ class MPSSimulator : public MPSSimulatorInterface,
         routingNotifications.active = nested;
         if (operationCommitted)
             *operationCommitted = true;
-        if (nested)
-            return;
-
         // Detach the committed events before callbacks can start another routing operation.
         std::vector<BondNotification> committed;
-        committed.swap(routingNotifications.events);
+        if (!nested)
+            committed.swap(routingNotifications.events);
+        if (cuts)
+            cuts->Commit();
         std::vector<IndexType> dimensions;
         for (auto &event : committed)
         {

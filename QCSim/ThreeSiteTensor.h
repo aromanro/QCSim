@@ -52,12 +52,21 @@ inline void Validate(const Matrix &gate, Index count, Index target, Index contro
         throw std::invalid_argument("Three-qubit gates need to act on consecutive sites");
 }
 
+// For bounded coefficients a unitary must have squared Frobenius norm
+// equal to its dimension. Reject definite filters before an 8x8 GEMM.
+// The wider margin leaves borderline decisions to the original Gram test.
+inline bool IsBoundedUnitary(const Matrix &gate)
+{
+    return std::abs(gate.squaredNorm() - gate.cols()) <= 2E-12 * gate.cols() &&
+           (gate.adjoint() * gate).isIdentity(1E-12);
+}
+
 inline bool IsUnitary(const Matrix &gate)
 {
     // A unitary coefficient cannot exceed one. Check before forming U^dagger U
     // so extreme, finite filters cannot overflow during classification.
     return gate.real().cwiseAbs().maxCoeff() <= 1. + 1E-12 && gate.imag().cwiseAbs().maxCoeff() <= 1. + 1E-12 &&
-           (gate.adjoint() * gate).isIdentity(1E-12);
+           IsBoundedUnitary(gate);
 }
 
 // Tensor memory order is (left, physical, right), including ket+2*bra for MPO.

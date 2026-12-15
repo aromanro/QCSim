@@ -284,6 +284,15 @@ limits. This can grow the bond when roundoff precedes the weak direction.
 The singular vectors and compression weights still come from the original split.
 Neither policy can recover information already discarded.
 
+Both concrete simulators support `setThreeQubitCutOrder(order)`. Order 0
+preserves the original right-first split. Orders 1 and 2 start at the left
+and right internal bond, respectively, in physical chain order. Order 3
+compares both sweeps when a truncation occurs, preferring right-first on
+ties. `setOptimizeThreeQubitCuts(true)` selects 3 and `false` restores 0.
+The score is retained squared norm for MPS and retained squared
+Hilbert–Schmidt norm for MPO, before normalization or optional repairs.
+The extra decompositions can improve accuracy at tight caps.
+
 The following settings are available on the concrete MPS simulator.
 
 - `SetEnvironmentCacheBytes(bytes)` bounds retained exterior Gram matrices.
@@ -291,9 +300,9 @@ The following settings are available on the concrete MPS simulator.
   `GetEnvironmentCacheUsageBytes()` excludes state tensors and temporary
   workspaces. When a Gram matrix loses a weak direction, a QR factorization
   of the amplitudes can recover it without squaring its condition number.
-- `setOptimizeThreeQubitCuts(true)` compares the retained mass of sequential
-  three-site splits in both directions. It preserves the original choice
-  on ties. The additional decompositions can help with tight bond caps.
+- `setUseGramSplit(false)` disables the guarded Gram eigensolver on
+  saturated bonds. By default a weak or poorly separated boundary
+  falls back to a direct SVD.
 - `setStageIndependentGates(true)` lets OpenMP builds prepare eligible
   disjoint adjacent pairs in parallel in `ApplyGates`. The gates commit in
   order. A cut invalidating later work forces recomputation. Serial operation
@@ -322,10 +331,11 @@ callback keeps priority. A different route can change lossy results.
 
 Both concrete simulators accept `setCutObserver(callback)`. The callback
 takes a `const QC::TensorNetworks::TensorCut &` for two-site SVD decisions,
-including routing steps. It reports the physical bond, matrix shape, numerical
+routing steps and the two selected splits of a dense three-site operation.
+It reports the physical bond, matrix shape, numerical
 and retained ranks, discarded squared fraction, first omitted singular value
 and gap. The last two values are relative to the largest singular value.
-These are local decisions. A later operation can still roll back a route.
+Both are zero for a full spectrum. Rejected trial sweeps are omitted.
 The callback must not reenter the simulator. Pass `{}` to disable it.
 
 If routing or contraction fails during a non-unitary three-site MPS operation, the
