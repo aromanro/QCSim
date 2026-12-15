@@ -308,8 +308,10 @@ The following settings are available on the concrete MPS simulator.
   order. A cut invalidating later work forces recomputation. Serial operation
   is the default and is generally cheaper at small bonds.
 - `ApplyKrausOperatorSeeded` draws a trajectory from the measurement generator.
-  A rejected operation leaves the draw available. `CloneWithRandomState()`
-  copies that stream. The ordinary `Clone()` starts an independent one.
+  A rejected operation leaves the draw available.
+
+Both MPS and MPO provide `CloneWithRandomState()` to copy the measurement
+stream at its current position. The ordinary `Clone()` starts an independent one.
 
 MPO marginals, normalized local filters, batches of Pauli observables and sampling
 reuse scaled trace boundaries. These occupy space proportional to the sum of bond
@@ -337,6 +339,18 @@ and retained ranks, discarded squared fraction, first omitted singular value
 and gap. The last two values are relative to the largest singular value.
 Both are zero for a full spectrum. Rejected trial sweeps are omitted.
 The callback must not reenter the simulator. Pass `{}` to disable it.
+
+For extreme one- and two-site MPS filters, the simulator rescales the
+operators by a common power of two before computing trajectory weights.
+Using the same factor for every Kraus branch preserves their relative
+probabilities. An exactly empty input slice can be excluded when a large
+unused column would otherwise hide a small active coefficient.
+
+For wide nonunitary MPO diagonals, a site with only the 00 or 11 tensor
+slice occupied fixes that input bit on both legs. The simulator removes
+these bits before checking the table's rank limit of 16. For example, on
+a basis state even a high-rank table reduces to one scalar, and its squared
+magnitude multiplies the raw trace. A small nonzero slice still counts.
 
 If routing or contraction fails during a non-unitary three-site MPS operation, the
 tensors, cached environments, and logical qubit mapping are restored. Routing

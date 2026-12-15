@@ -778,8 +778,7 @@ class MPOSimulatorBase : public MPOSimulatorInterface
             return result;
         }
 
-        std::lock_guard<std::mutex> guard(boundaries.mutex);
-        PrepareBoundaries(n, 0);
+        const auto guard = PrepareBoundaries(n, 0);
         const auto &prefix = boundaries.prefix, &suffix = boundaries.suffix;
         const auto trace = ScaleByPowerOfTwo(prefix[n].value(0, 0), scaleExponent + prefix[n].exponent);
         if (normalized)
@@ -1354,7 +1353,7 @@ class MPOSimulatorBase : public MPOSimulatorInterface
     {
         const auto physical = [&](size_t i) { return selected ? selected[i] : i; };
         const size_t first = physical(0);
-        PrepareBoundaries(first, first + 1);
+        const auto guard = PrepareBoundaries(first, first + 1);
         MatrixClass current, gapStep;
         using SiteMap = Eigen::Map<const MatrixClass, 0, Eigen::OuterStride<>>;
         const auto branches = [&](size_t i, const MatrixClass &left, MatrixClass &zero, MatrixClass &one) {
@@ -1510,12 +1509,13 @@ class MPOSimulatorBase : public MPOSimulatorInterface
         }
     };
 
-    // Const readers hold the cache lock. Mutating operations, including sampling
-    // from the register's engine, already need exclusive access to the register.
-    void PrepareBoundaries(size_t left, size_t right) const
+    // Keep the lock until the last use of the cached rows, including sampling.
+    // State mutations and access to the RNG still require an exclusive caller.
+    [[nodiscard]] std::unique_lock<std::mutex> PrepareBoundaries(size_t left, size_t right) const
     {
         const size_t n = gammas.size();
         auto &cache = boundaries;
+        std::unique_lock<std::mutex> guard(cache.mutex);
         if (cache.prefix.size() != n + 1)
         {
             std::vector<ScaledObservableEnvironment> prefix(n + 1), suffix(n + 1);
@@ -1545,12 +1545,12 @@ class MPOSimulatorBase : public MPOSimulatorInterface
             RescaleIfOutOfRange(out.value, out.exponent);
             --cache.rightBegin;
         }
+        return guard;
     }
 
     std::array<std::complex<double>, 2> LocalWeights(IndexType q) const
     {
-        std::lock_guard<std::mutex> guard(boundaries.mutex);
-        PrepareBoundaries(q, q + 1);
+        const auto guard = PrepareBoundaries(q, q + 1);
         const auto &left = boundaries.prefix[q], &right = boundaries.suffix[q + 1];
         const auto exponent = scaleExponent + left.exponent + right.exponent;
         std::array<std::complex<double>, 2> weights;
@@ -1564,8 +1564,7 @@ class MPOSimulatorBase : public MPOSimulatorInterface
 
     std::complex<double> LocalTrace(IndexType q, const TensorType &gamma, int64_t extraExponent = 0) const
     {
-        std::lock_guard<std::mutex> guard(boundaries.mutex);
-        PrepareBoundaries(q, q + 1);
+        const auto guard = PrepareBoundaries(q, q + 1);
         const auto &left = boundaries.prefix[q], &right = boundaries.suffix[q + 1];
         MatrixClass row;
         ContractPauliSite(gamma, 'I', left.value, row);

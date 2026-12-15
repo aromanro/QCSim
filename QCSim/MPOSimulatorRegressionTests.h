@@ -558,6 +558,10 @@ inline void SparseSampling()
     }
     Require(scalar == counts && sim.MeasureNoCollapse() == copy->MeasureNoCollapse(),
             "Shared sparse prefixes changed the scalar draw stream");
+    auto replay = sim.CloneWithRandomState();
+    Require(sim.SampleCounts({5, 0, 2}, 127) == replay->SampleCounts({5, 0, 2}, 127) &&
+                sim.MeasureNoCollapse() == replay->MeasureNoCollapse(),
+            "MPO clone failed to resume the advanced measurement stream");
     Close(sim.PartialTrace({2, 5, 0}), before, "Sparse sampling changed the operator");
 
     // Imported gauges need scaling both before the first selected site and
@@ -1439,6 +1443,62 @@ inline void ProjectedSupport()
     }
 }
 
+template <class Sim> void WideDiagonalSupport()
+{
+    using Complex = std::complex<double>;
+    std::vector<size_t> qubits(10);
+    std::iota(qubits.begin(), qubits.end(), 0);
+    std::vector<Complex> table(1024);
+    for (size_t i = 0; i < table.size(); ++i)
+        table[i] = (i >> 5) == (i & 31) ? .5 : .25;
+
+    // The full middle unfolding has rank 32. On |0...0> only entry zero applies.
+    Sim sim(10);
+    sim.ApplyDiagonalGate(table, qubits);
+    Close(sim.Trace(), .25, "A rank-32 filter on a basis state lost its scalar weight");
+    for (bool weak : {false, true})
+    {
+        Sim full(10);
+        for (Index q = 1; q < 10; ++q)
+            full.ApplyGate(Gates::HadamardGate<>(), q);
+        // Even when the population rounds to zero, nonzero coherences rule out a fixed bit.
+        full.ApplyGate(Gates::RyGate<>(weak ? 2E-200 : .5), 0);
+        const auto before = full.PartialTrace({0, 1});
+        if (weak)
+            for (auto &value : table)
+                value *= std::ldexp(1., -600);
+        Throws<std::invalid_argument>([&] { full.ApplyDiagonalGate(table, qubits); },
+                                      "Full support bypassed the MPO table rank limit");
+        Close(full.Trace(), 1., "Rejected wide filter changed the scale");
+        Close(full.PartialTrace({0, 1}), before, "Rejected wide filter changed the state");
+    }
+    table[0] = 0.;
+    sim.ApplyDiagonalGate(table, qubits);
+    Close(sim.Trace(), 0., "Zero on occupied support did not annihilate the operator");
+
+    // Argument order, logical qubits and physical sites are distinct. Remove
+    // unreachable large coefficients before scaling the two active inputs.
+    sim.Clear();
+    if constexpr (std::is_same_v<Sim, Simulator>)
+        sim.SetInitialQubitsMap({6, 3, 7, 9, 1, 4, 0, 5, 8, 2});
+    qubits = {7, 1, 6, 0, 9, 2, 4, 8, 3, 5};
+    sim.ApplyGate(Gates::PauliXGate<>(), qubits[1]);
+    sim.ApplyGate(Gates::PauliXGate<>(), qubits[8]);
+    sim.ApplyGate(Gates::HadamardGate<>(), qubits[4]);
+    sim.ApplyGate(Gates::HadamardGate<>(), qubits[7]);
+    const double gain = std::ldexp(1., 600);
+    sim.ApplyOperator(Gates::SingleQubitGate<>(gain * Matrix::Identity(2, 2)), qubits[0]);
+    std::fill(table.begin(), table.end(), gain);
+    Eigen::Vector4cd expected;
+    expected << .5, Complex(0., .5), 0., Complex(-.25, .125);
+    for (size_t i = 0; i < 4; ++i)
+        table[(1 << 1) | (1 << 8) | ((i & 1) << 4) | ((i >> 1) << 7)] = 2. * expected[i] / gain;
+    sim.ApplyDiagonalGate(table, qubits);
+    Close(sim.Trace(), expected.squaredNorm(), "Restricted wide diagonal lost the common scale");
+    Close(sim.PartialTrace({9, 8}), Matrix(expected * expected.adjoint() / expected.squaredNorm()),
+          "Restricted wide diagonal lost its bit order or relative phases");
+}
+
 inline void ScaledOperatorRange()
 {
     for (bool compress : {false, true})
@@ -1591,6 +1651,8 @@ inline bool Run()
         {"meeting-position policy", CheckMeetingPolicy},
         {"repeated normalized filters", RepeatedNormalizedFilters},
         {"exact projected support", ProjectedSupport},
+        {"wide diagonal on fixed input bits", WideDiagonalSupport<Simulator>},
+        {"direct wide diagonal on fixed input bits", WideDiagonalSupport<Implementation>},
         {"scaled operator range", ScaledOperatorRange},
         {"disjoint compression order", DisjointCuts},
         {"stale canonical environments", StaleEnvironments},

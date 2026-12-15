@@ -10,12 +10,118 @@ namespace QC
 {
 namespace MPSKrausBoundary
 {
+inline void ScaledChannels()
+{
+    using namespace TensorNetworkRegression;
+    using Simulator = TensorNetworks::MPSSimulator;
+    using Mode = Simulator::TruncationMode;
+
+    // The logical low bit is occupied. Column zero is unreachable, even
+    // when it is larger than every occupied coefficient by 600 decades.
+    for (double scale : {std::numeric_limits<double>::denorm_min(), 0x1p-650, 0x1p600})
+        for (int dim : {2, 4})
+            for (int low : {0, 4})
+            {
+                const int high = 4 - low;
+                Matrix op = Matrix::Zero(dim, dim);
+                op(0, 0) = 1E300;
+                op(dim == 2 ? 0 : 2, 1) = Complex(3. * scale, 4. * scale);
+                Simulator sim(5);
+                sim.ApplyGate(Gates::PauliXGate<>(), low);
+                sim.ApplyGate(Gate(op), low, high);
+                Matrix expected = Matrix::Zero(32, 1);
+                expected(dim == 2 ? 0 : 1 << high, 0) = Complex(.6, .8);
+                Close(sim.getRegisterStorage(), expected, "Scaled filter changed the state or its phase");
+
+                // One common scale across operators gives a first interval
+                // of length 9/25. Scaling each operator separately would not.
+                Matrix a = Matrix::Zero(dim, dim), b = a;
+                a(0, 0) = 3. * scale;
+                b(1, 0) = Complex(0., 4. * scale);
+                for (double draw : {.359, .361})
+                {
+                    Simulator channel(5);
+                    const auto chosen = dim == 2 ? channel.ApplyKrausOperator({a, b}, draw, low)
+                                                 : channel.ApplyKrausOperator({a, b}, draw, low, high);
+                    Require(chosen == (draw > .36 ? 1u : 0u), "Extreme Kraus scaling changed relative weights");
+                    expected.setZero();
+                    expected(chosen ? 1 << low : 0, 0) = chosen ? Complex(0., 1.) : Complex(1.);
+                    Close(channel.getRegisterStorage(), expected, "Scaled trajectory lost its phase");
+                }
+            }
+
+    // A common scale across all columns must leave the relative phases
+    // and weights intact, including on either side of the scaling guard.
+    for (int dim : {2, 4})
+        for (bool plus : {false, true})
+            for (double scale : {0x1p-650, 0x1p-448, 0x1p-240, 0x1p240, 0x1p448, 0x1p600})
+            {
+                Simulator sim(dim == 2 ? 1 : 2);
+                if (plus)
+                    for (int q = 0; q < (dim == 2 ? 1 : 2); ++q)
+                        sim.ApplyGate(Gates::HadamardGate<>(), q);
+                Matrix op = (.5 * scale) * Matrix::Identity(dim, dim);
+                op(0, 0) = Complex(0., scale);
+                sim.ApplyGate(Gate(op), 0, dim == 2 ? 0 : 1);
+                const double factor = plus ? 1. / std::sqrt(dim + 3.) : .5;
+                Matrix expected = Matrix::Constant(dim, 1, plus ? factor : 0.);
+                expected(0, 0) = Complex(0., 2. * factor);
+                Close(sim.getRegisterStorage(), expected, "Common scaling changed a full-rank filter");
+            }
+
+    for (double scale : {0x1p-650, 0x1p600})
+    {
+        // The small difference across |+> must clear the same relative
+        // amplitude bound at both scales. A refusal must undo routing.
+        for (int dim : {2, 4})
+            for (double units : {8., 512.})
+            {
+                Simulator sim(5);
+                sim.ApplyGate(Gates::HadamardGate<>(), 0);
+                const auto before = sim.getRegisterStorage();
+                const auto map = sim.getQubitsMap();
+                Matrix op = Matrix::Zero(dim, dim);
+                op(0, 0) = Complex(0., scale);
+                op(0, 1) = Complex(0., scale * (units * std::numeric_limits<double>::epsilon() - 1.));
+                const auto apply = [&] { sim.ApplyGate(Gate(op), 0, 4); };
+                if (units < 64.)
+                {
+                    Throws<std::domain_error>(apply, "Scaled filter accepted unresolved cancellation");
+                    Require(sim.getQubitsMap() == map, "Failed scaled filter changed routing");
+                    Close(sim.getRegisterStorage(), before, "Failed scaled filter changed the input");
+                }
+                else
+                {
+                    apply();
+                    Close(sim.getRegisterStorage()[0], Complex(0., 1.), "Scaled filter lost resolved cancellation");
+                }
+            }
+
+        Matrix op = Matrix::Zero(4, 4);
+        op(0, 0) = 3. * scale;
+        op(3, 0) = Complex(0., 4. * scale);
+        for (Mode mode : {Mode::DiscardedWeight, Mode::RelativeToMax})
+            for (double offset : {-.001, .001})
+            {
+                Simulator sim(2);
+                sim.setTruncationMode(mode);
+                sim.setLimitEntanglement((mode == Mode::DiscardedWeight ? .36 : .75) + offset);
+                sim.ApplyGate(Gate(op), 0, 1);
+                Matrix expected = Matrix::Zero(4, 1);
+                expected(0, 0) = offset < 0. ? .6 : 0.;
+                expected(3, 0) = Complex(0., offset < 0. ? .8 : 1.);
+                Close(sim.getRegisterStorage(), expected, "Scaled filter changed the Schmidt cutoff");
+            }
+    }
+}
+
 inline bool Run()
 {
     using namespace TensorNetworkRegression;
     using Impl = TensorNetworks::MPSSimulatorImpl;
     try
     {
+        ScaledChannels();
         const Matrix id = Matrix::Identity(2, 2), pairId = Matrix::Identity(4, 4);
         Impl pair(2);
         Throws<std::domain_error>([&] { pair.ApplyKrausOperator({Matrix::Zero(4, 4)}, .5, 0, 1); },

@@ -115,8 +115,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         {
             // A wide diagonal or multiplexed table is applied in place as the chain operator
             // of the table (see ApplyChainOperator).
-            ApplyChainOperator(WideTableOperator(gate, [](size_t qubit) { return static_cast<IndexType>(qubit); }),
-                               WideTableIsUnitary(gate));
+            ApplyWideTable(gate, [](size_t qubit) { return static_cast<IndexType>(qubit); });
             return;
         }
         const auto qubits = gate.OrderedQubits();
@@ -150,8 +149,12 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
     {
         if (gate.kind == Gates::StructuredGate::Kind::Diagonal)
             for (const auto &value : gate.diagonal)
-                if (!(std::abs(std::norm(value) - 1.) <= 1E-12))
+            {
+                // Reject extreme scales before squaring either component.
+                const double largest = std::max(std::abs(value.real()), std::abs(value.imag()));
+                if (largest < .5 || largest > 1. + 1E-12 || !(std::abs(std::norm(value) - 1.) <= 1E-12))
                     return false;
+            }
         return true;
     }
 
@@ -648,7 +651,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             // Same physical order and one draw per site as scalar projection.
             // A full outcome leaves just a product of diagonal projectors.
             RequireNormalizableTrace(Trace());
-            PrepareBoundaries(0, 1);
+            auto guard = PrepareBoundaries(0, 1);
             MatrixClass left = MatrixClass::Ones(1, 1), rows[2];
             std::vector<bool> bits(gammas.size());
             for (const auto q : qubits)
@@ -666,6 +669,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
                 left.swap(rows[bit]);
                 RescaleSamplingEnvironment(left);
             }
+            guard.unlock();
             setToBasisState(bits);
             return res;
         }
@@ -742,6 +746,75 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
                     }
             }
         return slice;
+    }
+
+    template <class SiteOf> void ApplyWideTable(const Gates::StructuredGate &gate, const SiteOf &siteOf)
+    {
+        if (WideTableIsUnitary(gate))
+        {
+            ApplyChainOperator(WideTableOperator(gate, siteOf), true);
+            return;
+        }
+
+        // For a diagonal filter, a site with just its 00 or 11 slice occupied
+        // fixes the same input bit on both legs. Restrict before choosing the
+        // scale or checking the operator rank. Never infer support from a marginal.
+        const size_t all = gate.diagonal.size() - 1;
+        size_t active = all, ones = 0;
+        for (size_t bit = 0; bit < gate.qubits.size(); ++bit)
+        {
+            const auto &gamma = gammas[siteOf(gate.qubits[bit])];
+            const int slice = ProjectedSlice(gamma.data(), gamma.dimension(0), gamma.dimension(3));
+            if (slice < 0)
+                continue;
+            active &= ~(size_t{1} << bit);
+            if (slice == 3)
+                ones |= size_t{1} << bit;
+        }
+
+        Gates::StructuredGate reduced;
+        const auto *table = &gate;
+        if (active != all)
+        {
+            for (size_t bit = 0; bit < gate.qubits.size(); ++bit)
+                if (active & (size_t{1} << bit))
+                    reduced.qubits.push_back(gate.qubits[bit]);
+            if (reduced.qubits.size() <= 1)
+            {
+                // With no free bit the two entries coincide: a scalar filter.
+                const size_t qubit = active ? reduced.qubits.front() : gate.qubits.front();
+                MatrixClass local = MatrixClass::Zero(2, 2);
+                local(0, 0) = gate.diagonal[ones];
+                local(1, 1) = gate.diagonal[ones | active];
+                ApplyValidatedOperator(local, 1, siteOf(qubit), 0);
+                return;
+            }
+            // Count over just the active bit positions in original table order.
+            reduced.diagonal.reserve(size_t{1} << reduced.qubits.size());
+            size_t index = 0;
+            do
+            {
+                reduced.diagonal.push_back(gate.diagonal[ones | index]);
+                index = (index - active) & active;
+            } while (index);
+            table = &reduced;
+        }
+
+        // Keep a common power of two outside both the table SVD and the
+        // ket/bra products. Rank rejection must leave the MPO scale intact.
+        const auto count = static_cast<IndexType>(table->diagonal.size());
+        const int e = OutOfRangeExponent(MaxAbs(Eigen::Map<const Eigen::VectorXcd>(table->diagonal.data(), count)));
+        if (e)
+        {
+            if (table == &gate)
+                reduced = gate;
+            Eigen::Map<Eigen::VectorXcd> values(reduced.diagonal.data(), count);
+            ThreeSite::ScalePowerOfTwo(values, -e);
+            table = &reduced;
+        }
+        const auto chain = WideTableOperator(*table, siteOf);
+        scaleExponent += 2 * int64_t(e);
+        ApplyChainOperator(chain, false);
     }
 
     void LeftCanonicalizeSite(IndexType site)

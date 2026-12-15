@@ -345,9 +345,7 @@ class MPOSimulator : public MPOSimulatorInterface,
         {
             // A wide diagonal or multiplexed table is applied where its qubits are, as the
             // chain operator of the table: no routing.
-            impl.ApplyChainOperator(
-                MPOSimulatorImpl::WideTableOperator(gate, [this](size_t qubit) { return qubitsMap[qubit]; }),
-                MPOSimulatorImpl::WideTableIsUnitary(gate));
+            impl.ApplyWideTable(gate, [this](size_t qubit) { return qubitsMap[qubit]; });
             if (bondDimensionCallback || bondDimensionSummaryCallback)
                 NotifyBondDimensions();
             return;
@@ -1009,6 +1007,16 @@ class MPOSimulator : public MPOSimulatorInterface,
             sim->savedState = stateClone;
         }
 
+        return sim;
+    }
+
+    // Continue the measurement stream from its current position. Clone()
+    // and state-only checkpoints retain their existing seed semantics.
+    std::unique_ptr<MPOSimulator> CloneWithRandomState() const
+    {
+        auto sim = Clone();
+        sim->impl.rng = impl.rng;
+        sim->impl.uniformZeroOne = impl.uniformZeroOne;
         return sim;
     }
 

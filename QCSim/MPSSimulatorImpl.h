@@ -402,10 +402,13 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     // the state throws std::domain_error and leaves the chain as it was, just like a refused channel.
     void ApplyFilter(const MatrixClass &matrix, size_t gateQubits, IndexType qubit, IndexType controllingQubit1)
     {
+        // Construct the singleton directly. An initializer list would copy
+        // the dense matrix twice before the trajectory calculation starts.
+        const std::vector<MatrixClass> channel(1, matrix);
         if (gateQubits == 1)
-            ApplyKrausOperator({matrix}, 0., qubit);
+            ApplyKrausOperator(channel, 0., qubit);
         else
-            ApplyKrausOperator({matrix}, 0., qubit, controllingQubit1);
+            ApplyKrausOperator(channel, 0., qubit, controllingQubit1);
     }
 
     // Two- and three-qubit gates need to act on consecutive sites.
@@ -910,17 +913,96 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         }
     }
 
+    // Inspect columns as we validate the coefficients. Keep headroom for
+    // both the cancellation test and the determinant in ProjectionLike
+    // (two factors for one site, four for a pair).
+    template <int D> static bool ExtremeChannelColumn(const MatrixClass &op, bool validate = true)
+    {
+        constexpr double limit = D == 2 ? 0x1p448 : 0x1p240;
+        if (op.rows() != D || op.cols() != D)
+        {
+            if (!validate)
+                return true;
+            throw std::invalid_argument(D == 2 ? "Matrix product state Kraus operators must be finite 2x2 matrices"
+                                               : "Two-qubit Kraus operators must be finite 4x4 matrices");
+        }
+        bool extreme = false;
+        for (int col = 0; col < D; ++col)
+        {
+            double maximum = 0.;
+            for (int row = 0; row < D; ++row)
+            {
+                const auto z = op.data()[col * D + row];
+                if (!std::isfinite(z.real()) || !std::isfinite(z.imag()))
+                {
+                    if (!validate)
+                        return true;
+                    throw std::invalid_argument("Kraus operators must be finite");
+                }
+                maximum = std::max(maximum, std::max(std::abs(z.real()), std::abs(z.imag())));
+            }
+            extreme |= maximum > limit || (maximum > 0. && maximum < 1. / limit);
+        }
+        return extreme;
+    }
+
+    template <int D> static bool InspectChannel(const std::vector<MatrixClass> &operators)
+    {
+        if (operators.empty())
+            throw std::invalid_argument("A channel must contain at least one Kraus operator");
+        bool extreme = false;
+        for (const auto &op : operators)
+            extreme |= ExtremeChannelColumn<D>(op);
+        return extreme;
+    }
+
+    // Only a common positive scale cancels from the trajectory draw, its
+    // cancellation bound and the normalized output (including its phase).
+    template <class Absent>
+    static std::vector<MatrixClass> BalancedChannel(const std::vector<MatrixClass> &operators, Absent absent)
+    {
+        auto result = operators;
+        double maximum = 0., smallest = std::numeric_limits<double>::max();
+        for (const auto &op : result)
+            for (IndexType col = 0; col < op.cols(); ++col)
+            {
+                const auto column = op.col(col);
+                const double size = std::max(column.real().cwiseAbs().maxCoeff(), column.imag().cwiseAbs().maxCoeff());
+                maximum = std::max(maximum, size);
+                if (size > 0.)
+                    smallest = std::min(smallest, size);
+            }
+        // Preserve the rank of a scaled full-rank operator. Only widely
+        // separated scales need exact support to keep the smaller columns
+        // from disappearing when a large, unused column sets the scale.
+        if (smallest < maximum * 0x1p-240)
+        {
+            maximum = 0.;
+            for (IndexType col = 0; col < result.front().cols(); ++col)
+                if (absent(col))
+                    for (auto &op : result)
+                        op.col(col).setZero();
+            for (const auto &op : result)
+                maximum = std::max({maximum, op.real().cwiseAbs().maxCoeff(), op.imag().cwiseAbs().maxCoeff()});
+        }
+        int exponent = 0;
+        std::frexp(maximum, &exponent);
+        for (auto &op : result)
+            ThreeSite::ScalePowerOfTwo(op, -exponent);
+        return result;
+    }
+
     // MeasureQubit draws 1 - uniformZeroOne(rng), so its internal draw may equal one.
-    size_t ApplyOneSiteChannel(const std::vector<MatrixClass> &kraus, double random, IndexType qubit)
+    size_t ApplyOneSiteChannel(const std::vector<MatrixClass> &operators, double random, IndexType qubit)
     {
         if (qubit < 0 || qubit >= static_cast<IndexType>(gammas.size()))
             throw std::invalid_argument("Qubit index out of bounds");
-        if (kraus.empty())
-            throw std::invalid_argument("A channel must contain at least one Kraus operator");
-        for (const auto &e : kraus)
-            if (e.rows() != 2 || e.cols() != 2 || !e.allFinite())
-                throw std::invalid_argument("Matrix product state Kraus operators must be finite 2x2 matrices");
-
+        std::vector<MatrixClass> balanced;
+        if (InspectChannel<2>(operators))
+            balanced = BalancedChannel(operators, [&](IndexType col) {
+                return EmptyPhysicalSlice(Slice(gammas[qubit], col));
+            });
+        const auto &kraus = balanced.empty() ? operators : balanced;
         size_t chosen = 0;
         RunKrausStep([&]() {
             // A projector can amplify a numerical cut even when its weight is well resolved
@@ -1037,11 +1119,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     // the two qubits together, so that operators refused for what they are leave the chain as it was.
     static void RequireTwoQubitKrausOperators(const std::vector<MatrixClass> &kraus)
     {
-        if (kraus.empty())
-            throw std::invalid_argument("A channel must contain at least one Kraus operator");
-        for (const auto &e : kraus)
-            if (e.rows() != 4 || e.cols() != 4 || !e.allFinite())
-                throw std::invalid_argument("Two-qubit Kraus operators must be finite 4x4 matrices");
+        InspectChannel<4>(kraus);
     }
 
     // On a normalized state, the weights sum to <psi| sum_k E_k^dagger E_k |psi>. A sum within Frobenius
@@ -1052,6 +1130,10 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         Eigen::Matrix4cd sum = Eigen::Matrix4cd::Zero();
         for (size_t k = 0; k < count; ++k)
         {
+            // Support is only known after routing. Avoid squaring an
+            // out-of-range operator in this optional rollback shortcut.
+            if (ExtremeChannelColumn<4>(kraus[k], false))
+                return true;
             const Eigen::Matrix4cd e = kraus[k];
             sum.noalias() += e.adjoint() * e;
         }
@@ -1076,7 +1158,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     // is applied to that same tensor, which is then split in one decomposition weighed by the environments, as
     // for a two-qubit gate. The step costs what a gate costs, whatever the number of operators. The precision of
     // the weights, and what is refused for want of one, are those of the one-site step.
-    size_t ApplyKrausOperator(const std::vector<MatrixClass> &kraus, double random, IndexType qubit,
+    size_t ApplyKrausOperator(const std::vector<MatrixClass> &operators, double random, IndexType qubit,
                               IndexType controllingQubit1)
     {
         const IndexType sites = static_cast<IndexType>(gammas.size());
@@ -1085,8 +1167,9 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         if (std::abs(qubit - controllingQubit1) != 1)
             throw std::invalid_argument("Two-qubit Kraus operators need to act on adjacent qubits");
         RequireKrausDraw(random);
-        RequireTwoQubitKrausOperators(kraus);
-
+        std::vector<MatrixClass> balanced;
+        const bool extreme = InspectChannel<4>(operators);
+        const auto &kraus = extreme ? balanced : operators;
         const IndexType qubit1 = std::min(qubit, controllingQubit1), qubit2 = qubit1 + 1;
         // The left site is the high bit of the operators' index, unless it is `qubit`.
         const bool reversed = qubit < controllingQubit1;
@@ -1124,6 +1207,10 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             // Where the block of one state of the pair starts, the state given in the index of the operators.
             const auto row = [&](int index) { return (reversed ? index % 2 : index / 2) * szl; };
             const auto col = [&](int index) { return (reversed ? index / 2 : index % 2) * szr; };
+            if (extreme)
+                balanced = BalancedChannel(operators, [&](int index) {
+                    return EmptyPhysicalSlice(theta.block(row(index), col(index), szl, szr));
+                });
 
             // rho(a, b) = <a| rho |b> = sum conj(theta_b) (G theta_a H^T), with G and H the environments
             Eigen::Matrix4cd rho;
