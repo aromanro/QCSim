@@ -16,6 +16,31 @@ inline void ScaledChannels()
     using Simulator = TensorNetworks::MPSSimulator;
     using Mode = Simulator::TruncationMode;
 
+    for (double t : {1e-200, 1e-310, std::ldexp(.75, -537)})
+        for (int low : {0, 1})
+            for (int dim : {2, 4})
+                for (double draw : {0., .2})
+                    for (int family : {1, 2, 3})
+                    {
+                        Matrix rare = Matrix::Zero(dim, dim), other = rare;
+                        rare(1, 1) = Complex(0., 1.);
+                        other(0, 0) = family == 3 ? -t : 1.;
+                        if (family == 3)
+                            other(0, 1) = 1.; // exact cancellation, even at a lifted scale
+                        std::vector<Matrix> ops{rare};
+                        if (family > 1)
+                            ops.push_back(other);
+                        Simulator sim(3);
+                        sim.ApplyGate(Gates::RyGate<>(2. * t), low);
+                        const auto selected = dim == 2 ? sim.ApplyKrausOperator(ops, draw, low)
+                                                       : sim.ApplyKrausOperator(ops, draw, low, 1 - low);
+                        Require(selected == size_t(family == 2 && draw > 0.), "Wrong weak Kraus selection");
+                        Matrix expected = Matrix::Zero(8, 1);
+                        expected(selected ? 0 : 1 << low, 0) = selected ? Complex(1.) : Complex(0., 1.);
+                        Close(sim.getRegisterStorage(), expected, "Weak Kraus selection lost its phase");
+                        Close(sim.SquaredNorm(), 1., "Weak Kraus selection lost normalization");
+                    }
+
     // The selected amplitude is weak. Its subnormal coefficient would
     // disappear before normalization if unused unit columns set the scale.
     for (int order = 0; order <= 3; ++order)

@@ -282,7 +282,8 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
     // ancillas and no 2^k matrix. Between the first and the last of its sites each tensor
     // becomes the direct sum of what the four ket/bra combinations of the two terms make of
     // it, and one sweep brings the bonds down again, with the limits the user has set.
-    // The sites are positions in the chain; U need not be unitary.
+    // The sites are positions in the chain. A nonunitary filter can use
+    // disjoint sectors below to avoid cancellation on an enabled branch.
     void ApplyMultiControlledSites(const MatrixClass &u, IndexType target, const std::vector<IndexType> &controls,
                                    const std::vector<bool> &controlValues)
     {
@@ -316,9 +317,58 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         if (u.isIdentity(0.))
             return;
 
+        const bool unitary = MaxAbs(u) <= 1. + 1E-12 && (u.adjoint() * u).isIdentity(1E-12);
+        if (!unitary)
+        {
+            // Only a single occupied diagonal slice fixes a bit on both legs.
+            // A disabled filter must not recut bonds under a newly lowered cap.
+            first = last = target;
+            size_t freeControls = 0;
+            IndexType freeSite = 0;
+            for (const auto control : controls)
+            {
+                const int slice = ProjectedSlice(gammas[control]);
+                if (slice < 0)
+                {
+                    ++freeControls;
+                    freeSite = control;
+                    first = std::min(first, control);
+                    last = std::max(last, control);
+                }
+                else if (slice != 3 * role[control])
+                    return;
+                else
+                    role[control] = -1;
+            }
+            if (!freeControls)
+            {
+                ApplyValidatedOperator(u, 1, target, 0);
+                return;
+            }
+            const int targetSlice = ProjectedSlice(gammas[target]);
+            if (freeControls == 1 && targetSlice >= 0)
+            {
+                const int bit = targetSlice / 3;
+                if (u(1 - bit, bit) == std::complex<double>{})
+                {
+                    MatrixClass diagonal = MatrixClass::Identity(2, 2);
+                    diagonal(role[freeSite], role[freeSite]) = u(bit, bit);
+                    ApplyValidatedOperator(diagonal, 1, freeSite, 0);
+                    return;
+                }
+            }
+            // Near identity the fast direct sum adds only a small diagonal
+            // correction. Within a factor of two, subtracting one from its
+            // real part is exact. Otherwise store U directly on a match.
+            if (std::abs(u(0, 0) - 1.) > .5 || std::abs(u(1, 1) - 1.) > .5)
+            {
+                ApplyControlledFilter(u, target, role, first, last, targetSlice);
+                return;
+            }
+        }
+
         InvalidateTraceBoundaries();
         const MatrixClass difference = u - MatrixClass::Identity(2, 2);
-        const bool unitary = (u.adjoint() * u).isIdentity(1E-12);
         for (IndexType site = first; site <= last; ++site)
         {
             const TensorType &gamma = gammas[site];
@@ -748,6 +798,53 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         return slice;
     }
 
+    static int ProjectedSlice(const TensorType &gamma)
+    {
+        return ProjectedSlice(gamma.data(), gamma.dimension(0), gamma.dimension(3));
+    }
+
+    // On either side of the target the bond is a mismatch flag propagated
+    // inward from zero at the outer edge. At the target only (0,0) applies U.
+    // This still uses rank two but never forms 1 + (U - 1) on an enabled path.
+    void ApplyControlledFilter(const MatrixClass &u, IndexType target, const std::vector<int> &role, IndexType first,
+                               IndexType last, int targetSlice)
+    {
+        ChainOperator chain;
+        chain.first = first;
+        chain.maxRank = 2;
+        chain.sites.resize(static_cast<size_t>(last - first + 1));
+        for (IndexType site = first; site <= last; ++site)
+        {
+            auto &parts = chain.sites[static_cast<size_t>(site - first)];
+            const int rows = site == first ? 1 : 2, cols = site == last ? 1 : 2;
+            for (int bit = 0; bit < 2; ++bit)
+            {
+                if (site == target)
+                {
+                    if (targetSlice >= 0 && targetSlice != 3 * bit)
+                        continue;
+                    for (int out = 0; out < 2; ++out)
+                    {
+                        auto &part = parts[2 * out + bit];
+                        part = MatrixClass::Constant(rows, cols, out == bit ? 1. : 0.);
+                        part(0, 0) = u(out, bit);
+                    }
+                    continue;
+                }
+                const int mismatch = role[site] >= 0 && role[site] != bit;
+                auto &part = parts[3 * bit];
+                part = MatrixClass::Zero(rows, cols);
+                if (site < target)
+                    for (int a = 0; a < rows; ++a)
+                        part(a, a | mismatch) = 1.;
+                else
+                    for (int c = 0; c < cols; ++c)
+                        part(c | mismatch, c) = 1.;
+            }
+        }
+        ApplyChainOperator(chain, false);
+    }
+
     template <class SiteOf> void ApplyWideTable(const Gates::StructuredGate &gate, const SiteOf &siteOf)
     {
         if (WideTableIsUnitary(gate))
@@ -763,8 +860,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         size_t active = all, ones = 0;
         for (size_t bit = 0; bit < gate.qubits.size(); ++bit)
         {
-            const auto &gamma = gammas[siteOf(gate.qubits[bit])];
-            const int slice = ProjectedSlice(gamma.data(), gamma.dimension(0), gamma.dimension(3));
+            const int slice = ProjectedSlice(gammas[siteOf(gate.qubits[bit])]);
             if (slice < 0)
                 continue;
             active &= ~(size_t{1} << bit);

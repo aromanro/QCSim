@@ -1238,6 +1238,9 @@ template <bool MPO, class Simulator> void CheckRoutedCutRollback()
     // selecting |1> on the last qubit leaves nothing to normalize.
     Matrix project = Matrix::Identity(8, 8);
     project.topLeftCorner(4, 4).setZero();
+    Throws<Refusal>([&] { filter(Gate(project, 0, 1, 2)); }, "Accepted an empty adjacent three-site branch");
+    Require(bonds.empty() && sim.getQubitsMap() == placement, "Refused adjacent filter published tentative cuts");
+    Close(Storage<MPO>(sim), before, "Refused adjacent filter changed the state");
     Throws<Refusal>([&] { filter(Gate(project, 0, 2, 3)); }, "Accepted an empty three-site branch");
     Require(bonds.empty() && sim.getQubitsMap() == placement, "Refused three-site route published tentative cuts");
     Close(Storage<MPO>(sim), before, "Refused three-site route changed the state");
@@ -1255,6 +1258,10 @@ template <bool MPO, class Simulator> void CheckRoutedCutRollback()
     Require(bool(clone), "Two-site filter skipped the requested route");
     clone->ApplyGate(Gates::CNOTGate<>(), 1, 0);
     Require(bonds == std::vector<Eigen::Index>{0}, "A clone inherited its source's pending cuts");
+
+    bonds.clear();
+    filter(Gate(Matrix(.5 * Matrix::Identity(8, 8)), 0, 1, 2));
+    Require(bonds == std::vector<Eigen::Index>{1, 0}, "Adjacent filter lost or reordered its committed cuts");
 
     bonds.clear();
     filter(Gate(Matrix(.5 * Matrix::Identity(8, 8)), 0, 2, 3));

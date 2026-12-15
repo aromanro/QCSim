@@ -1443,6 +1443,74 @@ inline void ProjectedSupport()
     }
 }
 
+template <class Sim> void ControlledFilterSupport()
+{
+    using Complex = std::complex<double>;
+    const double weak = std::ldexp(1., -60);
+    Matrix filter = Matrix::Identity(2, 2);
+    filter(0, 0) = weak;
+    for (bool mapped : {false, true})
+    {
+        Sim sim(4);
+        if constexpr (std::is_same_v<Sim, Simulator>)
+            if (mapped)
+                sim.SetInitialQubitsMap({2, 3, 0, 1});
+        sim.ApplyGate(Gates::HadamardGate<>(), 0);
+        sim.ApplyMultiControlledGate(filter, 3, {0, 1, 2}, 0);
+        const auto rho = sim.getUnnormalizedDensityMatrix();
+        Close(rho(0, 0) / (weak * weak), .5, "A weak enabled control lost its population");
+        Close(rho(0, 1) / weak, .5, "A weak enabled control lost its coherence");
+        Close(rho(1, 1), .5, "A weak filter changed the disabled branch");
+    }
+
+    Sim fixed(4);
+    fixed.ApplyGate(Gates::PauliXGate<>(), 2);
+    for (int e : {-550, 550})
+    {
+        filter(0, 0) = std::ldexp(1., e);
+        fixed.ApplyMultiControlledGate(filter, 3, {2, 1, 0}, 1);
+    }
+    Close(fixed.Trace(), 1., "Fixed controls lost the common exponent");
+
+    Sim disabled(4);
+    disabled.ApplyGate(Gates::HadamardGate<>(), 0);
+    disabled.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+    const auto before = disabled.getUnnormalizedDensityMatrix();
+    const auto bonds = disabled.getBondDimensions();
+    disabled.setLimitBondDimension(1);
+    disabled.ApplyMultiControlledGate(filter, 3, {0, 1, 2}, 4);
+    Require(disabled.getBondDimensions() == bonds, "Disabled filter recut a bond");
+    Close(disabled.getUnnormalizedDensityMatrix(), before, "Disabled filter changed the input");
+
+    // At either end and between controls, compare both legs with a dense
+    // complex reference. The target need not be diagonal or a fixed bit.
+    filter << .3, Complex(.1, -.4), Complex(.2, .5), -.6;
+    for (size_t target : {0, 2, 4})
+    {
+        Sim sim(5);
+        std::vector<size_t> controls;
+        size_t mask = 0, selected = 0;
+        for (size_t q = 0; q < 5; ++q)
+        {
+            sim.ApplyGate(Gates::HadamardGate<>(), q);
+            if (q != target && q != 1)
+            {
+                if (controls.size() != 1)
+                    selected |= size_t{1} << q;
+                mask |= size_t{1} << q;
+                controls.push_back(q);
+            }
+        }
+        sim.ApplyMultiControlledGate(filter, target, controls, 5);
+        Eigen::VectorXcd psi = Eigen::VectorXcd::Constant(32, 1. / std::sqrt(32.));
+        for (size_t index = 0; index < 32; ++index)
+            if ((index & mask) == selected)
+                psi[index] *= filter.row((index >> target) & 1).sum();
+        Close(sim.getUnnormalizedDensityMatrix(), Matrix(psi * psi.adjoint()),
+              "Controlled filter lost a matched or unmatched sector");
+    }
+}
+
 template <class Sim> void WideDiagonalSupport()
 {
     using Complex = std::complex<double>;
@@ -1619,8 +1687,8 @@ inline void ThreeSiteCutOrders()
         for (int order = tie ? 3 : 0; order < 4; ++order)
         {
             Simulator sim(3);
-            sim.setToMixtureOfBasisStates(std::vector<std::pair<size_t, double>>{
-                {0, tie ? .40 : .33}, {middle, tie ? .20 : .27}, {5, .40}});
+            sim.setToMixtureOfBasisStates(
+                std::vector<std::pair<size_t, double>>{{0, tie ? .40 : .33}, {middle, tie ? .20 : .27}, {5, .40}});
             sim.setLimitBondDimension(1);
             Require(sim.getThreeQubitCutOrder() == 0 && sim.setThreeQubitCutOrder(order) &&
                         !sim.setThreeQubitCutOrder(-1) && sim.getThreeQubitCutOrder() == order &&
@@ -1684,6 +1752,8 @@ inline bool Run()
         {"meeting-position policy", CheckMeetingPolicy},
         {"repeated normalized filters", RepeatedNormalizedFilters},
         {"exact projected support", ProjectedSupport},
+        {"controlled filters on fixed input bits", ControlledFilterSupport<Simulator>},
+        {"direct controlled filters on fixed input bits", ControlledFilterSupport<Implementation>},
         {"wide diagonal on fixed input bits", WideDiagonalSupport<Simulator>},
         {"direct wide diagonal on fixed input bits", WideDiagonalSupport<Implementation>},
         {"scaled operator range", ScaledOperatorRange},

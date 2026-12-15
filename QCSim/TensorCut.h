@@ -25,6 +25,7 @@ struct CutObserver
     TensorCutObserver callback;
 
     CutObserver() = default;
+
     CutObserver(const CutObserver &other) : callback(other.callback)
     {
     }
@@ -72,8 +73,8 @@ inline TensorCut MakeTensorCut(Eigen::Index bond, Eigen::Index rows, Eigen::Inde
     }
     const bool full = retainedRank == values.size();
     const double omitted = full ? 0. : values[retainedRank] / scale;
-    return {bond, rows, cols, numericalRank, retainedRank, tail / total, omitted,
-            full ? 0. : values[retainedRank - 1] / scale - omitted};
+    return {bond,         rows,         cols,    numericalRank,
+            retainedRank, tail / total, omitted, full ? 0. : values[retainedRank - 1] / scale - omitted};
 }
 
 namespace detail
@@ -94,7 +95,8 @@ template <class Observer> inline void ReportTensorCut(const Observer &observer, 
 
 template <class Observer>
 inline void ReportTensorCut(const Observer &observer, Eigen::Index bond, Eigen::Index rows, Eigen::Index cols,
-                            const Eigen::VectorXd &values, Eigen::Index numericalRank, Eigen::Index retainedRank) noexcept
+                            const Eigen::VectorXd &values, Eigen::Index numericalRank,
+                            Eigen::Index retainedRank) noexcept
 {
     if (observer)
         ReportTensorCut(observer, MakeTensorCut(bond, rows, cols, values, numericalRank, retainedRank));
@@ -113,6 +115,7 @@ class RoutedCuts
     {
         observer.pending = &events;
     }
+
     RoutedCuts(const RoutedCuts &) = delete;
 
     ~RoutedCuts()
@@ -135,7 +138,8 @@ inline void ReportTensorCut(const TensorCutObserver &observer, const TensorCut &
 }
 
 inline void ReportTensorCut(const TensorCutObserver &observer, Eigen::Index bond, Eigen::Index rows, Eigen::Index cols,
-                            const Eigen::VectorXd &values, Eigen::Index numericalRank, Eigen::Index retainedRank) noexcept
+                            const Eigen::VectorXd &values, Eigen::Index numericalRank,
+                            Eigen::Index retainedRank) noexcept
 {
     detail::ReportTensorCut(observer, bond, rows, cols, values, numericalRank, retainedRank);
 }

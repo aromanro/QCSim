@@ -992,6 +992,129 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         return result;
     }
 
+    // At a zero draw the first positive weight wins, even if its square
+    // is below double range. Also recheck a family made entirely of weak
+    // branches before dividing by a rounded subnormal weight.
+    static bool NeedsScaledDraw(double total, double first, double draw)
+    {
+        return total < 0x1p-970 || (draw == 0. && first < 0x1p-970);
+    }
+
+    size_t ScaledChannelDraw(const std::vector<MatrixClass> &ops, double draw, IndexType site, bool reversed = false)
+    {
+        if (gaugeMode || !CanReuseCanonicalGrams())
+            RestoreCanonicalForm(false);
+        const IndexType dim = ops.front().rows(), left = gammas[site].dimension(0);
+        const IndexType right = gammas[site + (dim == 4)].dimension(2);
+        MatrixClass input(left * right, dim);
+        const auto row = [&](int a) { return (reversed ? a % 2 : a / 2) * left; };
+        const auto col = [&](int a) { return (reversed ? a / 2 : a % 2) * right; };
+        const MatrixClass theta = dim == 4 ? ReshapeTheta(ContractTwoQubits(site)) : MatrixClass{};
+        int shifts[4]{};
+        for (IndexType a = 0; a < dim; ++a)
+        {
+            Eigen::Map<MatrixClass> slice(input.col(a).data(), left, right);
+            if (dim == 2)
+                slice = Slice(gammas[site], a);
+            else
+                slice = theta.block(row(a), col(a), left, right);
+            std::frexp(std::max(slice.real().cwiseAbs().maxCoeff(), slice.imag().cwiseAbs().maxCoeff()), shifts + a);
+            ThreeSite::ScalePowerOfTwo(slice, -shifts[a]);
+        }
+
+        // Balance each map at the scale of its occupied input terms.
+        // Include all terms in the reach, so lifting never turns
+        // cancellation below the existing relative floor into a branch.
+        const auto evaluate = [&](const MatrixClass &op, MatrixClass &out, int &exponent) {
+            exponent = -4096;
+            for (IndexType a = 0; a < dim; ++a)
+            {
+                const double peak =
+                    std::max(op.col(a).real().cwiseAbs().maxCoeff(), op.col(a).imag().cwiseAbs().maxCoeff());
+                if (peak && !EmptyPhysicalSlice(input.col(a)))
+                    exponent = std::max(exponent, shifts[a] + std::ilogb(peak));
+            }
+            if (exponent == -4096)
+                return 0.;
+            out.setZero(left * right, dim);
+            double reach = 0., norm = 0.;
+            for (IndexType a = 0; a < dim; ++a)
+            {
+                if (EmptyPhysicalSlice(input.col(a)))
+                    continue;
+                MatrixClass column = op.col(a);
+                ThreeSite::ScalePowerOfTwo(column, shifts[a] - exponent);
+                for (IndexType b = 0; b < dim; ++b)
+                    if (column(b, 0) != std::complex<double>{})
+                        for (IndexType j = 0; j < input.rows(); ++j)
+                        {
+                            const auto term = column(b, 0) * input(j, a);
+                            out(j, b) += term;
+                            const double lambda = site ? lambdas[site - 1][j % left] : 1.;
+                            reach = std::hypot(reach, lambda * std::abs(term));
+                        }
+            }
+            for (IndexType b = 0; b < dim; ++b)
+                for (IndexType j = 0; j < input.rows(); ++j)
+                    norm = std::hypot(norm, (site ? lambdas[site - 1][j % left] : 1.) * std::abs(out(j, b)));
+            return norm >= AmplitudeRounding * std::sqrt(double(dim)) * reach ? norm : 0.;
+        };
+        MatrixClass out;
+        std::vector<int> exponents(ops.size());
+        std::vector<double> weights(ops.size());
+        int common = -4096;
+        size_t chosen = ops.size();
+        double selectedNorm = 0.;
+        for (size_t k = 0; k < ops.size(); ++k)
+        {
+            const double norm = evaluate(ops[k], out, exponents[k]);
+            if (!(norm > 0.))
+                continue;
+            if (chosen == ops.size())
+                chosen = k;
+            if (draw == 0. || ops.size() == 1)
+            {
+                selectedNorm = norm;
+                break;
+            }
+            int shift = 0;
+            const double fraction = std::frexp(norm, &shift);
+            weights[k] = fraction * fraction;
+            exponents[k] += shift;
+            common = std::max(common, exponents[k]);
+        }
+        if (chosen == ops.size())
+            ThrowNoProbability(0., 0.);
+        if (selectedNorm == 0.)
+        {
+            double total = 0.;
+            for (size_t k = 0; k < ops.size(); ++k)
+                total += weights[k] = std::ldexp(weights[k], 2 * (exponents[k] - common));
+            DrawOperator(weights.data(), ops.size(), total, 0., draw, chosen);
+            int exponent = 0;
+            selectedNorm = evaluate(ops[chosen], out, exponent);
+        }
+        out /= selectedNorm;
+        if (!out.allFinite())
+            throw std::domain_error("Kraus branch normalization exceeds the tensor range");
+        MatrixClass applied;
+        if (dim == 4)
+            applied.resize(2 * left, 2 * right);
+        for (IndexType a = 0; a < dim; ++a)
+        {
+            const Eigen::Map<const MatrixClass> slice(out.col(a).data(), left, right);
+            if (dim == 2)
+                Eigen::Map<MatrixClass, 0, Eigen::OuterStride<>>(gammas[site].data() + a * left, left, right,
+                                                                 Eigen::OuterStride<>(2 * left)) = slice;
+            else
+                applied.block(row(a), col(a), left, right) = slice;
+        }
+        if (dim == 4)
+            DecomposeAndSetGammasImpl(applied, site, site + 1, true);
+        RestoreCanonicalForm(false);
+        return chosen;
+    }
+
     // MeasureQubit draws 1 - uniformZeroOne(rng), so its internal draw may equal one.
     size_t ApplyOneSiteChannel(const std::vector<MatrixClass> &operators, double random, IndexType qubit)
     {
@@ -999,9 +1122,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             throw std::invalid_argument("Qubit index out of bounds");
         std::vector<MatrixClass> balanced;
         if (InspectChannel<2>(operators))
-            balanced = BalancedChannel(operators, [&](IndexType col) {
-                return EmptyPhysicalSlice(Slice(gammas[qubit], col));
-            });
+            balanced = BalancedChannel(operators,
+                                       [&](IndexType col) { return EmptyPhysicalSlice(Slice(gammas[qubit], col)); });
         const auto &kraus = balanced.empty() ? operators : balanced;
         size_t chosen = 0;
         RunKrausStep([&]() {
@@ -1036,6 +1158,11 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                 total += weights[k];
             }
 
+            if (NeedsScaledDraw(total, weights[0], random))
+            {
+                WithRollback([&]() { chosen = ScaledChannelDraw(operators, random, qubit); });
+                return;
+            }
             // Whether the weights were read on the canonical form, which the draw below then leaves to be applied.
             bool canonical = false;
             if (doubt == 0.)
@@ -1177,6 +1304,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         double weight = 0.;
         bool decomposed = false, projects = false;
         RunKrausStep([&]() {
+            const bool canonicalInput = !gaugeMode && CanReuseCanonicalGrams();
             EnterGaugeMode();
             const IndexType bonds = static_cast<IndexType>(lambdas.size());
             // theta(j * szl + l, k * szr + r), with j and k the states of the left and of the right site
@@ -1243,6 +1371,16 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                 total += weights[k];
             }
 
+            if (NeedsScaledDraw(total, weights[0], random))
+            {
+                // Merely opening the Gram cache has not changed the tensors.
+                // A gratuitous QR here can round a tiny physical slice to zero.
+                if (canonicalInput)
+                    LeaveGaugeMode();
+                WithRollback([&]() { chosen = ScaledChannelDraw(operators, random, qubit1, reversed); });
+                decomposed = true;
+                return;
+            }
             if (doubt == 0.)
             {
                 if (!std::isfinite(total) || total <= 0.)
@@ -2181,8 +2319,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         constexpr auto full = std::numeric_limits<IndexType>::max();
         TensorCut trialCuts[2]{};
         double initialRequired, trialRequired, initialMass = 1., trialMass = 1.;
-        const auto initial = SplitThreeSite(block, L, weights, initialRequired, compare ? &initialMass : nullptr,
-                                            full, cuts ? trialCuts : nullptr);
+        const auto initial = SplitThreeSite(block, L, weights, initialRequired, compare ? &initialMass : nullptr, full,
+                                            cuts ? trialCuts : nullptr);
         if (compare && initialMass <= currentMass)
             return; // the second projection cannot increase the retained mass
         MatrixClass projected = initial.left * initial.right;
@@ -2192,8 +2330,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             if (EmptyPhysicalSlice(block.col(j)))
                 projected.col(j).setZero();
         projected.resize(theta.rows(), theta.cols());
-        auto trialLast = SplitThreeSite(projected, L, weights, trialRequired, compare ? &trialMass : nullptr,
-                                        full, cuts ? trialCuts + 1 : nullptr);
+        auto trialLast = SplitThreeSite(projected, L, weights, trialRequired, compare ? &trialMass : nullptr, full,
+                                        cuts ? trialCuts + 1 : nullptr);
         const double tolerance = 64. * std::numeric_limits<double>::epsilon();
         if (compare && initialMass * trialMass <= currentMass * (1. + tolerance))
             return;
@@ -2476,7 +2614,9 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                 canonicalFormExact = false;
                 // Reuse exteriors established by a preceding three-site update.
                 // Only a valid implicit Gram certifies the canonical form.
-                const auto leftIdentity = [&](IndexType b) { return ImplicitGram(leftEnv[b]) && lambdas[b].isOnes(0.); };
+                const auto leftIdentity = [&](IndexType b) {
+                    return ImplicitGram(leftEnv[b]) && lambdas[b].isOnes(0.);
+                };
                 const bool leftOrthonormal = first == 0 || (leftValid >= first && leftIdentity(first - 1));
                 const bool rightOrthonormal = first + 2 == static_cast<IndexType>(lambdas.size()) ||
                                               (rightValid <= first + 2 && ImplicitGram(rightEnv[first + 2]));
@@ -2519,12 +2659,12 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             if (threeQubitCutOrder != 1)
             {
                 constexpr auto full = std::numeric_limits<IndexType>::max();
-                last = SplitThreeSite(theta, L, weights, lastRequired, compare ? &lastMass : nullptr,
-                                      full, cutObserver ? cuts : nullptr);
+                last = SplitThreeSite(theta, L, weights, lastRequired, compare ? &lastMass : nullptr, full,
+                                      cutObserver ? cuts : nullptr);
                 cuts[0].bond = 1;
                 last.left.resize(2 * L, 2 * last.lambda.size());
-                left = SplitThreeSite(last.left, L, weights, leftRequired, compare ? &leftMass : nullptr,
-                                      full, cutObserver ? cuts + 1 : nullptr);
+                left = SplitThreeSite(last.left, L, weights, leftRequired, compare ? &leftMass : nullptr, full,
+                                      cutObserver ? cuts + 1 : nullptr);
             }
             if (threeQubitCutOrder == 1 || (compare && (left.truncated || last.truncated)))
                 TryLeftFirst(theta, L, weights, lastMass * leftMass, left, last, leftRequired, lastRequired,
@@ -3097,9 +3237,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         }
         // A Gram can round two nearly dependent columns to identical values.
         // Only revisit a weak population that has actual physical support.
-        if ((left || right) &&
-            ((rho(0, 0).real() <= DensityRounding && !EmptyPhysicalSlice(Slice(gamma, 0))) ||
-             (rho(1, 1).real() <= DensityRounding && !EmptyPhysicalSlice(Slice(gamma, 1)))))
+        if ((left || right) && ((rho(0, 0).real() <= DensityRounding && !EmptyPhysicalSlice(Slice(gamma, 0))) ||
+                                (rho(1, 1).real() <= DensityRounding && !EmptyPhysicalSlice(Slice(gamma, 1)))))
         {
             const MatrixClass L = BoundaryQR(site - 1, true), R = BoundaryQR(site, false);
             MatrixClass amplitudes[2];
@@ -3224,7 +3363,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         else if (leftGram)
         {
             const auto weightByGram = [&]() {
-                // G = S C S with S the square roots of its diagonal and C = P^T L D L^dagger P, so A = sqrt(D) L^dagger P S
+                // G = S C S with S the square roots of its diagonal and C = P^T L D L^dagger P, so A = sqrt(D) L^dagger
+                // P S
                 const MatrixClass &gram = *leftGram;
                 BondReals reals(szl);
                 Eigen::Map<Eigen::VectorXd> diagonal(reals.Part(0), szl), inverse(reals.Part(1), szl),
@@ -3280,8 +3420,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         if (rightGram)
         {
             const auto factorGram = [&]() {
-                // H = S C S with S the square roots of its diagonal and C = U^dagger U, so D = U S, still upper triangular.
-                // The grading goes into S, which is inverted exactly; a direction without weight cannot be.
+                // H = S C S with S the square roots of its diagonal and C = U^dagger U, so D = U S, still upper
+                // triangular. The grading goes into S, which is inverted exactly; a direction without weight cannot be.
                 BondReals reals(szr);
                 Eigen::Map<Eigen::VectorXd> diagonal(reals.Part(0), szr), inverse(reals.Part(1), szr);
                 diagonal = rightGram->diagonal().real();
@@ -3441,10 +3581,12 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     // Invalid entries may still own old data. Only the validity bounds authorize their use.
     std::vector<MatrixClass> leftEnv, rightEnv;
     size_t environmentCacheBytes = std::numeric_limits<size_t>::max();
+
     struct CheckpointLayout
     {
         size_t stride = 1, capacity = 0;
     } checkpoints;
+
     IndexType leftValid = 0, rightValid = 0;
     // The smallest pivot, relative to the largest, of an accumulated left environment scaled to a unit diagonal for
     // which DecomposeWithEnvironments still uses it: the relative error of the weight of a direction is the rounding
@@ -3551,6 +3693,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         const int capacity = std::min(maxPairs, omp_get_max_threads());
         if (capacity < 2)
             return 0;
+
         struct Pair
         {
             IndexType first, rank;
@@ -3559,6 +3702,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             LambdaType values;
             std::exception_ptr failure;
         };
+
         std::array<Pair, maxPairs> pairs;
         int count = 0;
         while (count < capacity && offset + count < gates.size())
@@ -3575,9 +3719,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             const IndexType a = placement ? (*placement)[target] : static_cast<IndexType>(target);
             const IndexType b = placement ? (*placement)[control] : static_cast<IndexType>(control);
             const IndexType first = std::min(a, b);
-            if (std::abs(a - b) != 1 ||
-                std::any_of(pairs.begin(), pairs.begin() + count,
-                            [&](const Pair &p) { return std::abs(p.first - first) < 2; }))
+            if (std::abs(a - b) != 1 || std::any_of(pairs.begin(), pairs.begin() + count,
+                                                    [&](const Pair &p) { return std::abs(p.first - first) < 2; }))
                 break;
             pairs[count].first = first;
             pairs[count++].reversed = a < b;
@@ -3708,7 +3851,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
 
         CommitSplit(thetaMatrix, VmatrixFull, SvaluesFull.head(sz), qubit1, qubit2);
         if (applyUserCompression)
-            ReportTensorCut(cutObserver, qubit1, thetaMatrix.rows(), thetaMatrix.cols(), SvaluesFull, numericalRank, sz);
+            ReportTensorCut(cutObserver, qubit1, thetaMatrix.rows(), thetaMatrix.cols(), SvaluesFull, numericalRank,
+                            sz);
     }
 
     bool SaturatedCut(IndexType bond) const
@@ -3767,8 +3911,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         constexpr double eps = std::numeric_limits<double>::epsilon();
         const double noise = 64. * n * eps * largest;
         const double tolerance = std::max(noise, std::sqrt(eps) * largest);
-        if (!(largest > std::numeric_limits<double>::min()) || weights[0] < -noise ||
-            !(weights[cap - 1] > tolerance) ||
+        if (!(largest > std::numeric_limits<double>::min()) || weights[0] < -noise || !(weights[cap - 1] > tolerance) ||
             !(weights[cap] - weights[cap - 1] >
               std::max(tolerance, 1E-4 * std::sqrt(weights[cap]) * std::sqrt(largest))))
             return false;

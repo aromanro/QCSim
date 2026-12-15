@@ -1026,7 +1026,9 @@ class MPSSimulator : public MPSSimulatorInterface,
         // A callback can replace the chain with one of another size. Keep both full maps in that case.
         auto previousMap = local ? std::vector<IndexType>{} : qubitsMap;
         std::optional<detail::RoutedCuts> cuts;
-        if (impl.cutObserver && (site3 < 0 || std::max({site1, site2, site3}) - std::min({site1, site2, site3}) > 2))
+        // Even a contiguous triple can roll back after a split, for
+        // example while collecting the final bond notification.
+        if (impl.cutObserver)
             cuts.emplace(impl.cutObserver);
         const bool nested = routingNotifications.active;
         const size_t firstEvent = routingNotifications.events.size();

@@ -102,7 +102,8 @@ inline void CheckOptimizedCuts()
             TensorNetworks::MPSSimulator forced(3);
             forced.setLimitBondDimension(1);
             Require(forced.setThreeQubitCutOrder(order) && !forced.setThreeQubitCutOrder(-1) &&
-                        !forced.setThreeQubitCutOrder(4), "MPS cut order validation");
+                        !forced.setThreeQubitCutOrder(4),
+                    "MPS cut order validation");
             auto copy = forced.Clone();
             Require(copy->getThreeQubitCutOrder() == order, "Clone lost three-site policy");
             std::vector<TensorNetworks::TensorCut> cuts;
@@ -112,34 +113,34 @@ inline void CheckOptimizedCuts()
             Close(copy->getBasisStateProbability(left ? 4 : 1), 1., "MPS explicit sweep order");
             Require(cuts.size() == 2 && cuts[0].bond == (left ? 0 : 1) && cuts[1].bond == (left ? 1 : 0),
                     "MPS published a rejected trial or a gauge-only cut");
-            Close((1. - cuts[0].discardedWeight) * (1. - cuts[1].discardedWeight),
-                  left == mirror ? .4 : .35, "MPS selected weights differ from their cut diagnostics");
+            Close((1. - cuts[0].discardedWeight) * (1. - cuts[1].discardedWeight), left == mirror ? .4 : .35,
+                  "MPS selected weights differ from their cut diagnostics");
         }
     }
 
     // Both exterior dimensions exceed one. Check against two independent
     // dense projections and vary the cut order across successive updates.
     for (const int order : {1, 2, 3})
-    for (const int cap : {1, 2, 3})
-    {
-        Simulator sim(6);
-        Prepare(sim);
-        sim.setThreeQubitCutOrder(order);
-        sim.setLimitBondDimension(cap);
-        Vector ref = sim.getRegisterStorage();
-        for (const int first : {1, 2, 0, 3, 1})
+        for (const int cap : {1, 2, 3})
         {
-            const Matrix gate = Unitary(8, 710 + first);
-            const Vector exact = ApplyDense(ref, gate, {first, first + 2, first + 1});
-            const Vector right = Truncate(Truncate(exact, first + 1, cap, 0., true), first, cap, 0., true);
-            const Vector left = Truncate(Truncate(exact, first, cap, 0., true), first + 1, cap, 0., true);
-            const bool chooseLeft = order == 1 ||
-                                    (order == 3 && std::norm(exact.dot(left)) > std::norm(exact.dot(right)) + 1E-12);
-            ref = chooseLeft ? left : right;
-            sim.ApplyGate(Gate(gate, first, first + 2, first + 1));
-            Close(sim.getRegisterStorage(), ref, "MPS best sweep disagrees with dense sequential projections");
+            Simulator sim(6);
+            Prepare(sim);
+            sim.setThreeQubitCutOrder(order);
+            sim.setLimitBondDimension(cap);
+            Vector ref = sim.getRegisterStorage();
+            for (const int first : {1, 2, 0, 3, 1})
+            {
+                const Matrix gate = Unitary(8, 710 + first);
+                const Vector exact = ApplyDense(ref, gate, {first, first + 2, first + 1});
+                const Vector right = Truncate(Truncate(exact, first + 1, cap, 0., true), first, cap, 0., true);
+                const Vector left = Truncate(Truncate(exact, first, cap, 0., true), first + 1, cap, 0., true);
+                const bool chooseLeft =
+                    order == 1 || (order == 3 && std::norm(exact.dot(left)) > std::norm(exact.dot(right)) + 1E-12);
+                ref = chooseLeft ? left : right;
+                sim.ApplyGate(Gate(gate, first, first + 2, first + 1));
+                Close(sim.getRegisterStorage(), ref, "MPS best sweep disagrees with dense sequential projections");
+            }
         }
-    }
 }
 
 inline void CheckThresholdTies()
