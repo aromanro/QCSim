@@ -1462,6 +1462,7 @@ class MPOSimulatorBase : public MPOSimulatorInterface
         {
             prefix.clear();
             suffix.clear();
+            leftEnd = rightBegin = reuses = 0;
             return *this;
         }
     };

@@ -511,6 +511,23 @@ inline void StableHermiticity()
 
 inline void TraceBoundariesAndCollapse()
 {
+    // Copy assignment must discard the previous chain's refresh history too.
+    struct Inspectable : Implementation
+    {
+        using Implementation::Implementation;
+        using Implementation::boundaries;
+    };
+    Inspectable previous(4), replacement(3);
+    previous.GetProbability(1);
+    previous.ApplyGate(Gates::RyGate<>(.31), 2);
+    Require(previous.boundaries.reuses > 0, "Test did not exercise trace reuse");
+    replacement.setToBasisState(2);
+    previous = replacement;
+    const auto &cache = previous.boundaries;
+    Require(cache.prefix.empty() && cache.suffix.empty() && !cache.leftEnd && !cache.rightBegin && !cache.reuses,
+            "Copy assignment retained trace boundary history");
+    Close(previous.GetProbability(1, false), 1., "Assigned MPO did not rebuild its boundaries");
+
     Simulator sim(6);
     for (Index q = 0; q < 6; ++q)
     {
