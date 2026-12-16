@@ -1366,6 +1366,47 @@ template <bool MPO, class Simulator> void CheckRoutedCutRollback()
     Close(Storage<MPO>(sim), before, "Committing a normalized scalar changed the state");
 }
 
+template <bool MPO, class Simulator> void CheckTriplePlacement()
+{
+    std::vector<Complex> phases(8);
+    for (int j = 0; j < 8; ++j)
+        phases[j] = std::polar(1., .18 * j * j);
+    for (const Gate &gate : {Gate::Diagonal(phases, {5, 0, 3}), Gate::MultiControlled(Gates::PauliXGate<>(), 5, {0, 3}),
+                             Gate::MultiplexedRotation(Gates::RotationAxis::Y, {.24, -.11, .46, .39}, 0, {3, 5})})
+        for (int next : {1, 3})
+        {
+            Simulator sim(6);
+            sim.SetMultithreading(false);
+            sim.SetPairRoutingMode(2);
+            sim.setLimitBondDimension(MPO ? 64 : 2);
+            sim.ApplyGate(Gates::HadamardGate<>(), 0);
+            for (int q = 1; q < 6; ++q)
+                sim.ApplyGate(Gates::CNOTGate<>(), q, q - 1);
+            Matrix expected = Storage<MPO>(sim);
+            const Matrix op = CompactReference(*gate.getStructuredGate(), 6);
+            if constexpr (MPO)
+                expected = (op * expected * op.adjoint()).eval();
+            else
+                expected = (op * expected).eval();
+            const auto cz = Gates::ControlledZGate<>().getRawOperatorMatrix();
+            Evolve<MPO>(expected, cz, {next, 0}, 6);
+            sim.ApplyGates({gate, Gate(cz, next, 0)});
+            Close(Storage<MPO>(sim), expected, "Triple continuation changed the logical result");
+            const auto map = sim.getQubitsMap();
+            Require(map[0] == (next == 3 ? 2 : 0) && map[5] == (next == 3 ? 4 : 5),
+                    "Triple placement did not use the next interaction");
+        }
+
+    Simulator routed(6);
+    for (int q : {0, 3, 5})
+        routed.ApplyGate(Gates::HadamardGate<>(), q);
+    routed.SetPairRoutingMode(2);
+    routed.SetPairRoutingLookahead(0, 1);
+    routed.setThreeQubitCutOrder(1);
+    routed.ApplyDiagonalGate(phases, {5, 0, 3});
+    Require(routed.getQubitsMap()[0] == 2, "A hint overrode the explicit three-site cut order");
+}
+
 template <bool MPO, class Simulator> void CheckSupportedControls()
 {
     for (int order : {0, 2})
@@ -1482,6 +1523,7 @@ inline bool Run(bool mpo)
             CheckWideTables<true, TensorNetworks::MPOSimulatorImpl>();
             CheckWeakTable<TensorNetworks::MPOSimulator>();
             CheckIsolatedControls<TensorNetworks::MPOSimulator>();
+            CheckTriplePlacement<true, TensorNetworks::MPOSimulator>();
             CheckSupportedControls<true, TensorNetworks::MPOSimulator>();
             CheckRoutedCutRollback<true, TensorNetworks::MPOSimulator>();
         }
@@ -1496,6 +1538,7 @@ inline bool Run(bool mpo)
             CheckWideTables<false, TensorNetworks::MPSSimulatorImpl>();
             CheckWeakTable<TensorNetworks::MPSSimulator>();
             CheckIsolatedControls<TensorNetworks::MPSSimulator>();
+            CheckTriplePlacement<false, TensorNetworks::MPSSimulator>();
             CheckSupportedControls<false, TensorNetworks::MPSSimulator>();
             CheckRoutedCutRollback<false, TensorNetworks::MPSSimulator>();
         }

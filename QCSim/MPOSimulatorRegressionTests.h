@@ -2938,6 +2938,10 @@ inline void CheckMeetingPolicy()
                 "Invalid MPO lookahead was accepted");
         auto planned = chain.Clone();
         Require(chain.SetPairRoutingLookahead(-1, -1), "Could not clear the MPO lookahead");
+        auto batch = chain.Clone();
+        using Gate = Gates::AppliedGate<>;
+        batch->ApplyGates(
+            {Gate(Gates::CNOTGate<>(), 0, 5), Gate(Gates::RyGate<>(0.), 2), Gate(Gates::CNOTGate<>(), 0, 4)});
         planned->ApplyGate(Gates::CNOTGate<>(), 0, 5);
         chain.ApplyGate(Gates::CNOTGate<>(), 0, 5);
         Require(planned->getQubitsMap()[0] == 4 && planned->getQubitsMap()[4] == 3 && chain.getQubitsMap()[0] == 0,
@@ -2945,6 +2949,9 @@ inline void CheckMeetingPolicy()
         planned->SetPairRoutingLookahead(-1, -1);
         planned->ApplyGate(Gates::CNOTGate<>(), 0, 4);
         chain.ApplyGate(Gates::CNOTGate<>(), 0, 4);
+        Require(batch->getQubitsMap() == planned->getQubitsMap(), "Batch missed the next MPO pair");
+        Close(batch->getUnnormalizedDensityMatrix(), planned->getUnnormalizedDensityMatrix(),
+              "Batch changed the planned MPO state");
         Close(planned->getUnnormalizedDensityMatrix(), chain.getUnnormalizedDensityMatrix(),
               "Lookahead changed an exact MPO state");
     }

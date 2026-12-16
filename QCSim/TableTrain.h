@@ -141,6 +141,97 @@ struct ChainOperator
     Eigen::Index maxRank = 1;
 };
 
+// An active triple is small enough to test its two outer operator
+// indices directly. Equal (or opposite) slices share one label. This
+// gives an exact two-label train for diagonal gates, CCX and Pauli
+// multiplexers without distributing a phase or dropping a weak entry.
+// Leave wider operators on the routed path.
+inline bool MakeTripleTrain(const Eigen::MatrixXcd &matrix, const std::array<Eigen::Index, 3> &sites,
+                            ChainOperator &chain)
+{
+    std::array<int, 3> order{0, 1, 2};
+    std::sort(order.begin(), order.end(), [&](int a, int b) { return sites[a] < sites[b]; });
+    const auto entry = [&](int left, int middle, int right) {
+        const auto index = [&](int shift) {
+            return (((left >> shift) & 1) << order[0]) | (((middle >> shift) & 1) << order[1]) |
+                   (((right >> shift) & 1) << order[2]);
+        };
+        return matrix(index(1), index(0));
+    };
+
+    struct End
+    {
+        int label[4]{}, sign[4]{}, representative[2]{}, width = 0;
+    } ends[2];
+
+    for (int side = 0; side < 2; ++side)
+    {
+        auto &end = ends[side];
+        const auto value = [&](int p, int i) { return side ? entry(i / 4, i % 4, p) : entry(p, i % 4, i / 4); };
+        for (int p = 0; p < 4; ++p)
+        {
+            int first = 0;
+            while (first < 16 && value(p, first) == 0.)
+                ++first;
+            if (first == 16)
+                continue;
+            for (int j = 0; j < end.width; ++j)
+            {
+                const int ref = end.representative[j];
+                const int sign = value(p, first) == value(ref, first) ? 1 : -1;
+                int i = 0;
+                while (i < 16 && value(p, i) == double(sign) * value(ref, i))
+                    ++i;
+                if (i == 16)
+                {
+                    end.label[p] = j;
+                    end.sign[p] = sign;
+                    break;
+                }
+            }
+            if (!end.sign[p])
+            {
+                if (end.width == 2)
+                    return false;
+                end.sign[p] = 1;
+                end.label[p] = end.width;
+                end.representative[end.width++] = p;
+            }
+        }
+    }
+
+    chain.first = sites[order[0]];
+    const auto last = sites[order[2]], middle = sites[order[1]];
+    chain.maxRank = std::max(ends[0].width, ends[1].width);
+    chain.sites.resize(last - chain.first + 1);
+    for (int p = 0; p < 4; ++p)
+    {
+        for (int side = 0; side < 2; ++side)
+        {
+            const auto &end = ends[side];
+            if (end.sign[p])
+            {
+                auto &part = (side ? chain.sites.back() : chain.sites.front())[p];
+                part = ChainOperator::Matrix::Zero(side ? end.width : 1, side ? 1 : end.width);
+                part(end.label[p]) = end.sign[p];
+            }
+        }
+        auto &core = chain.sites[middle - chain.first][p];
+        core.resize(ends[0].width, ends[1].width);
+        for (int a = 0; a < ends[0].width; ++a)
+            for (int b = 0; b < ends[1].width; ++b)
+                core(a, b) = entry(ends[0].representative[a], p, ends[1].representative[b]);
+    }
+    for (auto q = chain.first + 1; q < last; ++q)
+        if (q != middle)
+        {
+            const int width = ends[q > middle].width;
+            auto &parts = chain.sites[q - chain.first];
+            parts[0] = parts[3] = ChainOperator::Matrix::Identity(width, width);
+        }
+    return true;
+}
+
 namespace TableTrainDetail
 {
 // The tensor train of `table`, whose index holds position 0 in its highest bit. The ranks may

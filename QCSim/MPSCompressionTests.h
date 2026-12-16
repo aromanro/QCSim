@@ -780,6 +780,10 @@ inline void CheckMeetingPolicy()
                 "Invalid MPS lookahead was accepted");
         auto planned = chain.Clone();
         Require(chain.SetPairRoutingLookahead(-1, -1), "Could not clear the MPS lookahead");
+        auto batch = chain.Clone();
+        using Gate = Gates::AppliedGate<>;
+        batch->ApplyGates(
+            {Gate(Gates::CNOTGate<>(), 0, 5), Gate(Gates::RyGate<>(0.), 2), Gate(Gates::CNOTGate<>(), 0, 4)});
         planned->ApplyGate(Gates::CNOTGate<>(), 0, 5);
         chain.ApplyGate(Gates::CNOTGate<>(), 0, 5);
         Require(planned->getQubitsMap()[0] == 4 && planned->getQubitsMap()[4] == 3 && chain.getQubitsMap()[0] == 0,
@@ -787,6 +791,8 @@ inline void CheckMeetingPolicy()
         planned->SetPairRoutingLookahead(-1, -1);
         planned->ApplyGate(Gates::CNOTGate<>(), 0, 4);
         chain.ApplyGate(Gates::CNOTGate<>(), 0, 4);
+        Require(batch->getQubitsMap() == planned->getQubitsMap(), "Batch missed the next MPS pair");
+        Close(batch->getRegisterStorage(), planned->getRegisterStorage(), "Batch changed the planned MPS state");
         Close(planned->getRegisterStorage(), chain.getRegisterStorage(), "Lookahead changed an exact MPS state");
     }
     // The usual minimum-cost choice meets at 2. At 3 all swaps and

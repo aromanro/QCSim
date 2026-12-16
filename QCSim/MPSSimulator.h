@@ -591,6 +591,8 @@ class MPSSimulator : public MPSSimulatorInterface,
                 qubitsMap[qubit], qubitsMap[controllingQubit1], nullptr, qubitsMap[controllingQubit2]);
             return;
         }
+        if (TryTripleTrain(matrix, qubit, controllingQubit1, controllingQubit2))
+            return;
         BringThreeQubitsTogether(qubit, controllingQubit1, controllingQubit2);
         impl.ApplyThreeQubitGate(gate, qubitsMap[qubit], qubitsMap[controllingQubit1], qubitsMap[controllingQubit2],
                                  true);
@@ -815,7 +817,10 @@ class MPSSimulator : public MPSSimulatorInterface,
             if (count)
                 i += count;
             else
-                ApplyGate(gates[i++]);
+                detail::ApplyBatchGate(gates, i++, qubitsMap.size(),
+                                       pairRoutingMode == 2 && useOptimalMeetingPosition && !meetingPositionCallback &&
+                                           !bondDimensionCallback && !bondDimensionSummaryCallback,
+                                       nextPairA, nextPairB, [this](const auto &gate) { ApplyGate(gate); });
         }
     }
 
@@ -1088,8 +1093,9 @@ class MPSSimulator : public MPSSimulatorInterface,
         return true;
     }
 
-    // In pair mode 2, prefer certified paths that leave the following
-    // pair close together. Update before each gate. (-1,-1) clears the hint.
+    // In mode 2, supply the next pair before a pair or automatic triple.
+    // (-1,-1) clears the hint. ApplyGates can infer a missing hint from
+    // the batch when no routing or bond observer callbacks are installed.
     bool SetPairRoutingLookahead(IndexType a, IndexType b)
     {
         if ((a != -1 || b != -1) &&
@@ -1346,6 +1352,37 @@ class MPSSimulator : public MPSSimulatorInterface,
         else
             SwapQubits(qubit1, qubit2); // the heuristic
         assert(abs(qubitsMap[qubit1] - qubitsMap[qubit2]) == 1);
+    }
+
+    bool TryTripleTrain(const MatrixClass &matrix, IndexType a, IndexType b, IndexType c)
+    {
+        if (pairRoutingMode != 2 || !impl.limitSize || !useOptimalMeetingPosition || getThreeQubitCutOrder() ||
+            meetingPositionCallback || bondDimensionCallback || bondDimensionSummaryCallback ||
+            size_t(nextPairA) >= qubitsMap.size() || size_t(nextPairB) >= qubitsMap.size() ||
+            (impl.limitEntanglement && impl.singularValueThreshold > 0.))
+            return false;
+        const std::array<IndexType, 3> sites{qubitsMap[a], qubitsMap[b], qubitsMap[c]};
+        const auto bond = [&](IndexType i) -> double {
+            return i < 0 || i + 1 >= static_cast<IndexType>(qubitsMap.size()) ? 1. : double(impl.getBondDimension(i));
+        };
+        const double cap = double(impl.chi);
+        // Moving an unentangled endpoint is cheap. On the CPU the extra
+        // train sweep pays for itself primarily by avoiding lossy swaps.
+        // Keep ordinary routing where all two-label cuts fit.
+        double peak = 1.;
+        const auto bounds = std::minmax_element(sites.begin(), sites.end());
+        for (IndexType i = *bounds.first; i < *bounds.second; ++i)
+            peak = std::max(peak, bond(i));
+        if (peak == 1. || 2. * peak <= cap)
+            return false;
+        if (detail::EstimateTriplePlacement(bond, sites, qubitsMap[nextPairA], qubitsMap[nextPairB], 2, cap, true) !=
+            detail::TriplePlacement::Preserve)
+            return false;
+        ChainOperator train;
+        if (!MakeTripleTrain(matrix, sites, train))
+            return false;
+        impl.ApplyChainOperator(train);
+        return true;
     }
 
     // The median physical site stays fixed. Only the two outer sites move,

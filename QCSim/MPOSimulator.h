@@ -395,7 +395,8 @@ class MPOSimulator : public MPOSimulatorInterface,
             ThreeSite::Validate(gate.getRawOperatorMatrix(), static_cast<IndexType>(impl.getNrQubits()), qubit,
                                 controllingQubit1, controllingQubit2);
             if (TryFactoredOperator(gate, qubit, controllingQubit1, false, controllingQubit2) ||
-                TryRestrictedGate(gate.getRawOperatorMatrix(), qubit, controllingQubit1, controllingQubit2))
+                TryRestrictedGate(gate.getRawOperatorMatrix(), qubit, controllingQubit1, controllingQubit2) ||
+                TryTripleTrain(gate.getRawOperatorMatrix(), qubit, controllingQubit1, controllingQubit2))
                 return;
             BringThreeQubitsTogether(qubit, controllingQubit1, controllingQubit2);
             impl.ApplyGate(gate, qubitsMap[qubit], qubitsMap[controllingQubit1], qubitsMap[controllingQubit2]);
@@ -408,8 +409,11 @@ class MPOSimulator : public MPOSimulatorInterface,
 
     void ApplyGates(const std::vector<Gates::AppliedGate<MatrixClass>> &gates) override
     {
-        for (const auto &gate : gates)
-            ApplyGate(gate);
+        for (size_t i = 0; i < gates.size(); ++i)
+            detail::ApplyBatchGate(gates, i, qubitsMap.size(),
+                                   pairRoutingMode == 2 && useOptimalMeetingPosition && !meetingPositionCallback &&
+                                       !bondDimensionCallback && !bondDimensionSummaryCallback,
+                                   nextPairA, nextPairB, [this](const auto &gate) { ApplyGate(gate); });
     }
 
     void ApplyOperator(const Gates::AppliedGate<MatrixClass> &op) override
@@ -1112,8 +1116,9 @@ class MPOSimulator : public MPOSimulatorInterface,
         return true;
     }
 
-    // In pair mode 2, prefer certified paths that leave the following
-    // pair close together. Update before each gate. (-1,-1) clears the hint.
+    // In mode 2, supply the next pair before a pair or automatic triple.
+    // (-1,-1) clears the hint. ApplyGates can infer a missing hint from
+    // the batch when no routing or bond observer callbacks are installed.
     bool SetPairRoutingLookahead(IndexType a, IndexType b)
     {
         if ((a != -1 || b != -1) &&
@@ -1973,6 +1978,36 @@ class MPOSimulator : public MPOSimulatorInterface,
         }
         else
             SwapQubits(logical1, logical2);
+    }
+
+    bool TryTripleTrain(const MatrixClass &matrix, IndexType a, IndexType b, IndexType c)
+    {
+        if (pairRoutingMode != 2 || !useOptimalMeetingPosition || getThreeQubitCutOrder() || meetingPositionCallback ||
+            bondDimensionCallback || bondDimensionSummaryCallback || size_t(nextPairA) >= qubitsMap.size() ||
+            size_t(nextPairB) >= qubitsMap.size() || (impl.limitEntanglement && impl.singularValueThreshold > 0.))
+            return false;
+        const std::array<IndexType, 3> sites{qubitsMap[a], qubitsMap[b], qubitsMap[c]};
+        const auto bond = [&](IndexType i) -> double {
+            return i < 0 || i + 1 >= static_cast<IndexType>(qubitsMap.size()) ? 1. : double(impl.getBondDimension(i));
+        };
+        const double cap = impl.limitSize ? double(impl.chi) : std::numeric_limits<double>::infinity();
+        // The ket and bra labels can quadruple each bond. Keep the CPU
+        // train on narrow entangled intervals whose expanded cuts fit.
+        // Product swaps and splits on already wide bonds cost less routed.
+        double peak = 1.;
+        const auto bounds = std::minmax_element(sites.begin(), sites.end());
+        for (IndexType i = *bounds.first; i < *bounds.second; ++i)
+            peak = std::max(peak, bond(i));
+        if (peak == 1. || peak > 4. || 4. * peak > cap)
+            return false;
+        if (detail::EstimateTriplePlacement(bond, sites, qubitsMap[nextPairA], qubitsMap[nextPairB], 4, cap, true) !=
+            detail::TriplePlacement::Preserve)
+            return false;
+        ChainOperator train;
+        if (!ThreeSite::IsUnitary(matrix) || !MakeTripleTrain(matrix, sites, train))
+            return false;
+        impl.ApplyChainOperator(train, true);
+        return true;
     }
 
     // Keep the median physical site fixed and route the outer two beside it.
