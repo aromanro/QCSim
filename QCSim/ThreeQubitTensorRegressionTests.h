@@ -1442,6 +1442,26 @@ template <bool MPO, class Simulator> void CheckTriplePlacement()
     Require(narrow.getQubitsMap()[7] == 5, "A product endpoint was charged an entangling swap");
     Close(Storage<MPO>(narrow), expected, "Product continuation changed the logical result");
 
+    if constexpr (!MPO)
+    {
+        // Two entangled blocks give a wide bound for the next join.
+        // At rank two the permutation is cheaper on the gathered sites.
+        Simulator blocks(6);
+        blocks.SetMultithreading(false);
+        blocks.SetPairRoutingMode(2);
+        blocks.setLimitBondDimension(4);
+        for (int q = 0; q < 6; ++q)
+            blocks.ApplyGate(Gates::RyGate<>(.74 + .13 * q), q);
+        for (int q : {0, 1, 2, 4})
+            blocks.ApplyGate(Gates::CNOTGate<>(), q + 1, q);
+        const Gate flip = Gate::MultiControlled(Gates::PauliXGate<>(), 4, {0, 2});
+        Matrix result = CompactReference(*flip.getStructuredGate(), 6) * Storage<false>(blocks);
+        blocks.SetPairRoutingLookahead(2, 4);
+        blocks.ApplyGate(flip);
+        Require(blocks.getQubitsMap()[0] == 1, "A rank-two permutation made an unnecessary sweep");
+        Close(Storage<false>(blocks), result, "Routed rank-two permutation lost amplitudes");
+    }
+
     Simulator routed(6);
     for (int q : {0, 3, 5})
         routed.ApplyGate(Gates::HadamardGate<>(), q);

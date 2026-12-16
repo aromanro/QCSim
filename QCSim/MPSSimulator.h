@@ -1375,8 +1375,14 @@ class MPSSimulator : public MPSSimulatorInterface,
             peak = std::max(peak, bond(i));
         if (peak == 1.)
             return false;
+        const bool trainFits = 2. * peak <= cap;
         if (detail::EstimateTriplePlacement(bond, sites, qubitsMap[nextPairA], qubitsMap[nextPairB], 2, cap, true,
-                                            2. * peak <= cap) != detail::TriplePlacement::Preserve)
+                                            trainFits) != detail::TriplePlacement::Preserve)
+            return false;
+        // A basis permutation on rank-two cuts costs less to gather
+        // than to sweep. The next join bound can be pessimistic here.
+        // Keep the existing protection when the current cap binds.
+        if (trainFits && peak == 2. && ((matrix.array() == 0.) || (matrix.array() == 1.)).all())
             return false;
         ChainOperator train;
         if (!MakeTripleTrain(matrix, sites, train))
