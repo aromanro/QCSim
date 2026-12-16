@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdlib>
 #include <limits>
+#include <utility>
 #include <vector>
 
 namespace QC::TensorNetworks::detail
@@ -57,9 +58,63 @@ enum class TriplePlacement
     Preserve
 };
 
+// For each possible placement, estimate moving the next pair's left
+// endpoint all the way to the right, and vice versa. A swap can grow
+// the untouched inner cut by at most d. Compare cap risk first, then
+// sum the cubic split costs. The two scans share the placement walk.
+template <class Index> class NextPairCost
+{
+    using Cost = std::pair<bool, double>;
+    Index lo, hi;
+    double d, cap;
+    double left = 1., first = 1., last = 1., right = 1.;
+    Cost forward{}, backward{};
+
+    void Add(Cost &cost, double width) const
+    {
+        cost.first |= width > cap;
+        width = std::min(cap, width);
+        cost.second += width * width * width;
+    }
+
+  public:
+    NextPairCost(Index a, Index b, int dim, double limit) : lo(std::min(a, b)), hi(std::max(a, b)), d(dim), cap(limit)
+    {
+    }
+
+    void Observe(Index cut, double width)
+    {
+        if (cut == lo - 1)
+            left = width;
+        if (cut == hi)
+            right = width;
+        if (cut == lo)
+            first = width;
+        if (cut == hi - 1)
+            last = width;
+        if (lo < cut && cut < hi)
+            Add(forward, d * width);
+        if (lo <= cut && cut < hi - 1)
+            Add(backward, d * width);
+    }
+
+    template <class Bond> Cost Finish(const Bond &bond, Index begin, Index end)
+    {
+        // Include unchanged cuts outside the triple and the final join.
+        for (Index i = lo - 1; i < begin && i <= hi; ++i)
+            Observe(i, bond(i));
+        for (Index i = std::max(end, lo - 1); i <= hi; ++i)
+            Observe(i, bond(i));
+        const bool adjacent = lo + 1 == hi;
+        Add(forward, d * std::min(adjacent ? left : d * last, right));
+        Add(backward, d * std::min(left, adjacent ? right : d * first));
+        return std::min(forward, backward);
+    }
+};
+
 template <class Index, class Bond>
 TriplePlacement EstimateTriplePlacement(const Bond &bond, std::array<Index, 3> sites, Index a, Index b, int d,
-                                        double cap, bool structured)
+                                        double cap, bool structured, bool requireRisk = false)
 {
     std::sort(sites.begin(), sites.end());
     const Index left = sites[0], middle = sites[1], right = sites[2];
@@ -85,22 +140,32 @@ TriplePlacement EstimateTriplePlacement(const Bond &bond, std::array<Index, 3> s
     // the gate acts, when its operator rank also bounds their growth.
     const double factor = structured ? d : d * d;
     double l = bond(left - 1), r = bond(right);
+    // Moving a product endpoint just shifts the crossed cuts. Its
+    // physical dimension cannot multiply the intervening ranks.
+    const bool leftProduct = l == 1. && bond(left) == 1.;
+    const bool rightProduct = r == 1. && bond(right - 1) == 1.;
     double gather = 1., preserve = 1.;
+    NextPairCost<Index> original(a, b, d, cap), routed(moved(a), moved(b), d, cap);
+    const auto record = [&](Index i, double width) {
+        const double expanded = factor * bond(i);
+        gather = std::max(gather, width);
+        preserve = std::max(preserve, expanded);
+        original.Observe(i, expanded);
+        routed.Observe(i, width);
+    };
     for (Index i = left; i < middle - 1; ++i)
     {
-        l = d * std::min(l, bond(i + 1));
-        gather = std::max(gather, l);
-        preserve = std::max(preserve, factor * bond(i));
+        l = leftProduct ? bond(i + 1) : d * std::min(l, bond(i + 1));
+        record(i, l);
     }
     for (Index i = right - 1; i > middle; --i)
     {
-        r = d * std::min(r, bond(i - 1));
-        gather = std::max(gather, r);
-        preserve = std::max(preserve, factor * bond(i));
+        r = rightProduct ? bond(i - 1) : d * std::min(r, bond(i - 1));
+        record(i, r);
     }
     const double x = factor * bond(middle - 1), y = factor * bond(middle);
-    gather = std::max({gather, std::min(x, d * l), std::min(y, d * r)});
-    preserve = std::max({preserve, x, y});
+    record(middle - 1, std::min(x, d * l));
+    record(middle, std::min(y, d * r));
 
     // Prefer a placement certified to fit. If neither bound fits,
     // a hint may not increase the peak beyond the competing bound.
@@ -108,6 +173,17 @@ TriplePlacement EstimateTriplePlacement(const Bond &bond, std::array<Index, 3> s
         return TriplePlacement::Gather;
     if (preserve <= cap && gather > cap)
         return TriplePlacement::Preserve;
+    if (gather <= cap && preserve <= cap)
+    {
+        const auto g = routed.Finish(bond, left, right), p = original.Finish(bond, left, right);
+        // A nonadjacent pair can still meet at a cheaper intermediate
+        // cut. On the CPU MPS path spend an extra sweep only when the
+        // gathered pair has a single possible join and that join is at risk.
+        if (requireRisk && (after != 1 || g.first == p.first))
+            return TriplePlacement::Automatic;
+        if (g != p && (!g.first || !p.first))
+            return g < p ? TriplePlacement::Gather : TriplePlacement::Preserve;
+    }
     if (after < before && gather <= std::max(cap, preserve))
         return TriplePlacement::Gather;
     if (after > before && preserve <= std::max(cap, gather))

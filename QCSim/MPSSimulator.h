@@ -1368,15 +1368,15 @@ class MPSSimulator : public MPSSimulatorInterface,
         const double cap = double(impl.chi);
         // Moving an unentangled endpoint is cheap. On the CPU the extra
         // train sweep pays for itself primarily by avoiding lossy swaps.
-        // Keep ordinary routing where all two-label cuts fit.
+        // When the train fits, also consider the next forced join.
         double peak = 1.;
         const auto bounds = std::minmax_element(sites.begin(), sites.end());
         for (IndexType i = *bounds.first; i < *bounds.second; ++i)
             peak = std::max(peak, bond(i));
-        if (peak == 1. || 2. * peak <= cap)
+        if (peak == 1.)
             return false;
-        if (detail::EstimateTriplePlacement(bond, sites, qubitsMap[nextPairA], qubitsMap[nextPairB], 2, cap, true) !=
-            detail::TriplePlacement::Preserve)
+        if (detail::EstimateTriplePlacement(bond, sites, qubitsMap[nextPairA], qubitsMap[nextPairB], 2, cap, true,
+                                            2. * peak <= cap) != detail::TriplePlacement::Preserve)
             return false;
         ChainOperator train;
         if (!MakeTripleTrain(matrix, sites, train))

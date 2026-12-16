@@ -1397,6 +1397,51 @@ template <bool MPO, class Simulator> void CheckTriplePlacement()
                     "Triple placement did not use the next interaction");
         }
 
+    // Entangled endpoints can give the gathered pair a wider join.
+    // Product endpoints leave the crossed ranks unchanged.
+    constexpr int d = MPO ? 4 : 2;
+    for (bool mirror : {false, true})
+    {
+        const auto site = [mirror](int i) { return mirror ? 7 - i : i; };
+        const std::array<int, 3> triple{site(0), site(2), site(4)};
+        const auto middle = [mirror](int i) {
+            const int cut = mirror ? 6 - i : i;
+            return (cut >= 0 && cut < 3) || cut == 4 ? double(MPO ? 4 : 2) : 1.;
+        };
+        using namespace TensorNetworks::detail;
+        for (int cap : {d * d, d * d * d})
+            Require(EstimateTriplePlacement(middle, triple, site(2), site(4), d, cap, true) ==
+                        TriplePlacement::Preserve,
+                    "A shorter continuation displaced a cheaper narrow route");
+        Require(EstimateTriplePlacement(middle, triple, site(2), site(4), d, d * d, true, true) ==
+                    TriplePlacement::Preserve,
+                "A forced join exceeded the cap");
+        Require(EstimateTriplePlacement(middle, triple, site(2), site(4), d, d * d * d, true, true) ==
+                    TriplePlacement::Automatic,
+                "An exact join triggered an extra MPS sweep");
+    }
+
+    Simulator narrow(8);
+    narrow.SetMultithreading(false);
+    narrow.SetPairRoutingMode(2);
+    narrow.setLimitBondDimension(d * d);
+    for (int q : {0, 2, 7})
+        narrow.ApplyGate(Gates::HadamardGate<>(), q);
+    for (int q = 3; q <= 5; ++q)
+        narrow.ApplyGate(Gates::CNOTGate<>(), q, q - 1);
+    Matrix expected = Storage<MPO>(narrow);
+    const Gate phase = Gate::Diagonal(phases, {0, 4, 7});
+    const Matrix op = CompactReference(*phase.getStructuredGate(), 8);
+    if constexpr (MPO)
+        expected = (op * expected * op.adjoint()).eval();
+    else
+        expected = (op * expected).eval();
+    const auto cz = Gates::ControlledZGate<>().getRawOperatorMatrix();
+    Evolve<MPO>(expected, cz, {0, 3}, 8);
+    narrow.ApplyGates({phase, Gate(cz, 0, 3)});
+    Require(narrow.getQubitsMap()[7] == 5, "A product endpoint was charged an entangling swap");
+    Close(Storage<MPO>(narrow), expected, "Product continuation changed the logical result");
+
     Simulator routed(6);
     for (int q : {0, 3, 5})
         routed.ApplyGate(Gates::HadamardGate<>(), q);
