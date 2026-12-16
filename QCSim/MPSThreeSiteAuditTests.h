@@ -76,6 +76,106 @@ inline void Prepare(Simulator &simulator)
             simulator.ApplyGate(Gate(Unitary(4, 73 + layer * 11 + site)), site, site + 1);
 }
 
+inline void CheckOptimizedCuts()
+{
+    // Mirroring the single excitation exchanges the better sweep direction.
+    for (bool mirror : {false, true})
+    {
+        Vector v = Vector::Zero(8);
+        v[0] = 1.;
+        v[1] = -std::sqrt(mirror ? .35 : .40);
+        v[2] = -.5;
+        v[4] = -std::sqrt(mirror ? .40 : .35);
+        const Matrix gate = Matrix::Identity(8, 8) - v * v.adjoint();
+        TensorNetworks::MPSSimulator sim(3);
+        sim.setLimitBondDimension(1);
+        Require(!sim.getOptimizeThreeQubitCuts(), "MPS three-site default sweep changed");
+        sim.setOptimizeThreeQubitCuts(true);
+        auto best = sim.Clone();
+        sim.setOptimizeThreeQubitCuts(false);
+        sim.ApplyGate(Gate(gate, 0, 1, 2));
+        best->ApplyGate(Gate(gate, 0, 1, 2));
+        Close(sim.getBasisStateProbability(1), 1., "MPS historical right-first sweep changed");
+        Close(best->getBasisStateProbability(mirror ? 4 : 1), 1., "MPS selected the lower-mass sweep");
+        for (int order : {1, 2, 3})
+        {
+            TensorNetworks::MPSSimulator forced(3);
+            forced.setLimitBondDimension(1);
+            Require(forced.setThreeQubitCutOrder(order) && !forced.setThreeQubitCutOrder(-1) &&
+                        !forced.setThreeQubitCutOrder(4),
+                    "MPS cut order validation");
+            auto copy = forced.Clone();
+            Require(copy->getThreeQubitCutOrder() == order, "Clone lost three-site policy");
+            std::vector<TensorNetworks::TensorCut> cuts;
+            copy->setCutObserver([&](const auto &cut) { cuts.push_back(cut); });
+            copy->ApplyGate(Gate(gate, 0, 1, 2));
+            const bool left = order == 1 || (order == 3 && mirror);
+            Close(copy->getBasisStateProbability(left ? 4 : 1), 1., "MPS explicit sweep order");
+            Require(cuts.size() == 2 && cuts[0].bond == (left ? 0 : 1) && cuts[1].bond == (left ? 1 : 0),
+                    "MPS published a rejected trial or a gauge-only cut");
+            Close((1. - cuts[0].discardedWeight) * (1. - cuts[1].discardedWeight), left == mirror ? .4 : .35,
+                  "MPS selected weights differ from their cut diagnostics");
+        }
+    }
+
+    // Both exterior dimensions exceed one. Check against two independent
+    // dense projections and vary the cut order across successive updates.
+    for (const int order : {1, 2, 3})
+        for (const int cap : {1, 2, 3})
+        {
+            Simulator sim(6);
+            Prepare(sim);
+            sim.setThreeQubitCutOrder(order);
+            sim.setLimitBondDimension(cap);
+            Vector ref = sim.getRegisterStorage();
+            for (const int first : {1, 2, 0, 3, 1})
+            {
+                const Matrix gate = Unitary(8, 710 + first);
+                const Vector exact = ApplyDense(ref, gate, {first, first + 2, first + 1});
+                const Vector right = Truncate(Truncate(exact, first + 1, cap, 0., true), first, cap, 0., true);
+                const Vector left = Truncate(Truncate(exact, first, cap, 0., true), first + 1, cap, 0., true);
+                const bool chooseLeft =
+                    order == 1 || (order == 3 && std::norm(exact.dot(left)) > std::norm(exact.dot(right)) + 1E-12);
+                ref = chooseLeft ? left : right;
+                sim.ApplyGate(Gate(gate, first, first + 2, first + 1));
+                Close(sim.getRegisterStorage(), ref, "MPS best sweep disagrees with dense sequential projections");
+            }
+        }
+}
+
+inline void CheckLeftFirstCenter()
+{
+    // The second projection changes the metric seen from the first site.
+    // Query both sides of the cut and then cross the center in both directions.
+    for (bool refresh : {false, true})
+    {
+        Simulator sim(7);
+        Prepare(sim);
+        sim.setThreeQubitEnvironmentRefresh(refresh);
+        sim.setThreeQubitCutOrder(1);
+        sim.setLimitBondDimension(3);
+        const auto gate = Unitary(8, 118);
+        Vector ref = ApplyDense(sim.getRegisterStorage(), gate, {2, 4, 3});
+        ref = Truncate(Truncate(ref, 2, 3, 0., true), 3, 3, 0., true);
+        sim.ApplyGate(Gate(gate, 2, 4, 3));
+        for (int site : {2, 3, 4})
+        {
+            double p = 0.;
+            for (Eigen::Index i = 0; i < ref.size(); ++i)
+                if (!(i & (1 << site)))
+                    p += std::norm(ref(i));
+            Close(sim.GetProbability(site), p, "Left-first projection left a stale MPS environment");
+        }
+        for (int site : {1, 4, 2})
+        {
+            const auto follow = Unitary(4, 619 + site);
+            sim.ApplyGate(Gate(follow), site, site + 1);
+            ref = Truncate(ApplyDense(ref, follow, {site, site + 1}), site, 3, 0., true);
+            Close(sim.getRegisterStorage(), ref, "MPS lost the center after a left-first projection");
+        }
+    }
+}
+
 inline void CheckThresholdTies()
 {
     // Both Bell singular values come from the same Hadamard coefficient.
@@ -327,9 +427,13 @@ inline void CheckExtremeFilters()
     routed.ApplyGate(Gates::HadamardGate<>(), 2);
     const auto map = routed.getQubitsMap();
     const Vector routedBefore = routed.getRegisterStorage();
+    int observations = 0;
+    routed.setCutObserver([&](const auto &) { ++observations; });
+    routed.SetBondDimensionSummaryCallback([&](auto) { ++observations; });
     Throws<std::domain_error>([&] { routed.ApplyGate(Gate(Matrix::Zero(8, 8)), 0, 2, 4); },
                               "MPS routed zero operator was accepted");
     Require(routed.getQubitsMap() == map, "Rejected MPS zero operator changed routing");
+    Require(observations == 0, "Rejected MPS zero operator published a cut or a bond update");
     Close(routed.getRegisterStorage(), routedBefore, "Rejected routed MPS zero operator changed state");
     Simulator annihilated(5);
     Matrix impossible = Matrix::Identity(8, 8);
@@ -464,8 +568,10 @@ inline void CheckRejectedFilterRollback()
     });
     reference->SetBondDimensionCallback([&](const auto &value) { referenceDimensions.push_back(value); });
     reference->SetBondDimensionSummaryCallback([&](auto value) { referenceMaxima.push_back(value); });
-    reference->ApplyGate(Gate(Matrix::Identity(8, 8), 0, 2, 4));
-    routed.ApplyGate(Gate(Matrix(Matrix::Identity(8, 8) * 0.5), 0, 2, 4));
+    Matrix phase = Matrix::Identity(8, 8);
+    phase(7, 7) = -1.;
+    reference->ApplyGate(Gate(phase, 0, 2, 4));
+    routed.ApplyGate(Gate(Matrix(phase * 0.5), 0, 2, 4));
     Close(routed.getRegisterStorage(), routedBefore, "Successful MPS filter changed normalized state");
     Require(notifications == 6, "Successful MPS filter changed per-swap bond notification counts");
     Require(observedDimensions == referenceDimensions && observedMaxima == referenceMaxima,
@@ -479,6 +585,8 @@ inline bool Run()
         CheckThresholdTies();
         CheckTruncation();
         CheckCanonicalWeights();
+        CheckOptimizedCuts();
+        CheckLeftFirstCenter();
         CheckExtremeFilters();
         CheckRoutingAfterReads();
         CheckRejectedFilterRollback();

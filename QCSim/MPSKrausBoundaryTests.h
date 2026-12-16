@@ -10,12 +10,371 @@ namespace QC
 {
 namespace MPSKrausBoundary
 {
+inline void SampleRotatedWeakBond()
+{
+    using namespace TensorNetworkRegression;
+    // Choose the first-site uniform in shot 1382 using this library's
+    // distribution. This seed puts the draw near 4.57e-9.
+    constexpr size_t seed = 15252, skip = 1382;
+    std::mt19937_64 engine(seed);
+    std::uniform_real_distribution<double> uniform(0., 1.);
+    for (size_t i = 0; i < 2 * skip; ++i)
+        uniform(engine);
+    const double draw = 1. - uniform(engine);
+    for (const double delta : {-1E-17, 1E-17})
+    {
+        TensorNetworks::MPSSimulator sim(2);
+        sim.ApplyGate(Gates::HadamardGate<>(), 0);
+        sim.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+        sim.ApplyGate(Gates::HadamardGate<>(), 0);
+        sim.ApplyGate(Gates::HadamardGate<>(), 1);
+        Matrix filter = Matrix::Identity(2, 2);
+        const double probability = draw + delta;
+        filter(0, 0) = std::sqrt(probability / (1. - probability));
+        sim.ApplyKrausOperator({filter}, .5, 1);
+        const Matrix state = sim.getRegisterStorage();
+        const double p0 = (std::norm(state(0, 0)) + std::norm(state(2, 0))) / state.squaredNorm();
+        Require((p0 > draw) == (delta > 0.), "Stored weak Bell sector did not bracket the draw");
+        sim.SetSeed(seed);
+        auto counts = sim.SampleCounts({0, 1}, skip + 1);
+        sim.SetSeed(seed);
+        const auto previous = sim.SampleCounts({0, 1}, skip);
+        const size_t earlier = previous.count(0) ? previous.at(0) : 0;
+        Require(counts[0] == earlier + size_t(draw < p0) && sim.MeasureNoCollapse().at(0) == (draw >= p0),
+                "MPS sampling lost the rotated weak Bell sector");
+        Close(sim.getRegisterStorage(), state, "Sampling changed the rotated Bell pair");
+        sim.SetSeed(seed);
+        sim.SampleCounts({0, 1}, skip);
+        const auto bits = sim.MeasureQubits({0, 1});
+        Require(bits.at(0) == (draw >= p0) && bits.at(1) == bits.at(0),
+                "Full MPS measurement lost the rotated weak Bell sector");
+    }
+}
+
+inline void SampleRareOne()
+{
+    using namespace TensorNetworkRegression;
+    // The small tail can be resolved even when subtracting it from one
+    // puts both sides of the draw at the same floating-point value.
+    constexpr size_t seed = 19819;
+    std::mt19937_64 engine(seed);
+    const double draw = 1. - std::uniform_real_distribution<double>(0., 1.)(engine);
+    for (double delta : {-2E-16, -4E-17, 4E-17, 2E-16})
+    {
+        TensorNetworks::MPSSimulator sim(2);
+        sim.ApplyGate(Gates::HadamardGate<>(), 0);
+        sim.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+        sim.ApplyGate(Gates::HadamardGate<>(), 0);
+        sim.ApplyGate(Gates::HadamardGate<>(), 1);
+        Matrix filter = Matrix::Identity(2, 2);
+        const double probability = (1. - draw) + delta;
+        filter(1, 1) = std::sqrt(probability / (1. - probability));
+        sim.ApplyKrausOperator({filter}, .5, 1);
+        const Matrix state = sim.getRegisterStorage();
+        const double p1 = (std::norm(state(1, 0)) + std::norm(state(3, 0))) / state.squaredNorm();
+        const bool expected = p1 >= 1. - draw;
+        Require(expected == (delta > 0.), "Stored rare-one population did not bracket the draw");
+        sim.SetSeed(seed);
+        const auto first = sim.MeasureNoCollapse();
+        const auto second = sim.MeasureNoCollapse();
+        Require(first.at(0) == expected && first.at(1) == expected, "Rare-one sample rounded away the smaller tail");
+        sim.SetSeed(seed);
+        auto counts = sim.SampleCounts({0, 1}, 2);
+        Require(counts[3] == size_t(expected) + size_t(second.at(0)), "Shared-prefix draw changed near the boundary");
+        Close(sim.getRegisterStorage(), state, "Near-boundary draw changed the state");
+        sim.SetSeed(seed);
+        auto scalar = sim.CloneWithRandomState();
+        Require(scalar->MeasureQubit(0) == expected, "Scalar collapse lost a rare-one draw");
+        const auto measured = sim.MeasureQubits({0, 1});
+        Require(measured == first, "Full collapse and sampling differ near a rare-one draw");
+    }
+}
+
+inline void SamplePackedOutcomes()
+{
+    using namespace TensorNetworkRegression;
+    TensorNetworks::MPSSimulator sim(12);
+    for (int q = 0; q < 12; ++q)
+        sim.ApplyGate(Gates::HadamardGate<>(), q);
+    sim.ApplyGate(Gates::SwapGate<>(), 2, 10);
+    // Both sides of the bounded histogram threshold, with repeated
+    // logical indices and a subsequent draw to check the RNG stream.
+    const std::vector<size_t> qubits{11, 3, 10, 4, 5, 6, 2, 7, 9, 8, 1, 2};
+    for (size_t shots : {1023, 1024})
+    {
+        sim.SetSeed(316);
+        auto counts = sim.SampleCounts(qubits, shots);
+        const auto next = sim.MeasureNoCollapse();
+        sim.SetSeed(316);
+        std::unordered_map<size_t, size_t> reference;
+        for (size_t i = 0; i < shots; ++i)
+        {
+            const auto bits = sim.MeasureNoCollapse();
+            size_t key = 0;
+            for (size_t j = 0; j < qubits.size(); ++j)
+                key |= size_t(bits.at(qubits[j])) << j;
+            ++reference[key];
+        }
+        Require(counts == reference && next == sim.MeasureNoCollapse(), "Packed sampling changed outcomes or draws");
+    }
+}
+
+inline void RecoverFilteredPair()
+{
+    using namespace TensorNetworkRegression;
+    for (bool positive : {false, true})
+        for (bool spectator : {false, true})
+            for (int site : {1, 2})
+                for (int exponent : {16, 52, 80})
+                {
+                    TensorNetworks::MPSSimulator sim(4);
+                    sim.setKeepNonzeroSingularValues(positive);
+                    if (spectator)
+                    {
+                        sim.ApplyGate(Gates::HadamardGate<>(), 0);
+                        sim.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+                        sim.ApplyGate(Gates::iSwapGate<>(), 1, 2);
+                        sim.ApplyGate(Gates::iSwapGate<>(), 2, 3);
+                    }
+                    sim.ApplyGate(Gates::HadamardGate<>(), 1);
+                    sim.ApplyGate(Gates::CNOTGate<>(), 2, 1);
+                    const Matrix before = sim.getRegisterStorage();
+                    sim.ApplyGate(Gates::HadamardGate<>(), 1);
+                    sim.ApplyGate(Gates::HadamardGate<>(), 2);
+                    const double eta = std::ldexp(1., -exponent);
+                    Matrix filter = Matrix::Identity(2, 2);
+                    filter(1, 1) = eta;
+                    sim.ApplyKrausOperator({filter}, .5, site);
+                    const auto attenuated = sim.getRegisterStorage();
+                    Matrix zero = Matrix::Zero(2, 2);
+                    Throws<std::domain_error>([&] { sim.ApplyKrausOperator({zero}, .5, 3 - site); },
+                                              "A zero filter on a weak bond was accepted");
+                    Close(sim.getRegisterStorage(), attenuated, "Failed filter changed the attenuated state");
+                    auto projected = sim.CloneWithRandomState();
+                    Matrix one = Matrix::Zero(2, 2);
+                    one(1, 1) = 1.;
+                    projected->ApplyKrausOperator({one}, .5, 3 - site);
+                    Matrix supported = before;
+                    for (int j = 0; j < 16; ++j)
+                        if (!(j & 2))
+                            supported(j, 0) = 0.;
+                    supported /= supported.norm();
+                    Close(projected->getRegisterStorage(), supported,
+                          "Projection on the weak component lost support or phase");
+                    filter(0, 0) = eta;
+                    filter(1, 1) = 1.;
+                    sim.ApplyKrausOperator({filter}, .5, 3 - site);
+                    Close(sim.SquaredNorm(), 1., "A strong complementary filter lost the norm");
+                    Close(sim.GetProbability(1), .5, "A strong complementary filter changed the first marginal");
+                    Close(sim.GetProbability(2), .5, "A strong complementary filter changed the second marginal");
+                    Close(sim.getRegisterStorage(), before, "A strong complementary filter changed the Bell pair");
+                    sim.ApplyGate(Gates::CNOTGate<>(), 2, 1);
+                    Matrix after(16, 1);
+                    for (int j = 0; j < 16; ++j)
+                        after(j, 0) = before(j ^ ((j & 2) << 1), 0);
+                    Close(sim.getRegisterStorage(), after, "Gate after complementary filters lost the Bell pair");
+                }
+}
+
+inline void RecoverWeakBond()
+{
+    using namespace TensorNetworkRegression;
+    // H on each side of a Bell pair cancels. The two diagonal filters
+    // attenuate opposite components by the same factor, recovering the pair.
+    Matrix bell = Matrix::Zero(8, 1);
+    bell(0, 0) = bell(6, 0) = std::sqrt(.5);
+    Matrix gate(4, 4); // CX(1,0) followed by H on both qubits
+    gate << 1., 1., 1., 1., 1., -1., -1., 1., 1., 1., -1., -1., 1., -1., 1., -1.;
+    gate *= .5;
+    Matrix expected(8, 1);
+    expected.topRows(4) = gate * bell.topRows(4);
+    expected.bottomRows(4) = gate * bell.bottomRows(4);
+    for (bool keep : {false, true})
+        for (int exponent : {30, 48, 52, 55})
+            for (int a : {1, 2})
+            {
+                const int b = 3 - a;
+                TensorNetworks::MPSSimulator sim(3);
+                sim.setKeepNonzeroSingularValues(keep);
+                sim.setLimitBondDimension(128);
+                sim.setLimitEntanglement(0.);
+                sim.ApplyGate(Gates::HadamardGate<>(), a);
+                sim.ApplyGate(Gates::CNOTGate<>(), b, a);
+                sim.ApplyGate(Gates::HadamardGate<>(), a);
+                Matrix filter = Matrix::Identity(2, 2);
+                filter(1, 1) = std::ldexp(1., -exponent);
+                sim.ApplyKrausOperator({filter}, .5, a);
+                sim.ApplyGate(Gates::HadamardGate<>(), b);
+                filter(1, 1) = 1.;
+                for (int remaining = exponent; remaining > 0; remaining -= 4)
+                {
+                    filter(0, 0) = std::ldexp(1., -std::min(remaining, 4));
+                    sim.ApplyKrausOperator({filter}, .5, b);
+                }
+                Close(sim.getRegisterStorage(), bell, "Opposite filters did not recover the Bell pair");
+                sim.ApplyGate(Gate(gate, 0, 1));
+                Close(sim.getRegisterStorage(), expected, "The next split lost a recovered MPS direction");
+            }
+}
+
+inline void ScaledChannels()
+{
+    using namespace TensorNetworkRegression;
+    using Simulator = TensorNetworks::MPSSimulator;
+    using Mode = Simulator::TruncationMode;
+
+    for (double t : {1e-200, 1e-310, std::ldexp(.75, -537)})
+        for (int low : {0, 1})
+            for (int dim : {2, 4})
+                for (double draw : {0., .2})
+                    for (int family : {1, 2, 3})
+                    {
+                        Matrix rare = Matrix::Zero(dim, dim), other = rare;
+                        rare(1, 1) = Complex(0., 1.);
+                        other(0, 0) = family == 3 ? -t : 1.;
+                        if (family == 3)
+                            other(0, 1) = 1.; // exact cancellation, even at a lifted scale
+                        std::vector<Matrix> ops{rare};
+                        if (family > 1)
+                            ops.push_back(other);
+                        Simulator sim(3);
+                        sim.ApplyGate(Gates::RyGate<>(2. * t), low);
+                        const auto selected = dim == 2 ? sim.ApplyKrausOperator(ops, draw, low)
+                                                       : sim.ApplyKrausOperator(ops, draw, low, 1 - low);
+                        Require(selected == size_t(family == 2 && draw > 0.), "Wrong weak Kraus selection");
+                        Matrix expected = Matrix::Zero(8, 1);
+                        expected(selected ? 0 : 1 << low, 0) = selected ? Complex(1.) : Complex(0., 1.);
+                        Close(sim.getRegisterStorage(), expected, "Weak Kraus selection lost its phase");
+                        Close(sim.SquaredNorm(), 1., "Weak Kraus selection lost normalization");
+                    }
+
+    // The selected amplitude is weak. Its subnormal coefficient would
+    // disappear before normalization if unused unit columns set the scale.
+    for (int order = 0; order <= 3; ++order)
+    {
+        Simulator sim(3);
+        sim.setThreeQubitCutOrder(order);
+        sim.ApplyGate(Gates::RyGate<>(2E-8), 2);
+        Matrix op = Matrix::Identity(8, 8);
+        op(0, 0) = 0.;
+        op(1, 1) = Complex(0., std::numeric_limits<double>::denorm_min());
+        sim.ApplyGate(Gate(op, 2, 0, 1));
+        Matrix expected = Matrix::Zero(8, 1);
+        expected(4, 0) = Complex(0., 1.);
+        Close(sim.getRegisterStorage(), expected, "Weak three-site filter lost its supported column");
+    }
+
+    // The logical low bit is occupied. Column zero is unreachable, even
+    // when it is larger than every occupied coefficient by 600 decades.
+    for (double scale : {std::numeric_limits<double>::denorm_min(), 0x1p-650, 0x1p600})
+        for (int dim : {2, 4})
+            for (int low : {0, 4})
+            {
+                const int high = 4 - low;
+                Matrix op = Matrix::Zero(dim, dim);
+                op(0, 0) = 1E300;
+                op(dim == 2 ? 0 : 2, 1) = Complex(3. * scale, 4. * scale);
+                Simulator sim(5);
+                sim.ApplyGate(Gates::PauliXGate<>(), low);
+                sim.ApplyGate(Gate(op), low, high);
+                Matrix expected = Matrix::Zero(32, 1);
+                expected(dim == 2 ? 0 : 1 << high, 0) = Complex(.6, .8);
+                Close(sim.getRegisterStorage(), expected, "Scaled filter changed the state or its phase");
+
+                // One common scale across operators gives a first interval
+                // of length 9/25. Scaling each operator separately would not.
+                Matrix a = Matrix::Zero(dim, dim), b = a;
+                a(0, 0) = 3. * scale;
+                b(1, 0) = Complex(0., 4. * scale);
+                for (double draw : {.359, .361})
+                {
+                    Simulator channel(5);
+                    const auto chosen = dim == 2 ? channel.ApplyKrausOperator({a, b}, draw, low)
+                                                 : channel.ApplyKrausOperator({a, b}, draw, low, high);
+                    Require(chosen == (draw > .36 ? 1u : 0u), "Extreme Kraus scaling changed relative weights");
+                    expected.setZero();
+                    expected(chosen ? 1 << low : 0, 0) = chosen ? Complex(0., 1.) : Complex(1.);
+                    Close(channel.getRegisterStorage(), expected, "Scaled trajectory lost its phase");
+                }
+            }
+
+    // A common scale across all columns must leave the relative phases
+    // and weights intact, including on either side of the scaling guard.
+    for (int dim : {2, 4})
+        for (bool plus : {false, true})
+            for (double scale : {0x1p-650, 0x1p-448, 0x1p-240, 0x1p240, 0x1p448, 0x1p600})
+            {
+                Simulator sim(dim == 2 ? 1 : 2);
+                if (plus)
+                    for (int q = 0; q < (dim == 2 ? 1 : 2); ++q)
+                        sim.ApplyGate(Gates::HadamardGate<>(), q);
+                Matrix op = (.5 * scale) * Matrix::Identity(dim, dim);
+                op(0, 0) = Complex(0., scale);
+                sim.ApplyGate(Gate(op), 0, dim == 2 ? 0 : 1);
+                const double factor = plus ? 1. / std::sqrt(dim + 3.) : .5;
+                Matrix expected = Matrix::Constant(dim, 1, plus ? factor : 0.);
+                expected(0, 0) = Complex(0., 2. * factor);
+                Close(sim.getRegisterStorage(), expected, "Common scaling changed a full-rank filter");
+            }
+
+    for (double scale : {0x1p-650, 0x1p600})
+    {
+        // The small difference across |+> must clear the same relative
+        // amplitude bound at both scales. A refusal must undo routing.
+        for (int dim : {2, 4})
+            for (double units : {8., 512.})
+            {
+                Simulator sim(5);
+                sim.ApplyGate(Gates::HadamardGate<>(), 0);
+                const auto before = sim.getRegisterStorage();
+                const auto map = sim.getQubitsMap();
+                Matrix op = Matrix::Zero(dim, dim);
+                op(0, 0) = Complex(0., scale);
+                op(0, 1) = Complex(0., scale * (units * std::numeric_limits<double>::epsilon() - 1.));
+                const auto apply = [&] { sim.ApplyGate(Gate(op), 0, 4); };
+                if (units < 64.)
+                {
+                    Throws<std::domain_error>(apply, "Scaled filter accepted unresolved cancellation");
+                    Require(sim.getQubitsMap() == map, "Failed scaled filter changed routing");
+                    Close(sim.getRegisterStorage(), before, "Failed scaled filter changed the input");
+                }
+                else
+                {
+                    apply();
+                    Close(sim.getRegisterStorage()[0], Complex(0., 1.), "Scaled filter lost resolved cancellation");
+                }
+            }
+
+        Matrix op = Matrix::Zero(4, 4);
+        op(0, 0) = 3. * scale;
+        op(3, 0) = Complex(0., 4. * scale);
+        for (Mode mode : {Mode::DiscardedWeight, Mode::RelativeToMax})
+            for (double offset : {-.001, .001})
+            {
+                Simulator sim(2);
+                sim.setTruncationMode(mode);
+                sim.setLimitEntanglement((mode == Mode::DiscardedWeight ? .36 : .75) + offset);
+                sim.ApplyGate(Gate(op), 0, 1);
+                Matrix expected = Matrix::Zero(4, 1);
+                expected(0, 0) = offset < 0. ? .6 : 0.;
+                expected(3, 0) = Complex(0., offset < 0. ? .8 : 1.);
+                Close(sim.getRegisterStorage(), expected, "Scaled filter changed the Schmidt cutoff");
+            }
+    }
+}
+
 inline bool Run()
 {
     using namespace TensorNetworkRegression;
     using Impl = TensorNetworks::MPSSimulatorImpl;
     try
     {
+        ScaledChannels();
+        RecoverWeakBond();
+        SampleRotatedWeakBond();
+        SampleRareOne();
+        SamplePackedOutcomes();
+        RecoverFilteredPair();
         const Matrix id = Matrix::Identity(2, 2), pairId = Matrix::Identity(4, 4);
         Impl pair(2);
         Throws<std::domain_error>([&] { pair.ApplyKrausOperator({Matrix::Zero(4, 4)}, .5, 0, 1); },

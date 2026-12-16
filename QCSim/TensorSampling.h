@@ -41,6 +41,7 @@ void ForEachTensorSample(size_t sites, size_t shots, BondSize bondSize, Branches
     {
         Vector left;
         double probability = -1.;
+        unsigned children = 0;
         bool normalized = false;
     };
 
@@ -64,22 +65,32 @@ void ForEachTensorSample(size_t sites, size_t shots, BondSize bondSize, Branches
         tree.resize(2 * level);
         tree[1].left.setOnes(1, 1);
     }
+    // An MPS can resolve a close draw from both projected amplitudes.
+    // Pass the prefix itself, even when its zero probability was cached.
+    const auto select = [&](double sample, double probability, size_t site, const Vector &left) {
+        if constexpr (std::is_invocable_v<Pick, double, double, size_t, const Vector &>)
+            return pick(sample, probability, site, left);
+        else
+            return pick(sample, probability);
+    };
+    const auto cached = [&](auto &engine, size_t site, Node &parent, Node *children) {
+        if (parent.probability < 0.)
+            parent.probability = branches(site, parent.left, children[0].left, children[1].left);
+        const bool bit = select(draw(engine), parent.probability, site, parent.left);
+        Node &child = children[bit];
+        if (!child.normalized)
+        {
+            normalize(site, bit, parent.probability, parent.left, child.left);
+            child.normalized = true;
+        }
+        return bit;
+    };
     const auto prefix = [&](auto &engine, auto &bits, Vector &left) {
         size_t node = 1;
         for (size_t site = 0; site < depth; ++site)
         {
-            Node &parent = tree[node];
-            if (parent.probability < 0.)
-                parent.probability = branches(site, parent.left, tree[2 * node].left, tree[2 * node + 1].left);
-            const bool bit = pick(draw(engine), parent.probability);
-            bits[site] = bit;
-            node = 2 * node + bit;
-            Node &child = tree[node];
-            if (!child.normalized)
-            {
-                normalize(site, bit, parent.probability, parent.left, child.left);
-                child.normalized = true;
-            }
+            bits[site] = cached(engine, site, tree[node], &tree[2 * node]);
+            node = 2 * node + bits[site];
         }
         if (depth < sites)
         {
@@ -88,11 +99,12 @@ void ForEachTensorSample(size_t sites, size_t shots, BondSize bondSize, Branches
             else
                 left.setOnes(1, 1);
         }
+        return node;
     };
     Vector zero, one;
     const auto advance = [&](size_t site, Vector &left, const auto &choose) {
         const double probability = branches(site, left, zero, one);
-        const bool bit = choose(probability);
+        const bool bit = select(choose(), probability, site, left);
         Vector &next = bit ? one : zero;
         normalize(site, bit, probability, left, next);
         left.swap(next);
@@ -104,11 +116,66 @@ void ForEachTensorSample(size_t sites, size_t shots, BondSize bondSize, Branches
     {
         std::vector<unsigned char> bits(sites);
         Vector left;
-        const auto choose = [&](double p) { return pick(draw(rng), p); };
-        for (size_t shot = 0; shot < shots; ++shot)
+        const auto choose = [&]() { return draw(rng); };
+        size_t completed = 0;
+        const auto ordinary = [&](size_t until) {
+            for (; completed < until; ++completed)
+            {
+                prefix(rng, bits, left);
+                for (size_t site = depth; site < sites; ++site)
+                    bits[site] = advance(site, left, choose);
+                emit(bits);
+            }
+        };
+        // A cat state or a few syndrome bits can leave the same prefixes
+        // recurring long past log2(shots). Count the leaves reached by the
+        // first real shots, keeping the ordinary loop for broad distributions.
+        size_t pairs = 0;
+        if (shots >= 256 && depth && sites - depth >= 8)
         {
-            prefix(rng, bits, left);
-            for (size_t site = depth; site < sites; ++site)
+            ordinary(16);
+            size_t used = 0;
+            for (size_t i = level; i < 2 * level && used <= 4; ++i)
+                used += tree[i].normalized;
+            if (used <= 4)
+            {
+                // Use the rest of the original scratch budget. Allow eight
+                // distinct prefixes per remaining site on average, up to 4096.
+                size_t largest = 0;
+                for (size_t site = depth; site < sites; ++site)
+                    largest = std::max(largest, bondSize(site));
+                if (largest <= remaining / sizeof(std::complex<double>))
+                {
+                    const auto bytes = sizeof(Node) + largest * sizeof(std::complex<double>);
+                    pairs = std::min(8 * std::min<size_t>(512, sites - depth), remaining / (2 * bytes));
+                }
+            }
+        }
+        if (!pairs)
+            return ordinary(shots);
+
+        std::vector<Node> tail;
+        tail.reserve(2 * pairs); // Appending children must never invalidate their parent.
+        for (; completed < shots; ++completed)
+        {
+            Node *parent = &tree[prefix(rng, bits, left)];
+            size_t site = depth;
+            for (; site < sites; ++site)
+            {
+                if (!parent->children)
+                {
+                    if (tail.size() == 2 * pairs)
+                        break;
+                    tail.resize(tail.size() + 2);
+                    parent->children = static_cast<unsigned>(tail.size());
+                }
+                Node *children = &tail[parent->children - 2];
+                bits[site] = cached(rng, site, *parent, children);
+                parent = &children[bits[site]];
+            }
+            if (site < sites)
+                left = parent->left;
+            for (; site < sites; ++site)
                 bits[site] = advance(site, left, choose);
             emit(bits);
         }
@@ -134,7 +201,7 @@ void ForEachTensorSample(size_t sites, size_t shots, BondSize bondSize, Branches
         {
             const double *siteDraws = draws.data() + (site - depth) * block;
             for (size_t i = 0; i < count; ++i)
-                bits[i][site] = advance(site, left[i], [&](double p) { return pick(siteDraws[i], p); });
+                bits[i][site] = advance(site, left[i], [&]() { return siteDraws[i]; });
         }
         for (size_t i = 0; i < count; ++i)
             emit(bits[i]);
@@ -162,18 +229,40 @@ std::unordered_map<Key, size_t> TensorSampleCounts(const std::vector<Index> &log
     if constexpr (!std::is_same_v<Key, size_t>)
         key.resize(qubits.size());
     const size_t sites = 1 + *std::max_element(physical.begin(), physical.end());
+    // For compact outcomes count directly and build the hash table once.
+    // Bound the scratch to 4096 counters and the scan to four entries per shot.
+    std::vector<size_t> frequency;
+    size_t occupied = 0;
+    if constexpr (std::is_same_v<Key, size_t>)
+    {
+        if (shots >= 128 && physical.size() <= 12 && (size_t{1} << physical.size()) / 4 <= shots)
+            frequency.resize(size_t{1} << physical.size());
+    }
     sample(sites, [&](const auto &bits) {
         if constexpr (std::is_same_v<Key, size_t>)
         {
             key = 0;
             for (size_t i = 0; i < physical.size(); ++i)
                 key |= static_cast<size_t>(bits[physical[i]]) << i;
+            if (!frequency.empty())
+            {
+                occupied += frequency[key]++ == 0;
+                return;
+            }
         }
         else
             for (size_t i = 0; i < physical.size(); ++i)
                 key[i] = bits[physical[i]];
         ++counts[key];
     });
+    if constexpr (std::is_same_v<Key, size_t>)
+        if (!frequency.empty())
+        {
+            counts.reserve(occupied);
+            for (size_t i = 0; i < frequency.size(); ++i)
+                if (frequency[i])
+                    counts.emplace(i, frequency[i]);
+        }
     return counts;
 }
 } // namespace TensorNetworks

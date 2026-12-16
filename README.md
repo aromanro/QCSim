@@ -265,14 +265,106 @@ materializes 2^N complex doubles in logical order and rejects N >= 32.
 through the last requested physical site, so moving a frequently sampled subset
 toward the beginning can shorten each draw.
 
-`MeasureQubits` visits sites in physical order. Full readout of an exact
-canonical chain can propagate a single row of amplitudes and keep the phase
-of the measured string without any bond decompositions. Partial readout
-propagates each projection to the next requested site and finishes the sweep
-at the last measurement. A threshold applies to the splits the batch performs.
-Once a split discards Schmidt values, subsequent measurements use both
-environments. With compression enabled, separate `MeasureQubit` calls can
-make additional intermediate cuts and give different conditional probabilities.
+`MeasureQubits` visits sites in physical order. A full MPS readout propagates a
+row of amplitudes, weighting both outcomes by the remaining chain's Gram matrix
+when necessary, and retains the phase of the selected string. Partial readout
+preserves the conditional state even if the user lowered the cap or set a cutoff
+after preparation. Saving a checkpoint leaves the live tensors and gauge intact.
+Use `MPSSimulator::RepairGauge()` to restore the gauge alone, or `Trim()` to
+compress oversized bonds. MPS `ReCanonicalize()` still applies the current limits.
+
+Both concrete simulators support `setKeepNonzeroSingularValues(true)`. Enable it
+**before** preparing weak branches that a later filter may amplify. This retains
+positive computed singular values up to structural and explicit user limits.
+The default numerical rank policy filters roundoff. If the solver would discard
+a positive direction and the matrix has very weak rows or columns, a rank test
+on a separately equilibrated matrix checks for independent directions. If it
+finds additional rank, the positive tail is kept up to structural and user
+limits. This can grow the bond when roundoff precedes the weak direction.
+The singular vectors and compression weights still come from the original split.
+Neither policy can recover information already discarded.
+
+In discarded-weight mode, the budget includes the squared weight removed
+by the bond cap and the numerical rank policy. Both remain hard limits.
+An additional direction is discarded only if the resulting fraction of
+the total squared weight is strictly below the cutoff. A tie keeps it.
+
+Both concrete simulators support `setThreeQubitCutOrder(order)`. Order 0
+preserves the original right-first split. Orders 1 and 2 start at the left
+and right internal bond, respectively, in physical chain order. Order 3
+compares both sweeps when a truncation occurs, preferring right-first on
+ties. `setOptimizeThreeQubitCuts(true)` selects 3 and `false` restores 0.
+The score is retained squared norm for MPS and retained squared
+Hilbert–Schmidt norm for MPO, before normalization or optional repairs.
+The extra decompositions can improve accuracy at tight caps.
+
+The following settings are available on the concrete MPS simulator.
+
+- `SetEnvironmentCacheBytes(bytes)` bounds retained exterior Gram matrices.
+  Zero streams them on demand. The default has no explicit limit.
+  `GetEnvironmentCacheUsageBytes()` excludes state tensors and temporary
+  workspaces. When a Gram matrix loses a weak direction, a QR factorization
+  of the amplitudes can recover it without squaring its condition number.
+- `setUseGramSplit(false)` disables the guarded Gram eigensolver on
+  saturated bonds. By default a weak or poorly separated boundary
+  falls back to a direct SVD.
+- `setStageIndependentGates(true)` lets OpenMP builds prepare eligible
+  disjoint adjacent pairs in parallel in `ApplyGates`. The gates commit in
+  order. A cut invalidating later work forces recomputation. Serial operation
+  is the default and is generally cheaper at small bonds.
+- `ApplyKrausOperatorSeeded` draws a trajectory from the measurement generator.
+  A rejected operation leaves the draw available.
+
+Both MPS and MPO provide `CloneWithRandomState()` to copy the measurement
+stream at its current position. The ordinary `Clone()` starts an independent one.
+
+MPO marginals, normalized local filters, batches of Pauli observables and sampling
+reuse scaled trace boundaries. These occupy space proportional to the sum of bond
+dimensions. A verified trace-preserving local channel can keep these boundaries
+even when it changes the operator Schmidt spectrum. A full `MeasureQubits` call
+leaves a bond-one product projector in the existing logical placement.
+An approximate MPO can have negative populations even after trace restoration
+and Hermitization. Check the accuracy at a larger bond cap if this occurs.
+
+For repeated noncollapsing MPO samples of sparse subsets, enable
+`setSparseSampling(true)` to trace gaps and reuse shared prefixes. This
+consumes one draw per distinct requested site in physical order. The default
+preserves the original seeded sequence through the last requested site.
+
+With optimal meeting positions enabled, both concrete simulators bring a
+distant pair together at the leftmost smallest intervening bond by default
+(pair routing mode 0, the same rule as the GPU library).
+`SetUseBondCostRouting(true)` or `SetPairRoutingMode(1)` selects the local
+bond-cost estimate instead, and mode 2 the cap-aware one. An explicit
+meeting-position callback keeps priority. A different route can change
+lossy results.
+
+Both concrete simulators accept `setCutObserver(callback)`. The callback
+takes a `const QC::TensorNetworks::TensorCut &` for two-site SVD decisions,
+routing steps and the two selected splits of a dense three-site operation.
+It reports the physical bond, matrix shape, numerical
+and retained ranks, discarded squared fraction, first omitted singular value
+and gap. The last two values are relative to the largest singular value.
+Both are zero for a full spectrum. Rejected trial sweeps are omitted.
+The callback must not reenter the simulator. Pass `{}` to disable it.
+
+For extreme one- and two-site MPS filters, the simulator rescales the
+operators by a common power of two before computing trajectory weights.
+Using the same factor for every Kraus branch preserves their relative
+probabilities. An exactly empty input slice can be excluded when a large
+unused column would otherwise hide a small active coefficient.
+
+Three-site MPS and MPO filters check each input column for extreme scales.
+Only occupied columns determine the common exponent. For example, on
+`|000>`, a diagonal filter with first entry 2⁻⁵⁵⁰ and seven ones followed
+by its inverse restores the MPO trace to one. The intermediate trace
+underflows when read as a double. The MPO retains its exponent internally.
+
+For wide nonunitary MPO diagonals, a site with only the 00 or 11 tensor
+slice occupied fixes that input bit on both legs. The simulator removes
+these bits before checking the table's rank limit of 16. For example, on
+a basis state even a high-rank table reduces to one scalar, and its squared
+magnitude multiplies the raw trace. A small nonzero slice still counts.
 
 If routing or contraction fails during a non-unitary three-site MPS operation, the
 tensors, cached environments, and logical qubit mapping are restored. Routing
@@ -508,8 +600,9 @@ of the gate take those matrices, which multiplies their bonds by the rank (by it
 square on MPO, where the operator acts on both sides), and one sweep cuts the bonds
 again with the configured limits. The cost therefore follows the rank, not the number
 of qubits; tables above rank 64 (MPS) or 16 (MPO) are rejected before anything
-changes. Ranks are numerical ranks: a singular value is dropped when it is below the
-rounding of the table itself. MPS requires a unitary diagonal there; MPO applies
+changes. Exactly idle table inputs are removed first. Up to three active positions
+retain all positive values. Wider tables use a relative floor of four machine
+epsilons independent of the unfolding width. MPS requires a unitary diagonal there; MPO applies
 `O rho O^dagger` for any. When a gate is known as a few two-qubit gates on
 neighbouring qubits, applying those is cheaper (measured about 2 times on 12 qubits);
 the chain operator is for tables that are only known as tables, and for qubits far

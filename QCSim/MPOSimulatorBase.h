@@ -11,6 +11,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -21,7 +22,6 @@
 #include <unsupported/Eigen/CXX11/Tensor>
 
 #include "MPOSimulatorInterface.h"
-#include "Operators.h"
 #include "SingleThreaded.h"
 
 namespace QC
@@ -75,8 +75,9 @@ class MPOSimulatorBaseState : public MPOSimulatorStateInterface
 // then only the most recently split bond has current Schmidt weights.
 //
 // Scale: the represented operator is 2^scaleExponent * B[0] ... B[N-1]. The exponent stays 0
-// while the magnitudes are ordinary; the QR transport and the two-site split move a power of
-// two out of a tensor only when its largest component leaves [2^-64, 2^64]. Without that, the
+// for ordinary unitary evolution. A scalar filter can contribute directly to it; QR
+// transport, local filters and splits also move a power of two out of a tensor when
+// its largest component leaves [2^-64, 2^64]. Without that, the
 // transport piles the norm of every visited site into one tensor (2^-n/2 for a maximally mixed
 // chain), and Householder QR silently drops columns whose squared norm underflows: the trace
 // of a 1030-qubit maximally mixed chain became 2^-9 after ReCanonicalize. The lambdas only
@@ -140,7 +141,7 @@ class MPOSimulatorBase : public MPOSimulatorInterface
 
     void Clear() override
     {
-        InvalidateSamplingCache();
+        InvalidateTraceBoundaries();
         scaleExponent = 0;
         canonicalFormValid = true;
         centerFirst = centerLast = 0;
@@ -161,7 +162,7 @@ class MPOSimulatorBase : public MPOSimulatorInterface
 
     void InitOnesState() override
     {
-        InvalidateSamplingCache();
+        InvalidateTraceBoundaries();
         scaleExponent = 0;
         canonicalFormValid = true;
         centerFirst = centerLast = 0;
@@ -255,11 +256,9 @@ class MPOSimulatorBase : public MPOSimulatorInterface
     // rho = sum_k prob_k |state_k><state_k|, with the basis states given as bit
     // vectors. The probabilities are normalized so Tr(rho) = 1.
     //
-    // A statistical mixture of basis states is a diagonal density matrix, which
-    // is represented exactly by a 'diagonal' MPO: the bond index labels the
-    // mixture term k, each site tensor is diagonal in that bond index (and has
-    // ket == bra == the basis bit of qubit i for term k), and the leftmost site
-    // carries the (normalized) probabilities. The bond lambdas are all ones.
+    // Each distinct bit string has one path of diagonal physical entries.
+    // Small lists keep a separate bond label per term. Larger lists share
+    // identical prefixes and suffixes and store the weights where they meet.
     void setToMixtureOfBasisStates(const std::vector<std::pair<std::vector<bool>, double>> &mixture) override
     {
         const size_t nrQubits = gammas.size();
@@ -315,32 +314,27 @@ class MPOSimulatorBase : public MPOSimulatorInterface
 
         // Build the complete replacement before mutating the simulator, so invalid
         // input and allocation failures leave the existing state untouched.
-        std::vector<LambdaType> newLambdas(lambdas.size(), LambdaType::Ones(nrTerms));
-        std::vector<TensorType> newGammas;
-        newGammas.reserve(nrQubits);
-
-        // each site is diagonal in the bond index k: gamma(k, bit_i(k), bit_i(k), k).
-        // the first site folds in the probabilities so the chain contraction reproduces
-        // rho = sum_k prob_k |state_k><state_k|
-        for (size_t i = 0; i < nrQubits; ++i)
+        std::vector<LambdaType> newLambdas(lambdas.size());
+        std::vector<TensorType> newGammas(nrQubits);
+        const bool shared = nrTerms >= 16;
+        IndexType center = 0;
+        if (shared)
+            center = BuildSharedMixture(states, probs, newGammas, newLambdas);
+        else
         {
-            const IndexType leftBond = (i == 0) ? 1 : nrTerms;
-            const IndexType rightBond = (i + 1 == nrQubits) ? 1 : nrTerms;
-
-            TensorType gamma(leftBond, 2, 2, rightBond);
-            gamma.setZero();
-
-            for (IndexType k = 0; k < nrTerms; ++k)
+            for (auto &bond : newLambdas)
+                bond = LambdaType::Ones(nrTerms);
+            for (size_t i = 0; i < nrQubits; ++i)
             {
-                const int bit = states[k][i] ? 1 : 0;
-                const IndexType l = (i == 0) ? 0 : k;
-                const IndexType r = (i + 1 == nrQubits) ? 0 : k;
-                const std::complex<double> val =
-                    (i == 0) ? std::complex<double>(probs[k], 0.) : std::complex<double>(1., 0.);
-                gamma(l, bit, bit, r) = val;
+                auto &gamma = newGammas[i];
+                gamma.resize(i == 0 ? 1 : nrTerms, 2, 2, i + 1 == nrQubits ? 1 : nrTerms);
+                gamma.setZero();
+                for (IndexType k = 0; k < nrTerms; ++k)
+                {
+                    const int bit = states[k][i] ? 1 : 0;
+                    gamma(i == 0 ? 0 : k, bit, bit, i + 1 == nrQubits ? 0 : k) = i == 0 ? probs[k] : 1.;
+                }
             }
-
-            newGammas.emplace_back(std::move(gamma));
         }
 
         lambdas.swap(newLambdas);
@@ -348,6 +342,8 @@ class MPOSimulatorBase : public MPOSimulatorInterface
         gammas.swap(newGammas);
         scaleExponent = 0;
         InvalidateCanonicalForm();
+        if (shared)
+            centerFirst = centerLast = center;
     }
 
     void setLimitBondDimension(IndexType chival) override
@@ -456,12 +452,7 @@ class MPOSimulatorBase : public MPOSimulatorInterface
 
     std::complex<double> Trace() const override
     {
-        // Compression can split degenerate operator-Schmidt subspaces. Keep
-        // the original normalization arithmetic in that mode: tiny rounding
-        // changes fed back into evolution can select a different truncation.
-        if (limitSize || limitEntanglement)
-            return ContractChain([this](IndexType q) { return SiteTraceMatrix(q); });
-        return ContractPauliChain(nullptr);
+        return TraceWithScale().Absolute();
     }
 
     std::complex<double> TraceOfSquare() const override
@@ -473,7 +464,7 @@ class MPOSimulatorBase : public MPOSimulatorInterface
         return result;
     }
 
-    std::complex<double> TraceOfSquareImpl() const
+    std::complex<double> TraceOfSquareImpl(std::complex<double> normalizer = 1.) const
     {
         const size_t n = gammas.size();
         if (n == 0)
@@ -501,7 +492,11 @@ class MPOSimulatorBase : public MPOSimulatorInterface
             RescaleIfOutOfRange(env, exponent);
         }
 
-        return ScaleByPowerOfTwo(env(0, 0), exponent);
+        // Raw Tr(rho^2) and the squared trace can both overflow even though
+        // their quotient is one. Cancel binary exponents before conversion.
+        const int e = OutOfRangeExponent(std::abs(normalizer));
+        const auto mantissa = ScaleByPowerOfTwo(normalizer, -e);
+        return ScaleByPowerOfTwo(env(0, 0) / (mantissa * mantissa), exponent - 2 * e);
     }
 
     double Purity() const override
@@ -510,7 +505,9 @@ class MPOSimulatorBase : public MPOSimulatorInterface
         if (!HasSafelyPositiveTrace(tr))
             throw std::runtime_error("Cannot compute purity of an MPO operator whose trace is not safely positive");
 
-        return (TraceOfSquare() / (tr * tr)).real();
+        double result = 0.;
+        RunMaybeSingleThreaded(enableMultithreading, [&]() { result = TraceOfSquareImpl(tr).real(); });
+        return result;
     }
 
     double HermiticityResidual() const override
@@ -597,8 +594,8 @@ class MPOSimulatorBase : public MPOSimulatorInterface
                     continue;
                 }
                 reduced.emplace_back();
-                for (IndexType bra = 0; bra < 2; ++bra)
-                    for (IndexType ket = 0; ket < 2; ++ket)
+                for (int bra = 0; bra < 2; ++bra)
+                    for (int ket = 0; ket < 2; ++ket)
                         reduced.back()[ket + 2 * bra].noalias() = gap * SiteSelectMatrix(q, ket, bra);
                 const IndexType R = gammas[q].dimension(3);
                 gap = MatrixClass::Identity(R, R);
@@ -609,20 +606,25 @@ class MPOSimulatorBase : public MPOSimulatorInterface
                 last = (last * gap).eval();
             std::vector<MatrixClass> prefix(reduced.size() + 1);
             prefix[0] = MatrixClass::Ones(1, 1);
-            auto expand = [&](auto &&self, size_t depth, size_t row, size_t col) -> void {
+            // A retained prefix can overflow before reaching a compensating site.
+            // Unlike a traced gap its exponent belongs to one path through the tree.
+            auto expand = [&](auto &&self, size_t depth, size_t row, size_t col, int64_t power) -> void {
                 if (depth == reduced.size())
                 {
-                    rhoA(row, col) = ScaleByPowerOfTwo(prefix[depth](0, 0), exponent) / tr;
+                    rhoA(row, col) = ScaleByPowerOfTwo(prefix[depth](0, 0), power) / tr;
                     return;
                 }
                 for (size_t physical = 0; physical < 4; ++physical)
                 {
                     prefix[depth + 1].noalias() = prefix[depth] * reduced[depth][physical];
+                    auto nextPower = power;
+                    if (depth + 1 < reduced.size())
+                        RescaleIfOutOfRange(prefix[depth + 1], nextPower);
                     self(self, depth + 1, row | ((physical & 1) << orderedPositions[depth]),
-                         col | ((physical >> 1) << orderedPositions[depth]));
+                         col | ((physical >> 1) << orderedPositions[depth]), nextPower);
                 }
             };
-            expand(expand, 0, 0, 0);
+            expand(expand, 0, 0, 0, exponent);
         });
         return rhoA;
     }
@@ -676,7 +678,9 @@ class MPOSimulatorBase : public MPOSimulatorInterface
             }
         });
 
-        return ScaleByPowerOfTwo(env(0, 0), exponent) / (std::conj(tr1) * tr2);
+        const int e1 = OutOfRangeExponent(std::abs(tr1)), e2 = OutOfRangeExponent(std::abs(tr2));
+        const auto denominator = std::conj(ScaleByPowerOfTwo(tr1, -e1)) * ScaleByPowerOfTwo(tr2, -e2);
+        return ScaleByPowerOfTwo(env(0, 0) / denominator, exponent - e1 - e2);
     }
 
     double FidelityWithStatevector(const VectorClass &psi) const override
@@ -765,28 +769,11 @@ class MPOSimulatorBase : public MPOSimulatorInterface
             return result;
         }
 
-        // These environments belong to this call. Mapping changes, restores,
-        // non-unitary evolution and rescaling cannot leave a stale cache.
-        std::vector<ScaledObservableEnvironment> prefix(n + 1), suffix(n + 1);
-        prefix[0].value = MatrixClass::Ones(1, 1);
-        prefix[0].exponent = scaleExponent;
-        for (size_t q = 0; q < n; ++q)
-        {
-            ContractPauliSite(q, 'I', prefix[q].value, prefix[q + 1].value);
-            prefix[q + 1].exponent = prefix[q].exponent;
-            RescaleIfOutOfRange(prefix[q + 1].value, prefix[q + 1].exponent);
-        }
-        const auto trace = ScaleByPowerOfTwo(prefix[n].value(0, 0), prefix[n].exponent);
+        const auto guard = PrepareBoundaries(n, 0);
+        const auto &prefix = boundaries.prefix, &suffix = boundaries.suffix;
+        const auto trace = ScaleByPowerOfTwo(prefix[n].value(0, 0), scaleExponent + prefix[n].exponent);
         if (normalized)
             RequireNormalizableTrace(trace);
-        suffix[n].value = MatrixClass::Ones(1, 1);
-        for (size_t q = n; q-- > 0;)
-        {
-            suffix[q].value.noalias() = MapSiteSlice(gammas[q], 0, 0) * suffix[q + 1].value;
-            suffix[q].value.noalias() += MapSiteSlice(gammas[q], 1, 1) * suffix[q + 1].value;
-            suffix[q].exponent = suffix[q + 1].exponent;
-            RescaleIfOutOfRange(suffix[q].value, suffix[q].exponent);
-        }
         MatrixClass left, next;
         for (const auto &pauli : paulis)
         {
@@ -801,7 +788,7 @@ class MPOSimulatorBase : public MPOSimulatorInterface
             while (CanonicalPauli(pauli[last - 1]) == 'I')
                 --last;
             left = prefix[first].value;
-            int64_t exponent = prefix[first].exponent;
+            int64_t exponent = scaleExponent + prefix[first].exponent;
             for (size_t q = first; q < last; ++q)
             {
                 ContractPauliSite(q, CanonicalPauli(pauli[q]), left, next);
@@ -820,16 +807,11 @@ class MPOSimulatorBase : public MPOSimulatorInterface
         if (qubit < 0 || qubit >= static_cast<IndexType>(gammas.size()))
             throw std::invalid_argument("Qubit index out of bounds");
 
-        const int physIndex = zeroVal ? 0 : 1;
-
-        const std::complex<double> num = ContractChain([this, qubit, physIndex](IndexType q) {
-            return (q == qubit) ? SiteSelectMatrix(q, physIndex, physIndex) : SiteTraceMatrix(q);
-        });
-
-        const std::complex<double> tr = Trace();
-        RequireNormalizableTrace(tr);
-
-        return ClampProbability((num / tr).real());
+        int64_t exponent;
+        const auto weights = LocalWeights(qubit, exponent);
+        const auto total = MeasurementTotal(weights);
+        RequireMeasurementTrace(total, exponent);
+        return ClampProbability((weights[zeroVal ? 0 : 1] / total).real());
     }
 
     // samples a full computational basis outcome from the density matrix populations without
@@ -843,9 +825,45 @@ class MPOSimulatorBase : public MPOSimulatorInterface
         return MeasureNoCollapseUpTo(n - 1);
     }
 
-    // samples a subset of qubits without collapsing the state. As with the MPS simulator, the
-    // sampling proceeds along the chain up to the largest requested qubit; only the requested
-    // qubits are reported. The map keys are the qubit indices, the values the outcomes.
+    bool setSamplingMode(SamplingMode mode)
+    {
+        switch (mode)
+        {
+        case SamplingMode::Automatic:
+        case SamplingMode::Dense:
+        case SamplingMode::Sparse:
+            samplingMode = mode;
+            return true;
+        default:
+            throw std::invalid_argument("Unrecognized MPO sampling mode");
+        }
+    }
+
+    SamplingMode getSamplingMode() const
+    {
+        return samplingMode;
+    }
+
+    // Greatest distance of a visited conditional probability from [0,1]
+    // before clipping in the last successful nonempty sample or measurement.
+    // Zero does not certify positivity. This diagnostic is not part of the state.
+    double getLastSamplingExcursion() const
+    {
+        return lastSamplingExcursion;
+    }
+
+    // Both values explicitly select a draw order. The boolean getter
+    // reports a forced sparse mode, not the result of an automatic choice.
+    void setSparseSampling(bool enable)
+    {
+        samplingMode = enable ? SamplingMode::Sparse : SamplingMode::Dense;
+    }
+
+    bool getSparseSampling() const
+    {
+        return samplingMode == SamplingMode::Sparse;
+    }
+
     std::unordered_map<IndexType, bool> MeasureNoCollapse(const std::set<IndexType> &qubits) override
     {
         if (qubits.empty())
@@ -854,9 +872,17 @@ class MPOSimulatorBase : public MPOSimulatorInterface
             if (qubit < 0 || qubit >= static_cast<IndexType>(gammas.size()))
                 throw std::invalid_argument("Qubit index out of bounds");
 
-        const auto sampled = MeasureNoCollapseUpTo(*qubits.crbegin());
-
         std::unordered_map<IndexType, bool> res;
+        if (UseSparseSampling(qubits.size(), static_cast<size_t>(*qubits.rbegin()) + 1))
+        {
+            const std::vector<size_t> sites(qubits.begin(), qubits.end());
+            ForEachSample(sites.size(), 1, sites.data(), [&](const auto &bits) {
+                for (size_t i = 0; i < sites.size(); ++i)
+                    res.emplace(static_cast<IndexType>(sites[i]), bits[i] != 0);
+            });
+            return res;
+        }
+        const auto sampled = MeasureNoCollapseUpTo(*qubits.crbegin());
         for (const IndexType qubit : qubits)
         {
             const auto it = sampled.find(qubit);
@@ -916,18 +942,25 @@ class MPOSimulatorBase : public MPOSimulatorInterface
 
     double getBasisStateProbability(size_t State) const override
     {
-        const std::complex<double> tr = Trace();
-        RequireNormalizableTrace(tr);
-
-        return ClampProbability((getBasisStateMatrixElement(State, State) / tr).real());
+        std::vector<bool> bits(gammas.size());
+        for (size_t q = 0; State && q < bits.size(); ++q, State >>= 1)
+            bits[q] = (State & 1) != 0;
+        return getBasisStateProbability(bits);
     }
 
     double getBasisStateProbability(const std::vector<bool> &State) const override
     {
-        const std::complex<double> tr = Trace();
-        RequireNormalizableTrace(tr);
-
-        return ClampProbability((getBasisStateMatrixElement(State, State) / tr).real());
+        const auto tr = TraceWithScale();
+        RequireMeasurementTrace(tr.value, tr.exponent - scaleExponent);
+        const auto entry = ContractScaledChain([&](IndexType q) {
+            const int bit = static_cast<size_t>(q) < State.size() && State[q];
+            return SiteSelectMatrix(q, bit, bit);
+        });
+        const auto ratio = ScaleByPowerOfTwo(entry.value / tr.value, entry.exponent - tr.exponent);
+        if (!IsFinite(ratio) ||
+            std::max(std::abs(ratio.real()), std::abs(ratio.imag())) >= 1. / std::numeric_limits<double>::epsilon())
+            throw std::runtime_error("Cannot resolve an MPO basis probability after trace cancellation");
+        return ClampProbability(ratio.real());
     }
 
     // this is costly (it builds the full 2^N x 2^N matrix) and it's meant only
@@ -1039,6 +1072,80 @@ class MPOSimulatorBase : public MPOSimulatorInterface
     }
 
   protected:
+    // A path through either exterior is identified by its previous label
+    // and one more bit. Assign each distinct transition one new label.
+    // This gives an isometry towards the center, with no QR, SVD or cutoff.
+    IndexType BuildSharedMixture(const std::vector<std::vector<bool>> &states, const std::vector<double> &probs,
+                                 std::vector<TensorType> &sites, std::vector<LambdaType> &bonds)
+    {
+        const size_t terms = states.size();
+        if (terms > std::numeric_limits<size_t>::max() / (sites.size() + 1))
+            throw std::length_error("MPO mixture path table is too large");
+        std::vector<IndexType> paths(terms * (sites.size() + 1)), edge(2 * terms);
+        // Each frontier grows monotonically. Compare the next widths so
+        // that long runs of fixed or repeated bits cannot bias a tie. Moving
+        // the center one site changes storage by the width difference times
+        // the sum of the two outer widths. Cache the unchosen frontier.
+        size_t first = 0, last = sites.size() - 1;
+        std::vector<IndexType> prefix(terms), suffix(terms);
+        const auto extend = [&](size_t q, size_t sourceBond, IndexType width, auto &labels) {
+            const auto *source = paths.data() + terms * sourceBond;
+            std::fill_n(edge.begin(), 2 * width, IndexType{-1});
+            IndexType count = 0;
+            for (size_t k = 0; k < terms; ++k)
+            {
+                auto &id = edge[2 * source[k] + states[k][q]];
+                if (id < 0)
+                    id = count++;
+                labels[k] = id;
+            }
+            return count;
+        };
+        IndexType left = extend(first, first, 1, prefix);
+        IndexType right = extend(last, last + 1, 1, suffix);
+        while (first < last)
+        {
+            const bool forward = left < right || (left == right && first < sites.size() - last);
+            const size_t cut = forward ? ++first : last--;
+            const auto &labels = forward ? prefix : suffix;
+            std::copy_n(labels.data(), terms, paths.data() + terms * cut);
+            bonds[cut - 1] = LambdaType::Ones(forward ? left : right);
+            if (first < last)
+            {
+                if (forward)
+                    left = extend(first, first, left, prefix);
+                else
+                    right = extend(last, last + 1, right, suffix);
+            }
+        }
+
+        // Allocate every changed shape before touching the old state.
+        // Consecutive imports can reuse matching tensors without depending
+        // on the allocator to retain or remap their large buffers.
+        for (size_t q = 0; q < sites.size(); ++q)
+        {
+            const IndexType L = q ? bonds[q - 1].size() : 1, R = q + 1 < sites.size() ? bonds[q].size() : 1;
+            if (gammas[q].dimension(0) != L || gammas[q].dimension(3) != R)
+                sites[q].resize(L, 2, 2, R);
+        }
+        for (size_t q = 0; q < sites.size(); ++q)
+        {
+            auto &site = sites[q];
+            if (!site.size())
+                site = std::move(gammas[q]);
+            site.setZero();
+            const auto *ids = paths.data() + q * terms;
+            for (size_t k = 0; k < terms; ++k)
+            {
+                // Shared exterior transitions must be assigned, never
+                // accumulated. Each center entry identifies one merged mask.
+                const int bit = states[k][q];
+                site(ids[k], bit, bit, ids[terms + k]) = q == first ? probs[k] : 1.;
+            }
+        }
+        return static_cast<IndexType>(first);
+    }
+
     using SiteSliceMap = Eigen::Map<const MatrixClass, 0, Eigen::OuterStride<>>;
 
     static SiteSliceMap MapSiteSlice(const TensorType &gamma, IndexType ket, IndexType bra)
@@ -1087,22 +1194,38 @@ class MPOSimulatorBase : public MPOSimulatorInterface
         canonicalFormValid = metadata.valid;
         centerFirst = metadata.first;
         centerLast = metadata.last;
-        InvalidateSamplingCache();
+        InvalidateTraceBoundaries();
     }
 
-    void InvalidateSamplingCache()
+    void InvalidateTraceBoundaries()
     {
-        samplingRight.clear();
+        boundaries.leftEnd = 0;
+        boundaries.rightBegin = gammas.size();
+        boundaries.reuses = 0;
     }
 
-    void InvalidateCanonicalForm(IndexType first, IndexType last)
+    void InvalidateTraceRange(IndexType first, IndexType last, bool preservesTrace = false)
+    {
+        // A trace-preserving map leaves B00 + B11 invariant in exact arithmetic.
+        // Periodically refresh even certified transfers to limit accumulated roundoff.
+        if (preservesTrace)
+        {
+            if (++boundaries.reuses >= 256)
+                InvalidateTraceBoundaries();
+            return;
+        }
+        boundaries.leftEnd = std::min(boundaries.leftEnd, static_cast<size_t>(first));
+        boundaries.rightBegin = std::max(boundaries.rightBegin, static_cast<size_t>(last + 1));
+    }
+
+    void InvalidateCanonicalForm(IndexType first, IndexType last, bool preservesTrace = false)
     {
         if (canonicalFormValid)
             centerFirst = centerLast = 0;
         canonicalFormValid = false;
         centerFirst = std::min(centerFirst, first);
         centerLast = std::max(centerLast, last);
-        InvalidateSamplingCache();
+        InvalidateTraceRange(first, last, preservesTrace);
     }
 
     void InvalidateCanonicalForm()
@@ -1168,11 +1291,15 @@ class MPOSimulatorBase : public MPOSimulatorInterface
     // otherwise 0. Zero and non-finite magnitudes are left alone.
     static int OutOfRangeExponent(double magnitude)
     {
+        // frexp returns an exponent in [-64, 64] throughout this window.
+        // Ordinary operator columns and trace boundaries stay here.
+        if (magnitude >= std::ldexp(1., -scaleWindowExponent - 1) && magnitude < std::ldexp(1., scaleWindowExponent))
+            return 0;
         if (!(magnitude > 0.) || !std::isfinite(magnitude))
             return 0;
         int e = 0;
         std::frexp(magnitude, &e);
-        return (e < -scaleWindowExponent || e > scaleWindowExponent) ? e : 0;
+        return e;
     }
 
     // The largest real or imaginary component: within sqrt(2) of the largest magnitude, which
@@ -1218,10 +1345,14 @@ class MPOSimulatorBase : public MPOSimulatorInterface
         return {std::ldexp(value.real(), e), std::ldexp(value.imag(), e)};
     }
 
+    static bool IsFinite(const std::complex<double> &value)
+    {
+        return std::isfinite(value.real()) && std::isfinite(value.imag());
+    }
+
     static bool HasSafelyPositiveTrace(const std::complex<double> &trace)
     {
-        return std::isfinite(trace.real()) && std::isfinite(trace.imag()) &&
-               trace.real() > std::numeric_limits<double>::epsilon();
+        return IsFinite(trace) && trace.real() > std::numeric_limits<double>::epsilon();
     }
 
     static void RequireNormalizableTrace(const std::complex<double> &trace)
@@ -1230,25 +1361,56 @@ class MPOSimulatorBase : public MPOSimulatorInterface
             throw std::runtime_error("Cannot normalize an MPO operator whose trace is not safely positive");
     }
 
-    // Whether the trace an operator leaves can be normalized by, given the trace it was applied to. A weight
-    // within the rounding of the contractions is no branch: dividing by it scales that rounding up into an
-    // operator that is no state, and a negative one flips the sign of the operator. The test is relative, so
-    // that an operator that is not normalized keeps its outcomes of ordinary probability.
-    static bool HasResolvedWeight(const std::complex<double> &weight, const std::complex<double> &traceBefore)
+    // Keep the exponent separate until a caller actually needs an absolute
+    // value. Even an ordinary relative probability can have an absolute
+    // weight outside the range of a double.
+    struct ScaledScalar
     {
-        return std::isfinite(weight.real()) && std::isfinite(weight.imag()) &&
-               weight.real() >= std::numeric_limits<double>::min() &&
-               weight.real() > DensityRounding * std::abs(traceBefore);
+        std::complex<double> value;
+        int64_t exponent;
+
+        std::complex<double> Absolute() const
+        {
+            return ScaleByPowerOfTwo(value, exponent);
+        }
+    };
+
+    ScaledScalar TraceWithScale() const
+    {
+        // Compression can split degenerate operator-Schmidt subspaces. Keep
+        // the original normalization arithmetic in that mode: tiny rounding
+        // changes fed back into evolution can select a different truncation.
+        if (limitSize || limitEntanglement)
+            return ContractScaledChain([this](IndexType q) { return SiteTraceMatrix(q); });
+        return ContractScaledPauliChain(nullptr);
     }
 
-    static void RequireResolvedWeight(const std::complex<double> &weight, const std::complex<double> &traceBefore)
+    // Compare Re(post) > DensityRounding * |prior| without forming either
+    // absolute trace or their ratio. A large finite filter can have a
+    // squared gain beyond double range. Its exponent cancels on normalization.
+    static bool HasResolvedWeight(const ScaledScalar &weight, const ScaledScalar &traceBefore)
+    {
+        const double prior = std::abs(traceBefore.value);
+        if (!IsFinite(weight.value) || !(weight.value.real() > 0.) || !std::isfinite(prior) || !(prior > 0.))
+            return false;
+        const double cutoff = DensityRounding * prior;
+        if (weight.exponent == traceBefore.exponent)
+            return weight.value.real() > cutoff;
+        int w = 0, c = 0;
+        const double fraction = std::frexp(weight.value.real(), &w), limit = std::frexp(cutoff, &c);
+        const auto power = weight.exponent + w, bound = traceBefore.exponent + c;
+        return power > bound || (power == bound && fraction > limit);
+    }
+
+    static void RequireResolvedWeight(const ScaledScalar &weight, const ScaledScalar &traceBefore)
     {
         if (HasResolvedWeight(weight, traceBefore))
             return;
         std::ostringstream message;
         message << "Cannot normalize an MPO state: the trace after the operator is " << std::setprecision(6)
-                << weight.real() << " (it was " << traceBefore.real()
-                << " before), which is zero, negative, not finite or within rounding of zero";
+                << weight.value.real() << " * 2^" << weight.exponent << " (it was " << traceBefore.value.real()
+                << " * 2^" << traceBefore.exponent
+                << " before). The relative weight is zero, negative, non-finite or within rounding of zero";
         throw std::runtime_error(message.str());
     }
 
@@ -1276,8 +1438,14 @@ class MPOSimulatorBase : public MPOSimulatorInterface
 
     // Brings a measurement probability into [0, 1]. One that is outside by more than rounding is reported on cerr,
     // with its value and what the settings say of the cause, and the simulation goes on with the clamped value.
-    double ValidMeasurementProbability(double probability) const
+    double ValidMeasurementProbability(double probability, double &excursion) const
     {
+        if (!std::isfinite(probability))
+            throw std::runtime_error("Cannot measure an MPO with a non-finite probability");
+        if (probability < 0.)
+            excursion = std::max(excursion, -probability);
+        else if (probability > 1.)
+            excursion = std::max(excursion, probability - 1.);
         constexpr double toleranceLow = 1E-9;
         constexpr double toleranceHigh = 1E-5;
         if (probability < -toleranceLow || probability > 1. + toleranceHigh)
@@ -1286,8 +1454,7 @@ class MPOSimulatorBase : public MPOSimulatorInterface
         return ClampProbability(std::clamp(probability, 0., 1.));
     }
 
-    // Only what is already known goes into the message: the probability, the truncation settings and the bond
-    // dimensions. A truncated operator need not be positive, which is what a probability out of range shows.
+    // The current bonds cannot tell us whether an earlier cut discarded weight.
     void ReportInvalidProbability(double probability) const
     {
         std::ostringstream message;
@@ -1298,53 +1465,86 @@ class MPOSimulatorBase : public MPOSimulatorInterface
         else
             message << " (below 0 by " << -probability << "). ";
         const IndexType largest = getMaxBondDimension();
-        if (limitSize && largest >= chi)
-            message << "The largest bond is at its limit of " << chi
-                    << ": the operator is being truncated and is no longer positive; the truncation may be too "
-                       "aggressive for it.";
-        else if (limitEntanglement)
-            message << "Singular values are cut at a threshold of " << singularValueThreshold << " ("
+        message << "Largest bond " << largest;
+        if (limitSize)
+            message << ", limit " << chi;
+        if (limitEntanglement)
+            message << ", threshold " << singularValueThreshold << " ("
                     << (truncationMode == TruncationMode::RelativeToMax ? "relative to the largest"
                                                                         : "discarded weight")
-                    << ", largest bond " << largest
-                    << "): the truncated operator is no longer positive; the truncation may be too aggressive for it.";
-        else if (limitSize)
-            message
-                << "The bond limit of " << chi << " is not reached (largest bond " << largest
-                << "), so truncation is not the cause: the operator is not a normalized positive one, as after a map "
-                   "that is not trace preserving.";
-        else
-            message
-                << "No truncation is set (largest bond " << largest
-                << "): the operator is not a normalized positive one, as after a map that is not trace preserving or "
-                   "through accumulated rounding.";
+                    << ")";
+        message << ". Sampling clips this probability. Check earlier truncations, applied maps and rounding.";
         std::cerr << message.str() << std::endl;
     }
 
-    template <class Emit> void ForEachSampleUpTo(size_t sites, size_t shots, Emit emit)
+    // Decide from the number of distinct physical sites and the length
+    // of their prefix. A batch consumes the same draws as scalar calls.
+    bool UseSparseSampling(size_t requested, size_t span) const
     {
-        PrepareSampling();
+        if (samplingMode != SamplingMode::Automatic)
+            return samplingMode == SamplingMode::Sparse && requested < span;
+        // Gap transfers still visit the intervening tensors. Amortize
+        // subset indexing and packing over a substantial number of skips.
+        return requested <= span / 2 && span - requested >= 8;
+    }
+
+    // The shared tree indexes only the sites that draw a bit. Each visited
+    // prefix traces its intervening sites once, in O(sum of L*R) work with
+    // two scratch rows. No dense transfer matrix or reduced state is needed.
+    template <class Emit> void ForEachSample(size_t sites, size_t shots, const size_t *selected, Emit emit)
+    {
+        double excursion = 0.;
+        const auto physical = [&](size_t i) { return selected ? selected[i] : i; };
+        const size_t first = physical(0);
+        const auto guard = PrepareBoundaries(first, first + 1);
+        MatrixClass current, gapStep;
         using SiteMap = Eigen::Map<const MatrixClass, 0, Eigen::OuterStride<>>;
-        const auto branches = [&](size_t site, const MatrixClass &left, MatrixClass &zero, MatrixClass &one) {
+        const auto branches = [&](size_t i, const MatrixClass &left, MatrixClass &zero, MatrixClass &one) {
+            const size_t site = physical(i);
+            const MatrixClass *row = &left;
+            if (selected)
+            {
+                if (!i)
+                    row = &boundaries.prefix[first].value;
+                else
+                {
+                    // The common scales of this prefix and the cached suffix
+                    // cancel in the conditional ratio for the two outcomes.
+                    int64_t exponent = 0;
+                    for (size_t q = selected[i - 1] + 1; q < site; ++q)
+                    {
+                        // The prefix is a single contiguous row. Expose its
+                        // unit stride so Eigen can vectorize the contraction.
+                        const Eigen::Map<const Eigen::RowVectorXcd> prefix(row->data(), row->size());
+                        ContractPauliSite(gammas[q], 'I', prefix, gapStep);
+                        RescaleIfOutOfRange(gapStep, exponent);
+                        current.swap(gapStep);
+                        row = &current;
+                    }
+                }
+            }
             const auto &g = gammas[site];
             const IndexType L = g.dimension(0), R = g.dimension(3);
-            zero.noalias() = left * SiteMap(g.data(), L, R, Eigen::OuterStride<>(4 * L));
-            one.noalias() = left * SiteMap(g.data() + 3 * L, L, R, Eigen::OuterStride<>(4 * L));
-            const auto weight0 = (zero * samplingRight[site + 1])(0, 0);
-            const auto weight1 = (one * samplingRight[site + 1])(0, 0);
+            zero.noalias() = *row * SiteMap(g.data(), L, R, Eigen::OuterStride<>(4 * L));
+            one.noalias() = *row * SiteMap(g.data() + 3 * L, L, R, Eigen::OuterStride<>(4 * L));
+            const auto &right = boundaries.suffix[site + 1].value;
+            const auto weight0 = (zero * right)(0, 0);
+            const auto weight1 = (one * right)(0, 0);
             const auto total = weight0 + weight1;
             if (!std::isfinite(total.real()) || !std::isfinite(total.imag()) || std::abs(total) == 0.)
                 throw std::runtime_error("Cannot sample an MPO with zero or non-finite conditional weight");
             const double probability = (weight0 / total).real();
             if (!std::isfinite(probability))
                 throw std::runtime_error("Cannot sample an MPO with a non-finite probability");
-            return ValidMeasurementProbability(probability);
+            return ValidMeasurementProbability(probability, excursion);
         };
         ForEachTensorSample<MatrixClass>(
-            sites, shots, [&](size_t site) { return size_t(gammas[site].dimension(3)); }, branches,
-            [](size_t, bool, double, const MatrixClass &, MatrixClass &next) { RescaleSamplingEnvironment(next); },
-            rng, [&](auto &engine) { return uniformZeroOne(engine); },
+            sites, shots, [&](size_t i) { return size_t(gammas[physical(i)].dimension(3)); }, branches,
+            [](size_t, bool, double, const MatrixClass &, MatrixClass &next) { RescaleSamplingEnvironment(next); }, rng,
+            [&](auto &engine) { return uniformZeroOne(engine); },
             [](double sample, double prob0) { return !(sample < prob0); }, emit);
+        if (shots && sites)
+            lastSamplingExcursion = excursion;
     }
 
     // samples qubits [0, limit] one after the other, each conditioned on the previous outcomes,
@@ -1356,37 +1556,12 @@ class MPOSimulatorBase : public MPOSimulatorInterface
         if (gammas.empty())
             return result;
         limit = std::clamp<IndexType>(limit, 0, static_cast<IndexType>(gammas.size()) - 1);
-        ForEachSampleUpTo(static_cast<size_t>(limit) + 1, 1, [&](const auto &bits) {
+        ForEachSample(static_cast<size_t>(limit) + 1, 1, nullptr, [&](const auto &bits) {
             result.reserve(bits.size());
             for (size_t q = 0; q < bits.size(); ++q)
                 result.emplace(static_cast<IndexType>(q), bits[q] != 0);
         });
         return result;
-    }
-
-    void PrepareSampling()
-    {
-        const auto n = static_cast<IndexType>(gammas.size());
-        // Reuse traced suffixes until the tensor representation changes. Rescale locally:
-        // their common scale cancels in each conditional probability, avoiding small
-        // joint probabilities and repeated whole-chain contractions.
-        using SiteMap = Eigen::Map<const MatrixClass, 0, Eigen::OuterStride<>>;
-        if (samplingRight.empty())
-        {
-            std::vector<MatrixClass> right(static_cast<size_t>(n) + 1);
-            right[n] = MatrixClass::Ones(1, 1);
-            for (IndexType q = n - 1; q >= 0; --q)
-            {
-                const auto &g = gammas[q];
-                const IndexType L = g.dimension(0), R = g.dimension(3);
-                const SiteMap zero(g.data(), L, R, Eigen::OuterStride<>(4 * L));
-                const SiteMap one(g.data() + 3 * L, L, R, Eigen::OuterStride<>(4 * L));
-                right[q].noalias() = zero * right[q + 1];
-                right[q].noalias() += one * right[q + 1];
-                RescaleSamplingEnvironment(right[q]);
-            }
-            samplingRight.swap(right);
-        }
     }
 
     static void RescaleSamplingEnvironment(MatrixClass &environment)
@@ -1458,13 +1633,133 @@ class MPOSimulatorBase : public MPOSimulatorInterface
         int64_t exponent = 0;
     };
 
+    // An entry at cut i excludes the site on the other side of the cut.
+    // Store only tensor factors here. The global exponent is applied on read.
+    struct TraceBoundaries
+    {
+        std::mutex mutex;
+        std::vector<ScaledObservableEnvironment> prefix, suffix;
+        size_t leftEnd = 0, rightBegin = 0, reuses = 0;
+
+        // Copies of a simulator start cold and never share mutable storage.
+        TraceBoundaries() = default;
+
+        TraceBoundaries(const TraceBoundaries &)
+        {
+        }
+
+        TraceBoundaries &operator=(const TraceBoundaries &)
+        {
+            prefix.clear();
+            suffix.clear();
+            leftEnd = rightBegin = reuses = 0;
+            return *this;
+        }
+    };
+
+    // Keep the lock until the last use of the cached rows, including sampling.
+    // State mutations and access to the RNG still require an exclusive caller.
+    [[nodiscard]] std::unique_lock<std::mutex> PrepareBoundaries(size_t left, size_t right) const
+    {
+        const size_t n = gammas.size();
+        auto &cache = boundaries;
+        std::unique_lock<std::mutex> guard(cache.mutex);
+        if (cache.prefix.size() != n + 1)
+        {
+            std::vector<ScaledObservableEnvironment> prefix(n + 1), suffix(n + 1);
+            prefix[0].value = suffix[n].value = MatrixClass::Ones(1, 1);
+            cache.prefix.swap(prefix);
+            cache.suffix.swap(suffix);
+            cache.leftEnd = 0;
+            cache.rightBegin = n;
+        }
+        while (cache.leftEnd < left)
+        {
+            const size_t q = cache.leftEnd;
+            auto &out = cache.prefix[q + 1];
+            ContractPauliSite(q, 'I', cache.prefix[q].value, out.value);
+            out.exponent = cache.prefix[q].exponent;
+            RescaleIfOutOfRange(out.value, out.exponent);
+            ++cache.leftEnd;
+        }
+        while (cache.rightBegin > right)
+        {
+            const size_t q = cache.rightBegin - 1;
+            const auto &in = cache.suffix[q + 1];
+            auto &out = cache.suffix[q];
+            out.value.noalias() = MapSiteSlice(gammas[q], 0, 0) * in.value;
+            out.value.noalias() += MapSiteSlice(gammas[q], 1, 1) * in.value;
+            out.exponent = in.exponent;
+            RescaleIfOutOfRange(out.value, out.exponent);
+            --cache.rightBegin;
+        }
+        return guard;
+    }
+
+    // The global binary scale cancels from probabilities. Keep the legacy
+    // absolute safeguard for small, unfactored inputs (e.g. imported tensors).
+    void RequireMeasurementTrace(std::complex<double> total, int64_t exponent) const
+    {
+        // A factored attenuation may be ignored. A positive scale can
+        // compensate tiny prefixes left by earlier joint projections.
+        if (!exponent && scaleExponent <= 0)
+            return RequireNormalizableTrace(total);
+        if (IsFinite(total) && total.real() > 0.)
+        {
+            int e = 0;
+            const double fraction = std::frexp(total.real(), &e);
+            e += ClampExponent(exponent) + std::max(0, ClampExponent(scaleExponent));
+            constexpr int floor = 2 - std::numeric_limits<double>::digits; // epsilon = 0.5 * 2^floor
+            if (e > floor || (e == floor && fraction > .5))
+                return;
+        }
+        throw std::runtime_error("Cannot measure an MPO whose trace is not safely positive");
+    }
+
+    static std::complex<double> MeasurementTotal(const std::array<std::complex<double>, 2> &weights)
+    {
+        const auto total = weights[0] + weights[1];
+        // A large scale must not turn a cancellation residual into a probability.
+        const double reach = std::max(std::abs(weights[0].real()), std::abs(weights[0].imag()));
+        if (!IsFinite(total) ||
+            std::max(std::abs(total.real()), std::abs(total.imag())) <= std::numeric_limits<double>::epsilon() * reach)
+            throw std::runtime_error("Cannot measure an MPO with unresolved conditional weight");
+        return total;
+    }
+
+    // Return the common environment exponent separately. The overall
+    // scaleExponent cancels from both ratios and post-measurement states.
+    std::array<std::complex<double>, 2> LocalWeights(IndexType q, int64_t &exponent) const
+    {
+        const auto guard = PrepareBoundaries(q, q + 1);
+        const auto &left = boundaries.prefix[q], &right = boundaries.suffix[q + 1];
+        exponent = left.exponent + right.exponent;
+        std::array<std::complex<double>, 2> weights;
+        for (int b = 0; b < 2; ++b)
+            weights[b] = (left.value * MapSiteSlice(gammas[q], b, b) * right.value)(0, 0);
+        return weights;
+    }
+
+    ScaledScalar LocalTrace(IndexType q, const TensorType &gamma, int64_t extraExponent = 0) const
+    {
+        const auto guard = PrepareBoundaries(q, q + 1);
+        const auto &left = boundaries.prefix[q], &right = boundaries.suffix[q + 1];
+        MatrixClass row;
+        ContractPauliSite(gamma, 'I', left.value, row);
+        const auto weight = (row.array() * right.value.transpose().array()).sum();
+        const int e = OutOfRangeExponent(std::max(std::abs(weight.real()), std::abs(weight.imag())));
+        return {e ? ScaleByPowerOfTwo(weight, -e) : weight,
+                scaleExponent + extraExponent + left.exponent + right.exponent + e};
+    }
+
     // Tr(rho P) uses P(bra, ket); in particular Y selects i*(B01-B10).
     void ContractPauliSite(IndexType q, char p, const MatrixClass &left, MatrixClass &next) const
     {
         ContractPauliSite(gammas[q], p, left, next);
     }
 
-    static void ContractPauliSite(const TensorType &gamma, char p, const MatrixClass &left, MatrixClass &next)
+    template <class Row>
+    static void ContractPauliSite(const TensorType &gamma, char p, const Row &left, MatrixClass &next)
     {
         const IndexType L = gamma.dimension(0), R = gamma.dimension(3);
         const int first = p == 'I' || p == 'Z' ? 0 : p == 'Y' ? 2 : 1;
@@ -1486,6 +1781,11 @@ class MPOSimulatorBase : public MPOSimulatorInterface
 
     std::complex<double> ContractPauliChain(const std::string *pauli) const
     {
+        return ContractScaledPauliChain(pauli).Absolute();
+    }
+
+    ScaledScalar ContractScaledPauliChain(const std::string *pauli) const
+    {
         MatrixClass left = MatrixClass::Ones(1, 1), next;
         int64_t exponent = scaleExponent;
         for (size_t q = 0; q < gammas.size(); ++q)
@@ -1494,16 +1794,21 @@ class MPOSimulatorBase : public MPOSimulatorInterface
             RescaleIfOutOfRange(next, exponent);
             left.swap(next);
         }
-        return ScaleByPowerOfTwo(left(0, 0), exponent);
+        return {left(0, 0), exponent};
     }
 
     // contracts the whole chain, picking at each site a (leftBond x rightBond) matrix
     // supplied by 'siteMatrix' (the lambdas are already included in the B tensors)
     template <typename SiteMatrixFunc> std::complex<double> ContractChain(SiteMatrixFunc siteMatrix) const
     {
+        return ContractScaledChain(siteMatrix).Absolute();
+    }
+
+    template <typename SiteMatrixFunc> ScaledScalar ContractScaledChain(SiteMatrixFunc siteMatrix) const
+    {
         const size_t n = gammas.size();
         if (n == 0)
-            return 0.;
+            return {};
 
         MatrixClass res = siteMatrix(0);
         int64_t exponent = scaleExponent;
@@ -1516,7 +1821,7 @@ class MPOSimulatorBase : public MPOSimulatorInterface
             RescaleIfOutOfRange(res, exponent);
         }
 
-        return ScaleByPowerOfTwo(res(0, 0), exponent);
+        return {res(0, 0), exponent};
     }
 
     void RestoreTraceIfSafe()
@@ -1542,7 +1847,7 @@ class MPOSimulatorBase : public MPOSimulatorInterface
 
     void ScaleSite(IndexType q, std::complex<double> factor)
     {
-        InvalidateSamplingCache();
+        InvalidateTraceRange(q, q);
         if (canonicalFormValid && q == 0 && std::isfinite(std::abs(factor)) && std::abs(factor) > 0.)
         {
             for (auto &lambda : lambdas)
@@ -1689,6 +1994,8 @@ class MPOSimulatorBase : public MPOSimulatorInterface
     // (that is a separate, unrelated choice made to keep Tr(rho) stable - see the class
     // comment above and DecomposeAndSetGammas in MPOSimulatorImpl.h).
     TruncationMode truncationMode = TruncationMode::DiscardedWeight;
+    SamplingMode samplingMode = SamplingMode::Automatic;
+    double lastSamplingExcursion = 0.;
     KrausCompletenessCheck krausCompletenessCheck = KrausCompletenessCheck::Ignore;
     // if false, the SVDs and the matrix products are done single threaded, see SetMultithreading
     bool enableMultithreading = true;
@@ -1697,7 +2004,7 @@ class MPOSimulatorBase : public MPOSimulatorInterface
     // Public snapshots are untrusted; private SaveState snapshots retain this metadata.
     bool canonicalFormValid = true;
     IndexType centerFirst = 0, centerLast = 0;
-    std::vector<MatrixClass> samplingRight;
+    mutable TraceBoundaries boundaries;
 
     BondDimensionSummary<IndexType> bondDimensions;
     std::vector<LambdaType> lambdas;
@@ -1707,9 +2014,6 @@ class MPOSimulatorBase : public MPOSimulatorInterface
 
     std::mt19937_64 rng;
     std::uniform_real_distribution<double> uniformZeroOne{0, 1};
-
-    const Operators::ZeroProjection<MatrixClass> zeroProjection;
-    const Operators::OneProjection<MatrixClass> oneProjection;
 
     // What the contractions of a normalized chain carry of rounding, relative to its trace, with a margin:
     // populations that should be zero were measured up to 2e-15 and the trace itself off by up to 3e-14. A

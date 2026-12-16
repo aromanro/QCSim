@@ -39,6 +39,9 @@ class MPSSimulatorBaseState : public MPSSimulatorStateInterface
     MPSSimulatorInterface::IndexType canonicalBond = 0;
     bool schmidtValuesDiscarded = false;
     double weakBranchThreshold = 0.;
+    // Persistent trajectories can carry noncanonical tensors. Rebuild their
+    // environments lazily after restore, without storing the dense matrices.
+    bool persistentGauge = false;
 };
 
 // this is separated from the actual simulator to reduce the class complexity
@@ -231,6 +234,18 @@ class MPSSimulatorBase : public MPSSimulatorInterface
     TruncationMode getTruncationMode() const override
     {
         return truncationMode;
+    }
+
+    // Keep every positive singular value returned by the solver before applying
+    // explicit limits. This can also keep roundoff on otherwise rank-deficient bonds.
+    void setKeepNonzeroSingularValues(bool enable)
+    {
+        keepNonzeroSingularValues = enable;
+    }
+
+    bool getKeepNonzeroSingularValues() const
+    {
+        return keepNonzeroSingularValues;
     }
 
     void SetMultithreading(bool enable = true) override
@@ -679,6 +694,7 @@ class MPSSimulatorBase : public MPSSimulatorInterface
     // change: bond-dimension growth under setLimitEntanglement now differs from what every
     // earlier version of this simulator produced unless RelativeToMax is requested explicitly.
     TruncationMode truncationMode = TruncationMode::DiscardedWeight;
+    bool keepNonzeroSingularValues = false;
 
     // if false, the SVDs (and the matrix products) are done single threaded, see SetMultithreading
     bool enableMultithreading = true;

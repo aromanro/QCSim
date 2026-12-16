@@ -1,10 +1,14 @@
 #pragma once
 
 #include "MPOSimulatorImpl.h"
+#include "TensorFactors.h"
+#include "TensorRouting.h"
 
 #include <algorithm>
 #include <functional>
+#include <iterator>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
@@ -165,6 +169,44 @@ class MPOSimulator : public MPOSimulatorInterface,
         return impl.getTruncationMode();
     }
 
+    void setCutObserver(TensorCutObserver observer)
+    {
+        impl.setCutObserver(std::move(observer));
+    }
+
+    // 0 preserves the original right-first split, 1 starts at the left bond,
+    // 2 at the right bond, 3 selects the sweep retaining more operator weight.
+    bool setThreeQubitCutOrder(int order)
+    {
+        return impl.setThreeQubitCutOrder(order);
+    }
+
+    int getThreeQubitCutOrder() const
+    {
+        return impl.getThreeQubitCutOrder();
+    }
+
+    void setOptimizeThreeQubitCuts(bool enable)
+    {
+        impl.setOptimizeThreeQubitCuts(enable);
+    }
+
+    bool getOptimizeThreeQubitCuts() const
+    {
+        return impl.getOptimizeThreeQubitCuts();
+    }
+
+    // Opt in before evolution to retain weak computed directions. Explicit compression limits still apply.
+    void setKeepNonzeroSingularValues(bool enable)
+    {
+        impl.setKeepNonzeroSingularValues(enable);
+    }
+
+    bool getKeepNonzeroSingularValues() const
+    {
+        return impl.getKeepNonzeroSingularValues();
+    }
+
     void SetMultithreading(bool enable = true) override
     {
         impl.SetMultithreading(enable);
@@ -285,6 +327,16 @@ class MPOSimulator : public MPOSimulatorInterface,
     void ApplyStructuredGate(const Gates::StructuredGate &gate)
     {
         gate.Validate(impl.getNrQubits());
+        if (gate.kind == Gates::StructuredGate::Kind::Controlled && gate.Arity() <= 3 &&
+            InactiveControl(gate, [this](size_t q) {
+                const int slice = impl.ProjectedSlice(impl.gammas[qubitsMap[q]]);
+                return slice < 0 ? -1 : slice / 3;
+            }))
+        {
+            if (bondDimensionCallback || bondDimensionSummaryCallback)
+                NotifyBondDimensions();
+            return;
+        }
         if (gate.kind == Gates::StructuredGate::Kind::Controlled && gate.Arity() > 3)
         {
             MatrixClass u(2, 2);
@@ -306,9 +358,7 @@ class MPOSimulator : public MPOSimulatorInterface,
         {
             // A wide diagonal or multiplexed table is applied where its qubits are, as the
             // chain operator of the table: no routing.
-            impl.ApplyChainOperator(
-                MPOSimulatorImpl::WideTableOperator(gate, [this](size_t qubit) { return qubitsMap[qubit]; }),
-                MPOSimulatorImpl::WideTableIsUnitary(gate));
+            impl.ApplyWideTable(gate, [this](size_t qubit) { return qubitsMap[qubit]; });
             if (bondDimensionCallback || bondDimensionSummaryCallback)
                 NotifyBondDimensions();
             return;
@@ -328,6 +378,12 @@ class MPOSimulator : public MPOSimulatorInterface,
 
     void ApplyGate(const GateClass &gate, IndexType qubit, IndexType controllingQubit1 = 0) override
     {
+        if (gate.getQubitsNumber() == 1)
+        {
+            ValidateLogicalQubit(qubit);
+            impl.ApplyGate(gate, qubitsMap[qubit]);
+            return;
+        }
         ApplyOperator(gate, qubit, controllingQubit1);
     }
 
@@ -338,6 +394,13 @@ class MPOSimulator : public MPOSimulatorInterface,
         {
             ThreeSite::Validate(gate.getRawOperatorMatrix(), static_cast<IndexType>(impl.getNrQubits()), qubit,
                                 controllingQubit1, controllingQubit2);
+            if (TryFactoredOperator(gate, qubit, controllingQubit1, false, controllingQubit2) ||
+                TryRestrictedGate(gate.getRawOperatorMatrix(), qubit, controllingQubit1, controllingQubit2) ||
+                (!meetingPositionCallback && !bondDimensionCallback && !bondDimensionSummaryCallback &&
+                 impl.TryCorrelatedPhase(gate.getRawOperatorMatrix(), {qubitsMap[qubit], qubitsMap[controllingQubit1],
+                                                                       qubitsMap[controllingQubit2]})) ||
+                TryTripleTrain(gate.getRawOperatorMatrix(), qubit, controllingQubit1, controllingQubit2))
+                return;
             BringThreeQubitsTogether(qubit, controllingQubit1, controllingQubit2);
             impl.ApplyGate(gate, qubitsMap[qubit], qubitsMap[controllingQubit1], qubitsMap[controllingQubit2]);
             if (bondDimensionCallback || bondDimensionSummaryCallback)
@@ -349,8 +412,11 @@ class MPOSimulator : public MPOSimulatorInterface,
 
     void ApplyGates(const std::vector<Gates::AppliedGate<MatrixClass>> &gates) override
     {
-        for (const auto &gate : gates)
-            ApplyGate(gate);
+        for (size_t i = 0; i < gates.size(); ++i)
+            detail::ApplyBatchGate(gates, i, qubitsMap,
+                                   pairRoutingMode == 2 && useOptimalMeetingPosition && !meetingPositionCallback &&
+                                       !bondDimensionCallback && !bondDimensionSummaryCallback,
+                                   nextPairA, nextPairB, [this](const auto &gate) { ApplyGate(gate); });
     }
 
     void ApplyOperator(const Gates::AppliedGate<MatrixClass> &op) override
@@ -425,6 +491,8 @@ class MPOSimulator : public MPOSimulatorInterface,
         const auto &matrix = op.getRawOperatorMatrix();
         ThreeSite::Validate(matrix, static_cast<IndexType>(impl.getNrQubits()), qubit, controllingQubit1,
                             controllingQubit2);
+        if (TryFactoredOperator(op, qubit, controllingQubit1, true, controllingQubit2))
+            return;
         const IndexType first =
             std::min({qubitsMap[qubit], qubitsMap[controllingQubit1], qubitsMap[controllingQubit2]});
         const IndexType last = std::max({qubitsMap[qubit], qubitsMap[controllingQubit1], qubitsMap[controllingQubit2]});
@@ -478,17 +546,25 @@ class MPOSimulator : public MPOSimulatorInterface,
             throw std::invalid_argument("A superoperator must be a finite 4x4 or 16x16 matrix");
         ValidateOperatorQubits(qubitsNumber, qubit, controllingQubit1);
 
-        IndexType qubit1 = qubitsMap[qubit];
-        IndexType qubit2 = qubitsNumber > 1 ? qubitsMap[controllingQubit1] : qubit1;
-        if (qubitsNumber > 1 && std::abs(qubit1 - qubit2) > 1)
+        bool swap = false;
+        if (MPOSimulatorImpl::IsScalarPermutation(superoperator, swap, qubitsNumber == 2))
         {
-            BringQubitsTogether(qubit, controllingQubit1);
-            qubit1 = qubitsMap[qubit];
-            qubit2 = qubitsMap[controllingQubit1];
-            assert(std::abs(qubit1 - qubit2) == 1);
+            impl.ApplyScalarFactor({superoperator(0, 0), 0}, qubitsMap[qubit]);
+            if (swap)
+                ExchangeQubitPositions(qubit, controllingQubit1);
         }
-
-        impl.ApplySuperoperator(superoperator, qubit1, qubit2);
+        else if (qubitsNumber != 2 || !TryLocalMap(superoperator, qubit, controllingQubit1))
+        {
+            const bool balance = MPOSimulatorImpl::NeedsMapScaling(superoperator);
+            const auto apply = [&]() {
+                const auto [first, second] = RouteOperatorQubits(qubit, controllingQubit1, qubitsNumber);
+                impl.ApplyValidatedSuperoperator(superoperator, first, second, balance);
+            };
+            if (balance && qubitsNumber == 2 && std::abs(qubitsMap[qubit] - qubitsMap[controllingQubit1]) > 1)
+                WithRoutingRollback(apply);
+            else
+                apply();
+        }
         if ((bondDimensionCallback || bondDimensionSummaryCallback) && qubitsNumber > 1)
             NotifyBondDimensions();
     }
@@ -524,19 +600,44 @@ class MPOSimulator : public MPOSimulatorInterface,
         return res;
     }
 
+    // Automatic uses the same physical-subset rule for scalar and batched
+    // noncollapsing measurements. Pin a mode to fix the draw order.
+    bool setSamplingMode(SamplingMode mode)
+    {
+        return impl.setSamplingMode(mode);
+    }
+
+    SamplingMode getSamplingMode() const
+    {
+        return impl.getSamplingMode();
+    }
+
+    double getLastSamplingExcursion() const
+    {
+        return impl.getLastSamplingExcursion();
+    }
+
+    // True forces one draw per distinct requested physical site, false
+    // restores the historical dense stream through the last requested site.
+    void setSparseSampling(bool enable)
+    {
+        impl.setSparseSampling(enable);
+    }
+
+    bool getSparseSampling() const
+    {
+        return impl.getSparseSampling();
+    }
+
     // Joint noncollapsing shots. Bit i represents logical qubits[i], including repeated indices.
     std::unordered_map<size_t, size_t> SampleCounts(const std::vector<size_t> &qubits, size_t shots)
     {
-        return TensorSampleCounts<size_t>(qubitsMap, qubits, shots, [&](size_t sites, const auto &emit) {
-            impl.ForEachSampleUpTo(sites, shots, emit);
-        });
+        return SampleCountsImpl<size_t>(qubits, shots);
     }
 
     std::unordered_map<std::vector<bool>, size_t> SampleCountsMany(const std::vector<size_t> &qubits, size_t shots)
     {
-        return TensorSampleCounts<std::vector<bool>>(qubitsMap, qubits, shots, [&](size_t sites, const auto &emit) {
-            impl.ForEachSampleUpTo(sites, shots, emit);
-        });
+        return SampleCountsImpl<std::vector<bool>>(qubits, shots);
     }
 
     std::unordered_map<IndexType, bool> MeasureNoCollapse() override
@@ -673,18 +774,18 @@ class MPOSimulator : public MPOSimulatorInterface,
 
     double getBasisStateProbability(size_t State) const override
     {
-        const std::complex<double> tr = Trace();
-        impl.RequireNormalizableTrace(tr);
-
-        return ClampProbability((getBasisStateMatrixElement(State, State) / tr).real());
+        std::vector<bool> physical(getNrQubits());
+        for (size_t q = 0; State && q < physical.size(); ++q, State >>= 1)
+            physical[qubitsMap[q]] = (State & 1) != 0;
+        return impl.getBasisStateProbability(physical);
     }
 
     double getBasisStateProbability(const std::vector<bool> &State) const override
     {
-        const std::complex<double> tr = Trace();
-        impl.RequireNormalizableTrace(tr);
-
-        return ClampProbability((getBasisStateMatrixElement(State, State) / tr).real());
+        std::vector<bool> physical(getNrQubits());
+        for (size_t q = 0; q < State.size(); ++q)
+            physical[qubitsMap.at(q)] = State[q];
+        return impl.getBasisStateProbability(physical);
     }
 
     std::complex<double> Trace() const override
@@ -752,8 +853,7 @@ class MPOSimulator : public MPOSimulatorInterface,
             const auto aligned = CopyWithQubitsMap(identity);
             return aligned->impl.HilbertSchmidtOverlap(*physical);
         }
-        // An external implementation may expose only the public dense interface.
-        return getDensityMatrix().conjugate().cwiseProduct(other.getDensityMatrix()).sum();
+        throw std::invalid_argument("MPO overlap requires compatible tensor chains");
     }
 
     double FidelityWithStatevector(const VectorClass &psi) const override
@@ -924,6 +1024,10 @@ class MPOSimulator : public MPOSimulatorInterface,
         sim->impl.chi = impl.chi;
         sim->impl.singularValueThreshold = impl.singularValueThreshold;
         sim->impl.truncationMode = impl.truncationMode;
+        sim->impl.setKeepNonzeroSingularValues(impl.getKeepNonzeroSingularValues());
+        sim->impl.setThreeQubitCutOrder(impl.getThreeQubitCutOrder());
+        sim->impl.cutObserver = impl.cutObserver;
+        sim->impl.setSamplingMode(impl.getSamplingMode());
         sim->impl.krausCompletenessCheck = impl.krausCompletenessCheck;
         sim->impl.restoreTraceAfterTruncation = impl.restoreTraceAfterTruncation;
         sim->impl.hermitizeAfterTruncation = impl.hermitizeAfterTruncation;
@@ -935,6 +1039,9 @@ class MPOSimulator : public MPOSimulatorInterface,
         sim->savedCanonicalMetadata = savedCanonicalMetadata;
 
         sim->useOptimalMeetingPosition = useOptimalMeetingPosition;
+        sim->pairRoutingMode = pairRoutingMode;
+        sim->nextPairA = nextPairA;
+        sim->nextPairB = nextPairB;
         sim->meetingPositionCallback = meetingPositionCallback;
         sim->bondDimensionCallback = bondDimensionCallback;
         sim->bondDimensionSummaryCallback = bondDimensionSummaryCallback;
@@ -956,6 +1063,16 @@ class MPOSimulator : public MPOSimulatorInterface,
             sim->savedState = stateClone;
         }
 
+        return sim;
+    }
+
+    // Continue the measurement stream from its current position. Clone()
+    // and state-only checkpoints retain their existing seed semantics.
+    std::unique_ptr<MPOSimulator> CloneWithRandomState() const
+    {
+        auto sim = Clone();
+        sim->impl.rng = impl.rng;
+        sim->impl.uniformZeroOne = impl.uniformZeroOne;
         return sim;
     }
 
@@ -984,6 +1101,46 @@ class MPOSimulator : public MPOSimulatorInterface,
         useOptimalMeetingPosition = enable;
     }
 
+    // Choose the smallest intervening bond when the cost model is off.
+    // An explicit meeting-position callback still has priority.
+    void SetUseBondCostRouting(bool enable)
+    {
+        pairRoutingMode = enable ? 1 : 0;
+    }
+
+    bool GetUseBondCostRouting() const
+    {
+        return pairRoutingMode != 0;
+    }
+
+    // 0 chooses the minimum bond, 1 estimates cost, and 2 prefers
+    // routes whose SWAPs and gate are guaranteed to fit the cap.
+    bool SetPairRoutingMode(int mode)
+    {
+        if (mode < 0 || mode > 2)
+            return false;
+        pairRoutingMode = mode;
+        return true;
+    }
+
+    // In mode 2, supply the next pair before a pair or automatic triple.
+    // (-1,-1) clears the hint. ApplyGates can infer a missing hint from
+    // the batch when no routing or bond observer callbacks are installed.
+    bool SetPairRoutingLookahead(IndexType a, IndexType b)
+    {
+        if ((a != -1 || b != -1) &&
+            (a < 0 || b < 0 || a == b || size_t(a) >= qubitsMap.size() || size_t(b) >= qubitsMap.size()))
+            return false;
+        nextPairA = a;
+        nextPairB = b;
+        return true;
+    }
+
+    int GetPairRoutingMode() const
+    {
+        return pairRoutingMode;
+    }
+
     // Set a callback for external lookahead-based meeting position.
     // When set, this takes priority over both the heuristic and the
     // local optimizer. Pass nullptr to clear.
@@ -1003,6 +1160,39 @@ class MPOSimulator : public MPOSimulatorInterface,
     }
 
   private:
+    template <class Key>
+    std::unordered_map<Key, size_t> SampleCountsImpl(const std::vector<size_t> &qubits, size_t shots)
+    {
+        // TensorSampleCounts validates the logical indices before invoking the
+        // callback and packs in caller order, including repeated positions.
+        return TensorSampleCounts<Key>(qubitsMap, qubits, shots, [&](size_t sites, const auto &emit) {
+            std::vector<size_t> selected;
+            // Strictly increasing logical indices are already distinct.
+            // Dense requests can then bypass the physical sort entirely.
+            if (impl.UseSparseSampling(1, sites) &&
+                (impl.UseSparseSampling(qubits.size(), sites) ||
+                 std::adjacent_find(qubits.begin(), qubits.end(), std::greater_equal<size_t>()) != qubits.end()))
+            {
+                selected.reserve(qubits.size());
+                for (size_t q : qubits)
+                    selected.push_back(static_cast<size_t>(qubitsMap[q]));
+                std::sort(selected.begin(), selected.end());
+                selected.erase(std::unique(selected.begin(), selected.end()), selected.end());
+                if (!impl.UseSparseSampling(selected.size(), sites))
+                    selected.clear();
+            }
+            const bool sparse = !selected.empty();
+            std::vector<unsigned char> expanded(sparse ? sites : 0);
+            impl.ForEachSample(sparse ? selected.size() : sites, shots, sparse ? selected.data() : nullptr,
+                               [&](const auto &bits) {
+                                   if (sparse)
+                                       for (size_t i = 0; i < selected.size(); ++i)
+                                           expanded[selected[i]] = bits[i];
+                                   emit(sparse ? expanded : bits);
+                               });
+        });
+    }
+
     std::complex<double> OverlapWithPhysicalChain(const MPOSimulatorInterface &physical) const override
     {
         return HilbertSchmidtOverlap(physical);
@@ -1019,6 +1209,8 @@ class MPOSimulator : public MPOSimulatorInterface,
         aligned->impl.scaleExponent = impl.scaleExponent;
         aligned->impl.RestoreCanonicalMetadata(impl.GetCanonicalMetadata());
         aligned->impl.enableMultithreading = impl.enableMultithreading;
+        aligned->impl.setKeepNonzeroSingularValues(impl.getKeepNonzeroSingularValues());
+        aligned->impl.setThreeQubitCutOrder(impl.getThreeQubitCutOrder());
         aligned->qubitsMap = qubitsMap;
         aligned->qubitsMapInv = qubitsMapInv;
         if (std::all_of(impl.lambdas.begin(), impl.lambdas.end(),
@@ -1068,9 +1260,12 @@ class MPOSimulator : public MPOSimulatorInterface,
         auto originalInverse = qubitsMapInv;
         const auto originalMetadata = impl.GetCanonicalMetadata();
         const int64_t originalExponent = impl.scaleExponent;
-        MPOSimulatorImpl::ScopedFlag notificationGuard(suppressBondNotifications);
+        std::optional<detail::RoutedCuts> cuts;
+        if (impl.cutObserver)
+            cuts.emplace(impl.cutObserver);
         try
         {
+            MPOSimulatorImpl::ScopedFlag notificationGuard(suppressBondNotifications);
             operation();
         }
         catch (...)
@@ -1083,6 +1278,8 @@ class MPOSimulator : public MPOSimulatorInterface,
             impl.RestoreCanonicalMetadata(originalMetadata);
             throw;
         }
+        if (cuts)
+            cuts->Commit();
     }
 
     static size_t ValidateOperatorMatrix(const MatrixClass &op)
@@ -1153,19 +1350,286 @@ class MPOSimulator : public MPOSimulatorInterface,
         return {qubit1, qubit2};
     }
 
+    // Both density indices must select one basis value. A small
+    // population or coherence on the other bit still matters.
+    bool TryRestrictedGate(const MatrixClass &matrix, IndexType first, IndexType second, IndexType third = 0)
+    {
+        const IndexType sites[] = {first, second, third};
+        MatrixClass reduced;
+        int active[2];
+        const int count = RestrictedGate(
+            matrix,
+            [&](int j) {
+                const int slice = impl.ProjectedSlice(impl.gammas[qubitsMap[sites[j]]]);
+                return slice < 0 ? -1 : slice / 3;
+            },
+            active, reduced);
+        if (count < 0)
+            return false;
+        if (count == 2)
+            ApplyGate(Gates::TwoQubitsGate<MatrixClass>(reduced), sites[active[0]], sites[active[1]]);
+        else
+        {
+            if (count == 1)
+                MPOSimulator::ApplyGate(Gates::SingleQubitGate<MatrixClass>(reduced), sites[active[0]]);
+            if (bondDimensionCallback || bondDimensionSummaryCallback)
+                NotifyBondDimensions();
+        }
+        return true;
+    }
+
+    // The operator-space index is ket + 4 * bra. Both bits of the same
+    // wire must be spectators, including on coherences.
+    bool TryLocalMap(const MatrixClass &map, IndexType first, IndexType second)
+    {
+        MatrixClass intermediate, local;
+        for (int bit = 0; bit < 2; ++bit)
+            if (detail::DropSpectator(map, bit + 2, &intermediate) && detail::DropSpectator(intermediate, bit, &local))
+            {
+                impl.ApplyValidatedSuperoperator(local, qubitsMap[bit ? first : second], 0,
+                                                 MPOSimulatorImpl::NeedsMapScaling(local));
+                return true;
+            }
+        // A joint filter can suppress a large column before it contributes.
+        // Keep extreme scales together until joint support is known.
+        if (!detail::FactorPairMap(map, intermediate, local))
+            return TryCorrelatedPaulis(map, qubitsMap[first], qubitsMap[second]);
+        if (MPOSimulatorImpl::NeedsMapScaling(intermediate) || MPOSimulatorImpl::NeedsMapScaling(local))
+            return false;
+        impl.WithStateRollback([&] {
+            impl.ApplyValidatedSuperoperator(intermediate, qubitsMap[first], 0, false);
+            impl.ApplyValidatedSuperoperator(local, qubitsMap[second], 0, false);
+        });
+        return true;
+    }
+
+    bool PreferTwoPaths(IndexType a, IndexType b) const
+    {
+        const auto [first, last] = std::minmax(a, b);
+        if (last == first + 1 || !impl.limitSize || impl.limitEntanglement || meetingPositionCallback)
+            return false;
+        IndexType peak = 1;
+        for (IndexType q = first; q < last; ++q)
+            peak = std::max(peak, impl.lambdas[q].size());
+        // A routing swap can multiply a neighboring bond by four. Use
+        // the direct sum only when it fits and that bound does not.
+        return peak <= impl.chi / 2 && peak > impl.chi / 4;
+    }
+
+    // Two Pauli products can share a single label across the interval.
+    // Distinct flips use a classical branch. Equal flips use the first
+    // site's diagonal/off-diagonal index to avoid cancellation.
+    bool TryCorrelatedPaulis(const MatrixClass &map, IndexType a, IndexType b)
+    {
+        if (!PreferTwoPaths(a, b))
+            return false;
+        const auto [first, last] = std::minmax(a, b);
+        int flip[2], phase[2], count = 0;
+        double weight[2];
+        for (int mask = 0; mask < 4; ++mask)
+        {
+            const int row = 5 * mask;
+            const double p = map(row, 0).real();
+            if (!p)
+                continue;
+            if (count == 2 || p < 0x1p-32 || p > 1. + 32 * std::numeric_limits<double>::epsilon())
+                return false;
+            weight[count] = p;
+            flip[count] = mask;
+            phase[count++] = int(map(row ^ 1, 1).real() < 0.) + 2 * int(map(row ^ 2, 2).real() < 0.);
+        }
+        const bool sharedFlip = count == 1;
+        if (sharedFlip)
+        {
+            // After a common sign on the high wire the coefficients are
+            // [sum, difference, difference, sum]. The two probabilities
+            // are nonnegative iff |difference| <= sum.
+            const int row = 5 * flip[0];
+            weight[1] = map(row ^ 1, 1).real();
+            if (!(std::abs(weight[1]) < weight[0]))
+                return false;
+            flip[1] = flip[0];
+            phase[0] = phase[1] = map(row ^ 3, 3).real() < 0. ? 2 : 0;
+        }
+        else if (count != 2)
+            return false;
+        if (std::abs((sharedFlip ? weight[0] : weight[0] + weight[1]) - 1.) >
+            32 * std::numeric_limits<double>::epsilon())
+            return false;
+        for (int col = 0; col < 16; ++col)
+            for (int row = 0; row < 16; ++row)
+            {
+                double expected = 0.;
+                for (int k = 0; k < (sharedFlip ? 1 : 2); ++k)
+                    if ((row ^ col) == 5 * flip[k])
+                    {
+                        const int bits = (col ^ (col >> 2)) & 3;
+                        const int odd = bits & phase[k];
+                        const double value = weight[sharedFlip ? int(bits == 1 || bits == 2) : k];
+                        expected = odd == 1 || odd == 2 ? -value : value;
+                    }
+                if (map(row, col) != expected)
+                    return false;
+            }
+
+        std::vector<TensorType> sites;
+        std::vector<LambdaType> bonds;
+        sites.reserve(last - first + 1);
+        bonds.reserve(last - first);
+        for (IndexType q = first; q <= last; ++q)
+        {
+            const auto &src = impl.gammas[q];
+            const IndexType L = src.dimension(0), R = src.dimension(3);
+            auto &dst = sites.emplace_back(q == first ? L : 2 * L, 2, 2, q == last ? R : 2 * R);
+            dst.setZero();
+            if (q < last)
+                bonds.push_back(LambdaType::Ones(2 * R));
+            const int mask = q == a ? 1 : q == b ? 2 : 0;
+            for (int k = 0; k < 2; ++k)
+            {
+                const int x = (flip[k] & mask) != 0;
+                for (int ket = 0; ket < 2; ++ket)
+                    for (int bra = 0; bra < 2; ++bra)
+                    {
+                        const double sign = ket != bra && (phase[k] & mask) ? -1. : 1.;
+                        double scale = sign;
+                        if (sharedFlip && q == first && k != int(ket != bra))
+                            continue;
+                        if (sharedFlip && q == last)
+                            scale *= weight[k ^ int(ket != bra)];
+                        else if (!sharedFlip && q == first)
+                            scale *= weight[k];
+                        for (IndexType r = 0; r < R; ++r)
+                            for (IndexType l = 0; l < L; ++l)
+                                dst(l + (q == first ? 0 : k * L), ket ^ x, bra ^ x, r + (q == last ? 0 : k * R)) =
+                                    scale * src(l, ket, bra, r);
+                    }
+            }
+        }
+        for (IndexType q = first; q <= last; ++q)
+        {
+            impl.gammas[q] = std::move(sites[q - first]);
+            if (q < last)
+            {
+                impl.lambdas[q] = std::move(bonds[q - first]);
+                impl.bondDimensions.Update(q, impl.lambdas[q].size());
+            }
+        }
+        impl.InvalidateCanonicalForm(first, last);
+        return true;
+    }
+
+    // Only logical operations may bypass a physical cut. Internal routing
+    // swaps still run through the physical simulator.
+    bool TryFactoredOperator(const GateClass &op, IndexType first, IndexType second, bool normalize,
+                             IndexType third = 0)
+    {
+        const auto &matrix = op.getRawOperatorMatrix();
+        const int n = matrix.rows() == 4 ? 2 : 3;
+        if (n == 2)
+            ValidateOperatorQubits(2, first, second);
+        const IndexType sites[] = {first, second, third};
+        int source[3];
+        bool swap = false;
+        // A permutation fixing the first two wires of a triple is the identity.
+        const bool fixed = matrix(1, 1) == matrix(0, 0) && matrix(2, 2) == matrix(0, 0);
+        if ((n == 2 || fixed) && MPOSimulatorImpl::IsScalarPermutation(matrix, swap, n == 2))
+        {
+            impl.ApplyScalarChannel(matrix(0, 0), qubitsMap[first], normalize);
+            if (swap)
+                ExchangeQubitPositions(first, second);
+        }
+        else if (n == 3 && !fixed && detail::ClassifyWirePermutation(matrix, source))
+        {
+            // Validate the postselection before changing either map.
+            impl.ApplyScalarChannel(matrix(0, 0), qubitsMap[first], normalize);
+            const IndexType old[] = {qubitsMap[first], qubitsMap[second], qubitsMap[third]};
+            for (int i = 0; i < n; ++i)
+            {
+                qubitsMap[sites[i]] = old[source[i]];
+                qubitsMapInv[old[source[i]]] = sites[i];
+            }
+        }
+        else
+        {
+            MatrixClass reduced;
+            for (int bit = 0; bit < n; ++bit)
+                if (detail::DropSpectator(matrix, bit, &reduced))
+                {
+                    const IndexType a = sites[bit == 0 ? 1 : 0];
+                    if (n == 3)
+                    {
+                        const IndexType b = sites[bit == 2 ? 1 : 2];
+                        const Gates::TwoQubitsGate<MatrixClass> pair(reduced);
+                        if (normalize)
+                            ApplyOperatorAndNormalize(pair, a, b);
+                        else
+                            ApplyOperator(pair, a, b);
+                        // The reduced pair already notified its observers.
+                        return true;
+                    }
+                    if (normalize)
+                        impl.ApplySingleQubitOperatorAndNormalize(reduced, qubitsMap[a]);
+                    else
+                        impl.ApplyValidatedOperator(reduced, 1, qubitsMap[a], 0);
+                    if (bondDimensionCallback || bondDimensionSummaryCallback)
+                        NotifyBondDimensions();
+                    return true;
+                }
+
+            MatrixClass local[3];
+            double gain;
+            if (!detail::ScaledLocalProduct(matrix, local, gain))
+                return false;
+            const auto apply = [&] {
+                // Keep the common squared gain outside the local unitaries.
+                // Postselection must also include it in the rollback scope.
+                if (gain != 1.)
+                    impl.ApplyScalarChannel(gain, qubitsMap[first]);
+                for (int i = 0; i < n; ++i)
+                {
+                    const IndexType q = qubitsMap[sites[i]];
+                    if (normalize && i + 1 == n)
+                        impl.ApplySingleQubitOperatorAndNormalize(local[i], q);
+                    else
+                        impl.ApplyValidatedOperator(local[i], 1, q, 0);
+                }
+            };
+            if (normalize)
+                impl.WithStateRollback(apply);
+            else
+                apply();
+        }
+        // Named raw SWAPs historically only exchange labels.
+        if ((bondDimensionCallback || bondDimensionSummaryCallback) && (normalize || !op.isSwapGate()))
+            NotifyBondDimensions();
+        return true;
+    }
+
     void ApplyValidatedOperator(const GateClass &op, IndexType qubit, IndexType controllingQubit1, size_t qubitsNumber)
     {
-        // SWAP rho SWAP^dagger only exchanges where the two logical qubits live, so it is applied to the map:
-        // no routing, no tensor update, no truncation and no bond dimension change to report
-        if (qubitsNumber == 2 && op.isSwapGate())
+        if (qubitsNumber == 2 && TryFactoredOperator(op, qubit, controllingQubit1, false))
+            return;
+
+        if (qubitsNumber == 2 && useOptimalMeetingPosition && !meetingPositionCallback && !bondDimensionCallback &&
+            !bondDimensionSummaryCallback)
         {
             ValidateOperatorQubits(qubitsNumber, qubit, controllingQubit1);
-            ExchangeQubitPositions(qubit, controllingQubit1);
-            return;
+            const auto target = qubitsMap[qubit], control = qubitsMap[controllingQubit1];
+            if (std::abs(target - control) > 1 && op.isUnitary() &&
+                TryRestrictedGate(op.getRawOperatorMatrix(), qubit, controllingQubit1))
+                return;
         }
 
-        const auto [qubit1, qubit2] = RouteOperatorQubits(qubit, controllingQubit1, qubitsNumber);
-        impl.ApplyOperator(op, qubit1, qubit2);
+        const auto apply = [&] {
+            const auto [qubit1, qubit2] = RouteOperatorQubits(qubit, controllingQubit1, qubitsNumber);
+            impl.ApplyOperator(op, qubit1, qubit2);
+        };
+        if (qubitsNumber == 2 && std::abs(qubitsMap[qubit] - qubitsMap[controllingQubit1]) > 1 &&
+            MPOSimulatorImpl::NeedsLocalScaling(op.getRawOperatorMatrix()))
+            WithRoutingRollback(apply);
+        else
+            apply();
         if ((bondDimensionCallback || bondDimensionSummaryCallback) && qubitsNumber > 1)
             NotifyBondDimensions();
     }
@@ -1173,6 +1637,8 @@ class MPOSimulator : public MPOSimulatorInterface,
     void ApplyValidatedOperatorAndNormalize(const GateClass &op, IndexType qubit, IndexType controllingQubit1,
                                             size_t qubitsNumber)
     {
+        if (qubitsNumber == 2 && TryFactoredOperator(op, qubit, controllingQubit1, true))
+            return;
         ValidateOperatorQubits(qubitsNumber, qubit, controllingQubit1);
         if (qubitsNumber > 1 && std::abs(qubitsMap[qubit] - qubitsMap[controllingQubit1]) > 1)
             WithRoutingRollback([&]() {
@@ -1196,34 +1662,167 @@ class MPOSimulator : public MPOSimulatorInterface,
 
         // Validate every matrix and every relevant target before routing performs swaps.
         const size_t qubitsNumber = ValidateOperatorMatrix(KrausOperatorMatrix(ops.front()));
-        for (const auto &op : ops)
-            if (ValidateOperatorMatrix(KrausOperatorMatrix(op)) != qubitsNumber)
+        for (auto it = std::next(ops.begin()); it != ops.end(); ++it)
+            if (ValidateOperatorMatrix(KrausOperatorMatrix(*it)) != qubitsNumber)
                 throw std::invalid_argument("All Kraus operators need to have the same number of qubits");
         ValidateOperatorQubits(qubitsNumber, qubit, controllingQubit1);
 
-        // Strict rejection must precede all routing SWAPs, which may compress the state.
-        if (impl.getKrausCompletenessCheck() == KrausCompletenessCheck::Strict)
-            impl.CheckKrausCompleteness(ops);
-        std::vector<MatrixClass> mappedOps;
-        mappedOps.reserve(ops.size());
-        for (const auto &op : ops)
-            mappedOps.push_back(KrausOperatorMatrix(op));
-
-        IndexType qubit1 = qubitsMap[qubit];
-        IndexType qubit2 = qubitsNumber > 1 ? qubitsMap[controllingQubit1] : qubit1;
-
-        if (qubitsNumber > 1 && std::abs(qubit1 - qubit2) > 1)
+        // Check before changing either the tensors or the logical map.
+        impl.CheckKrausCompleteness(ops);
+        bool swap = false;
+        if (impl.TryScalarChannel(ops, qubitsMap[qubit], swap, qubitsNumber == 2))
         {
-            BringQubitsTogether(qubit, controllingQubit1);
-
-            qubit1 = qubitsMap[qubit];
-            qubit2 = qubitsMap[controllingQubit1];
-            assert(std::abs(qubit1 - qubit2) == 1);
+            if (swap)
+                ExchangeQubitPositions(qubit, controllingQubit1);
+            if (qubitsNumber == 2 && (bondDimensionCallback || bondDimensionSummaryCallback))
+                NotifyBondDimensions();
+            return;
         }
-
-        impl.ApplyKrausOperators(mappedOps, qubit1, qubit2);
-        if ((bondDimensionCallback || bondDimensionSummaryCallback) && qubitsNumber > 1)
+        if (qubitsNumber == 1)
+        {
+            impl.ApplySingleQubitChannel(ops, qubitsMap[qubit]);
+            return;
+        }
+        if (ops.size() == 1 && TryFactoredOperator(Gates::TwoQubitsGate<MatrixClass>(KrausOperatorMatrix(ops.front())),
+                                                   qubit, controllingQubit1, false))
+            return;
+        if ((ops.size() == 1 || !TryLocalChannel(ops, qubit, controllingQubit1)) &&
+            !TryProductChannel(ops, qubit, controllingQubit1))
+        {
+            const bool balance = MPOSimulatorImpl::NeedsChannelScaling<2>(ops);
+            if (balance || ops.size() == 1 || !TrySummedChannel(ops, qubit, controllingQubit1))
+            {
+                const auto apply = [&] {
+                    const auto [first, second] = RouteOperatorQubits(qubit, controllingQubit1, 2);
+                    impl.ApplyTwoQubitChannel(ops, first, second, balance);
+                };
+                if (balance && std::abs(qubitsMap[qubit] - qubitsMap[controllingQubit1]) > 1)
+                    WithRoutingRollback(apply);
+                else
+                    apply();
+            }
+        }
+        if (bondDimensionCallback || bondDimensionSummaryCallback)
             NotifyBondDimensions();
+    }
+
+    // For a product of local channels, the Choi ranks multiply. With
+    // fewer than four Kraus operators at least one local rank must be
+    // one. Every member must then share that factor. Test just the
+    // first occupied output and one minor on each wire to reject
+    // common correlated errors without assembling a 16 by 16 map.
+    static bool MayShareFactor(const MatrixClass &a, const MatrixClass &b)
+    {
+        int i = 0, j = 0;
+        while (i < 4 && a(i, 0) == 0.)
+            ++i;
+        while (j < 4 && b(j, 0) == 0.)
+            ++j;
+        if (i == 4 || j == 4)
+            return true;
+        for (int bit : {1, 2})
+            if (!((i ^ j) & bit))
+            {
+                const auto x = a(i, 0) * b(j ^ bit, bit), y = b(j, 0) * a(i ^ bit, bit);
+                constexpr double tolerance = 64. * std::numeric_limits<double>::epsilon();
+                if (std::norm(x - y) <= tolerance * tolerance * std::max(std::norm(x), std::norm(y)))
+                    return true;
+            }
+        return false;
+    }
+
+    // Independent local channels can have nonproportional Kraus members.
+    // Test the whole physical map, with ket bits below bra bits, before
+    // any swap can truncate a bond that the actual channel leaves alone.
+    template <class OperatorsContainer>
+    EIGEN_DONT_INLINE bool TrySummedChannel(const OperatorsContainer &ops, IndexType first, IndexType second)
+    {
+        if (ops.size() < 4 &&
+            !MayShareFactor(KrausOperatorMatrix(ops.front()), KrausOperatorMatrix(*std::next(ops.begin()))) &&
+            !PreferTwoPaths(qubitsMap[first], qubitsMap[second]))
+            return false;
+        MatrixClass map = MatrixClass::Zero(16, 16);
+        for (const auto &op : ops)
+        {
+            const auto &k = KrausOperatorMatrix(op);
+            for (int j = 0; j < 16; ++j)
+            {
+                const auto bra = std::conj(k.data()[j]);
+                if (bra == 0.)
+                    continue;
+                for (int i = 0; i < 16; ++i)
+                {
+                    const auto ket = k.data()[i];
+                    const auto product = ket * bra;
+                    if (product == 0. && ket != 0.)
+                        return false;
+                    map((i & 3) + 4 * (j & 3), (i >> 2) + 4 * (j >> 2)) += product;
+                }
+            }
+        }
+        return TryLocalMap(map, first, second);
+    }
+
+    // A common product may be applied once with the sum of squared gains.
+    // Different products can create correlations and require a real channel.
+    template <class OperatorsContainer>
+    bool TryProductChannel(const OperatorsContainer &ops, IndexType first, IndexType second)
+    {
+        // Most channels have distinct members. Reject an independent
+        // pair before allocating factors or normalizing the first one.
+        if (ops.size() > 1 &&
+            detail::IndependentPair(KrausOperatorMatrix(ops.front()), KrausOperatorMatrix(*std::next(ops.begin()))))
+            return false;
+        MatrixClass reference, factors[3];
+        std::vector<MatrixClass> scalars;
+        for (const auto &op : ops)
+        {
+            const auto &matrix = KrausOperatorMatrix(op);
+            std::complex<double> coefficient;
+            if (!reference.size())
+            {
+                double gain;
+                if (!detail::NormalizePair(matrix, gain, reference))
+                    return false;
+                if (!gain)
+                    continue;
+                if (!detail::ExactLocalProduct(reference, factors))
+                    return false;
+                coefficient = gain;
+            }
+            else if (!detail::ProportionalPair(matrix, reference, coefficient))
+                return false;
+            scalars.emplace_back(coefficient * MatrixClass::Identity(2, 2));
+        }
+        bool swap = false;
+        if (scalars.empty() || !impl.TryScalarChannel(scalars, qubitsMap[first], swap, false))
+            return false;
+        impl.ApplyValidatedOperator(factors[0], 1, qubitsMap[first], 0);
+        impl.ApplyValidatedOperator(factors[1], 1, qubitsMap[second], 0);
+        return true;
+    }
+
+    template <class OperatorsContainer>
+    bool TryLocalChannel(const OperatorsContainer &ops, IndexType first, IndexType second)
+    {
+        // Different members may act on different sites. Only a spectator
+        // common to the entire family is removable from a Kraus sum.
+        for (int bit = 0; bit < 2; ++bit)
+        {
+            if (!detail::DropSpectator(KrausOperatorMatrix(ops.front()), bit, nullptr))
+                continue;
+            std::vector<MatrixClass> local;
+            local.reserve(ops.size());
+            const auto reduce = [&](const auto &op) {
+                return detail::DropSpectator(KrausOperatorMatrix(op), bit, &local.emplace_back());
+            };
+            if (std::all_of(ops.begin(), ops.end(), reduce))
+            {
+                impl.ApplySingleQubitChannel(local, qubitsMap[bit ? first : second]);
+                return true;
+            }
+        }
+        return false;
     }
 
     static const MatrixClass &KrausOperatorMatrix(const Gates::AppliedGate<MatrixClass> &op)
@@ -1388,6 +1987,36 @@ class MPOSimulator : public MPOSimulatorInterface,
             SwapQubits(logical1, logical2);
     }
 
+    bool TryTripleTrain(const MatrixClass &matrix, IndexType a, IndexType b, IndexType c)
+    {
+        if (pairRoutingMode != 2 || !useOptimalMeetingPosition || getThreeQubitCutOrder() || meetingPositionCallback ||
+            bondDimensionCallback || bondDimensionSummaryCallback || size_t(nextPairA) >= qubitsMap.size() ||
+            size_t(nextPairB) >= qubitsMap.size() || (impl.limitEntanglement && impl.singularValueThreshold > 0.))
+            return false;
+        const std::array<IndexType, 3> sites{qubitsMap[a], qubitsMap[b], qubitsMap[c]};
+        const auto bond = [&](IndexType i) -> double {
+            return i < 0 || i + 1 >= static_cast<IndexType>(qubitsMap.size()) ? 1. : double(impl.getBondDimension(i));
+        };
+        const double cap = impl.limitSize ? double(impl.chi) : std::numeric_limits<double>::infinity();
+        // The ket and bra labels can quadruple each bond. Keep the CPU
+        // train on narrow entangled intervals whose expanded cuts fit.
+        // Product swaps and splits on already wide bonds cost less routed.
+        double peak = 1.;
+        const auto bounds = std::minmax_element(sites.begin(), sites.end());
+        for (IndexType i = *bounds.first; i < *bounds.second; ++i)
+            peak = std::max(peak, bond(i));
+        if (peak == 1. || peak > 4. || 4. * peak > cap)
+            return false;
+        if (detail::EstimateTriplePlacement(bond, sites, qubitsMap[nextPairA], qubitsMap[nextPairB], 4, cap, true) !=
+            detail::TriplePlacement::Preserve)
+            return false;
+        ChainOperator train;
+        if (!ThreeSite::IsUnitary(matrix) || !MakeTripleTrain(matrix, sites, train))
+            return false;
+        impl.ApplyChainOperator(train, true);
+        return true;
+    }
+
     // Keep the median physical site fixed and route the outer two beside it.
     void BringThreeQubitsTogether(IndexType q1, IndexType q2, IndexType q3)
     {
@@ -1549,86 +2178,26 @@ class MPOSimulator : public MPOSimulatorInterface,
         const IndexType span = realq2 - realq1;
         if (span <= 1)
             return realq1;
-
-        const IndexType nrQubits = static_cast<IndexType>(qubitsMap.size());
-        constexpr IndexType kMaxStackSpan = 128;
-        std::array<double, kMaxStackSpan + 2> bondsStack{};
-        std::array<double, kMaxStackSpan> prefixCutStack{};
-        std::array<double, kMaxStackSpan> suffixCutStack{};
-        std::vector<double> heapBuf;
-
-        double *bonds = bondsStack.data();
-        double *prefixCut = prefixCutStack.data();
-        double *suffixCut = suffixCutStack.data();
-        if (span > kMaxStackSpan)
+        if (!pairRoutingMode)
         {
-            heapBuf.resize(static_cast<size_t>(span) * 3 + 2, 0.0);
-            bonds = heapBuf.data();
-            prefixCut = bonds + span + 2;
-            suffixCut = prefixCut + span;
+            IndexType best = realq1;
+            for (IndexType i = realq1 + 1; i < realq2; ++i)
+                if (impl.getBondDimension(i) < impl.getBondDimension(best))
+                    best = i;
+            return best;
         }
 
-        // bonds[k] stores the bond dimension at bond index (realq1 - 1 + k)
-        bonds[0] = (realq1 > 0) ? static_cast<double>(impl.getBondDimension(realq1 - 1)) : 1.0;
-        for (IndexType i = 0; i < span; ++i)
-            bonds[i + 1] = static_cast<double>(impl.getBondDimension(realq1 + i));
-        bonds[span + 1] = (realq2 < nrQubits - 1) ? static_cast<double>(impl.getBondDimension(realq2)) : 1.0;
-
-        const double E1 = std::max(bonds[0], bonds[1]);
-        const double E2 = std::max(bonds[span], bonds[span + 1]);
-
-        prefixCut[0] = 0.0;
-        for (IndexType i = 0; i < span - 1; ++i)
-        {
-            const double bDim = bonds[i + 1];
-            double dmg = 0.0;
-            if (E1 > bDim)
-            {
-                const double inflated = std::min(E1, 4.0 * bDim);
-                dmg = inflated * inflated * inflated - bDim * bDim * bDim;
-            }
-            prefixCut[i + 1] = prefixCut[i] + dmg;
-        }
-
-        suffixCut[span - 1] = 0.0;
-        for (IndexType i = span - 1; i > 0; --i)
-        {
-            const double bDim = bonds[i + 1];
-            double dmg = 0.0;
-            if (E2 > bDim)
-            {
-                const double inflated = std::min(E2, 4.0 * bDim);
-                dmg = inflated * inflated * inflated - bDim * bDim * bDim;
-            }
-            suffixCut[i - 1] = suffixCut[i] + dmg;
-        }
-
-        const double c1 = bonds[0] * bonds[1];
-        const double c2 = bonds[span] * bonds[span + 1];
-
-        IndexType bestPos = realq1;
-        double bestScore = std::numeric_limits<double>::infinity();
-
-        for (IndexType i = 0; i < span; ++i)
-        {
-            const double bLeft = bonds[i];
-            const double bMid = bonds[i + 1];
-            const double bRight = bonds[i + 2];
-            const double localBond3 = bMid * bMid * bMid;
-            const double cutDamage = 0.5 * (prefixCut[i] + suffixCut[i]);
-            const double outerContext = 0.05 * (bLeft * bMid * bRight);
-            const double tieBreak =
-                (c2 > c1) ? (1e-6 * static_cast<double>(span - 1 - i)) : (1e-6 * static_cast<double>(i));
-            const double score = localBond3 + cutDamage + outerContext + tieBreak;
-
-            if (score < bestScore)
-            {
-                bestScore = score;
-                bestPos = realq1 + i;
-            }
-        }
-
-        return bestPos;
+        const auto bond = [&](IndexType i) -> double {
+            return i < 0 || i + 1 >= static_cast<IndexType>(qubitsMap.size()) ? 1. : double(impl.getBondDimension(i));
+        };
+        const bool hint = pairRoutingMode == 2 && size_t(nextPairA) < qubitsMap.size() &&
+                          size_t(nextPairB) < qubitsMap.size() && !detail::CheapRoutingSite(impl.gammas[realq1 + 1]) &&
+                          !detail::CheapRoutingSite(impl.gammas[realq2 - 1]);
+        return detail::EstimateMeetingPosition(
+            bond, realq1, realq2, 4,
+            pairRoutingMode == 2 && impl.limitSize ? double(impl.chi) : std::numeric_limits<double>::infinity(),
+            hint ? qubitsMap[nextPairA] : IndexType(-1), hint ? qubitsMap[nextPairB] : IndexType(-1),
+            [&](IndexType i) { return detail::ProductRoutingSite(impl.gammas[i], 4); });
     }
 
     MPOSimulatorImpl impl;
@@ -1637,6 +2206,8 @@ class MPOSimulator : public MPOSimulatorInterface,
     QC::Gates::SwapGate<MatrixClass> swapGate;
 
     bool useOptimalMeetingPosition = true;
+    int pairRoutingMode = 0;
+    IndexType nextPairA = -1, nextPairB = -1;
 
     MeetingPositionCallback meetingPositionCallback;
     BondDimensionCallback bondDimensionCallback;

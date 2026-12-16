@@ -38,12 +38,13 @@ namespace TensorNetworks
 // so the gate tensor is contracted with the ket legs and its adjoint (the
 // conjugate gate tensor) is contracted with the bra legs.
 //
-// Compression caveat: without user-requested compression this is an MPO
-// representation of the density matrix that is exact to numerical precision.
-// Only the singular values beyond the SVD's numerical rank (below diagSize * epsilon * sigma_max,
-// not distinguishable from zero in double precision) are dropped. When bond dimension or
-// singular-value truncation is enabled, the simulator becomes an approximate
-// operator-space MPO simulator.
+// The default SVD rank policy drops values below diagSize * epsilon * sigma_max
+// except for directions resolved after balancing weak rows and columns.
+// Even without user compression, a later filter can amplify that loss. To keep
+// all positive computed singular values up to the known rank bound, call
+// setKeepNonzeroSingularValues(true) on the concrete simulator before evolution.
+// This can retain roundoff and grow the bonds. Explicit compression limits are
+// applied after rank selection in both modes.
 // The compressed operator is not guaranteed to remain a physical density matrix:
 // trace may drift, Hermiticity may be approximate and positivity is not preserved
 // by ordinary MPO SVD truncation.
@@ -80,6 +81,16 @@ class MPOSimulatorInterface
     {
         RelativeToMax,
         DiscardedWeight
+    };
+
+    // Noncollapsing subset sampling on the concrete simulator. Dense draws
+    // through the last requested physical site, Sparse traces over gaps.
+    // Automatic picks one of these from the distinct physical sites.
+    enum class SamplingMode
+    {
+        Automatic,
+        Dense,
+        Sparse
     };
 
     // Whether ApplyKrausOperators checks Σ_i K_i^dagger K_i = I.
@@ -132,12 +143,12 @@ class MPOSimulatorInterface
     // different threads, to avoid having too many threads. It affects only this simulator (see RunSingleThreaded).
     virtual void SetMultithreading(bool enable = true) = 0;
     virtual bool GetMultithreading() const = 0;
-    // Applies the configured bond cap and/or singular-value threshold to the existing state.
+    // Applies the configured bond cap and/or positive singular-value threshold to the existing state.
+    // With a zero threshold and all bonds within the cap, leaves the tensors unchanged.
     virtual void Trim() = 0;
     // Restores the canonical form (right orthonormal B tensors, operator Schmidt values on the bonds)
-    // by a non-truncating QR sweep followed by two-site SVDs. Does not apply setLimitBondDimension or
-    // setLimitEntanglement; those remain the job of two-qubit gates and Trim. Only the singular values
-    // beyond the SVD's numerical rank (not distinguishable from zero in double precision) are dropped.
+    // by QR followed by single-site SVDs. Keeps positive singular values up to the current bond
+    // dimension, bypassing the numerical rank threshold and user limits. Use Trim for compression.
     virtual void ReCanonicalize() = 0;
 
     virtual bool setKrausCompletenessCheck(KrausCompletenessCheck mode) = 0;
@@ -187,10 +198,9 @@ class MPOSimulatorInterface
     // MPOSimulator/MPOSimulatorImpl). Applies rho -> A rho A^dagger.
     // If A is not unitary the trace is generally not preserved; the normalized variants
     // condition on the operation succeeding by dividing the resulting state by its trace.
-    // They throw, and leave the state as it was, when that trace is zero, negative, not
-    // finite, or below 1e-12 of the trace before the operator: such a weight is the rounding
-    // of the contractions, not a branch. The comparison is relative, so an operator that is
-    // not normalized keeps its branches of ordinary probability.
+    // They throw and leave the state unchanged for invalid traces or when the real part
+    // of the resulting trace is at most 1e-12 times the magnitude of the prior trace.
+    // Scaled arithmetic allows finite filters whose squared gain exceeds double range.
     virtual void ApplyOperator(const Gates::AppliedGate<MatrixClass> &op) = 0;
     virtual void ApplyOperator(const GateClass &op, IndexType qubit, IndexType controllingQubit1 = 0) = 0;
 
@@ -289,10 +299,10 @@ class MPOSimulatorInterface
         ApplyKrausOperators({E0, E1}, qubit);
     }
 
-    // Measures and collapses. The probabilities are relative to the trace, so an operator that is
-    // not normalized is measured like the state it is a multiple of (its trace has to be safely
-    // positive, as for the reads). An outcome whose probability is below 1e-12 is never taken:
-    // that is the rounding of the contractions, and the collapse would normalize it into the state.
+    // Probabilities are relative to a safely positive trace. A separately stored positive
+    // scale cancels even if the absolute trace overflows or underflows. Collapse suppresses
+    // conditional outcomes below 1e-12. A subset uses one draw per requested site in physical
+    // order and one joint projection. Failed conditionals leave the state and RNG unchanged.
     virtual bool MeasureQubit(IndexType qubit) = 0;
     virtual std::unordered_map<IndexType, bool> MeasureQubits(const std::set<IndexType> &qubits) = 0;
     virtual double GetProbability(IndexType qubit, bool zeroVal = true) const = 0;
@@ -304,7 +314,9 @@ class MPOSimulatorInterface
     // exponentially small probabilities of complete outcomes do not bias subsequent bits.
     virtual std::unordered_map<IndexType, bool> MeasureNoCollapse() = 0;
 
-    // samples only the given subset of qubits without collapsing the state.
+    // Reports only the given subset without collapse. The concrete simulator
+    // chooses automatically by default. Call setSparseSampling(false) for the
+    // historical dense draw sequence, true for one draw per requested site.
     virtual std::unordered_map<IndexType, bool> MeasureNoCollapse(const std::set<IndexType> &qubits) = 0;
 
     // moves the given qubits at the beginning of the chain (helps with sampling a subset of qubits faster).
@@ -339,6 +351,8 @@ class MPOSimulatorInterface
     // Hilbert-Schmidt overlap Tr(rho_1^dagger rho_2) / (conj(Tr rho_1) Tr rho_2).
     // Logical qubit ordering is respected; different mappings may require routing a copy.
     // Exact reordering can increase bond dimensions; no user compression is applied to queries.
+    // Built-in simulators throw std::invalid_argument for unsupported operands.
+    // They never request a full density matrix to compute the overlap.
     virtual std::complex<double> HilbertSchmidtOverlap(const MPOSimulatorInterface &other) const = 0;
 
     // Fidelity <psi|rho|psi> / Tr(rho) with a pure statevector psi
@@ -362,10 +376,10 @@ class MPOSimulatorInterface
     friend class MPOSimulatorBase;
 
     // Double dispatch lets a mapping-aware decorator align against a physical chain.
-    // External implementations retain a dense fallback without recursive delegation.
-    virtual std::complex<double> OverlapWithPhysicalChain(const MPOSimulatorInterface &physical) const
+    // External implementations must explicitly support this contraction.
+    virtual std::complex<double> OverlapWithPhysicalChain(const MPOSimulatorInterface &) const
     {
-        return getDensityMatrix().conjugate().cwiseProduct(physical.getDensityMatrix()).sum();
+        throw std::invalid_argument("MPO overlap requires compatible tensor chains");
     }
 
     static size_t CheckedStatevectorDimension(size_t qubits)

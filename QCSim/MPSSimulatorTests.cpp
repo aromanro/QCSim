@@ -1601,6 +1601,138 @@ bool CanonicalFormTestMPS()
 {
     std::cout << "\nMPS simulator canonical form test (after gates, measurements and ReCanonicalize)" << std::endl;
 
+    // Both circuits leave nearly empty Schmidt sectors on the incoming
+    // bond. An ordinary physical unitary can then spoil a row isometry
+    // even while its dense state agrees with the reference to roundoff.
+    for (bool positive : {false, true})
+        for (int n : {6, 9})
+        {
+            using namespace QC::Gates;
+            QC::TensorNetworks::MPSSimulatorImpl chain(n);
+            chain.setKeepNonzeroSingularValues(positive);
+            int cuts = 0, pairs = 0;
+            chain.setCutObserver([&](const auto &) { ++cuts; });
+            Eigen::VectorXcd expected = chain.getRegisterStorage();
+            const auto apply = [&](const auto &gate, int a, int b = -1) {
+                const auto &matrix = gate.getRawOperatorMatrix();
+                AppliedGate<> op(matrix);
+                op.setQubit1(a);
+                std::vector<int> sites{a};
+                if (b >= 0)
+                {
+                    op.setQubit2(b);
+                    sites.push_back(b);
+                    ++pairs;
+                }
+                chain.ApplyGate(op);
+                expected = QC::MPSThreeSiteAudit::ApplyDense(expected, matrix, sites);
+            };
+            if (n == 6)
+            {
+                apply(RxGate<>(M_PI / 3), 2);
+                apply(SquareRootNOTGate<>(), 1);
+                apply(ControlledHadamardGate<>(), 3, 2);
+                apply(SquareRootNOTDagGate<>(), 5);
+                apply(ControlledRxGate<>(M_PI / 5), 0, 1);
+                apply(ControlledHadamardGate<>(), 3, 2);
+                apply(DecrementGate<>(), 3, 4);
+                apply(HyGate<>(), 5);
+                apply(ControlledRyGate<>(M_PI / 3), 5, 4);
+                apply(ControlledRzGate<>(M_PI / 7), 4, 3);
+                apply(ControlledYGate<>(), 1, 2);
+                apply(ControlledZGate<>(), 1, 2);
+                apply(SwapGate<>(), 2, 3);
+            }
+            else
+            {
+                apply(SquareRootNOTDagGate<>(), 4);
+                apply(RxGate<>(M_PI / 3), 5);
+                apply(ControlledSquareRootNOTGate<>(), 3, 4);
+                apply(ControlledSquareRootNOTDagGate<>(), 3, 4);
+                apply(iSwapGate<>(), 3, 4);
+                apply(iSwapGate<>(), 3, 2);
+                apply(ControlledPhaseGate<>(), 5, 4);
+                apply(ControlledSquareRootNOTDagGate<>(), 4, 3);
+            }
+            double error = 0.;
+            if (!CheckCanonicalFormMPS(chain, 1E-10, error) || cuts != pairs ||
+                !((chain.getRegisterStorage() - expected).norm() < 1E-10))
+            {
+                std::cout << "Unitary split on a weak bond failed for " << n << " sites, deviation " << error
+                          << std::endl;
+                return false;
+            }
+            // Attenuate then amplify the same local direction. The two
+            // normalized filters together act as the identity.
+            Eigen::MatrixXcd filter = Eigen::MatrixXcd::Identity(2, 2);
+            filter(1, 1) = std::ldexp(1., -30);
+            chain.ApplyKrausOperator({filter}, .5, n == 6 ? 2 : 4);
+            std::swap(filter(0, 0), filter(1, 1));
+            chain.ApplyKrausOperator({filter}, .5, n == 6 ? 2 : 4);
+            if (!((chain.getRegisterStorage() - expected).norm() < 1E-10))
+            {
+                std::cout << "Postselection lost a state after a weak-bond unitary" << std::endl;
+                return false;
+            }
+        }
+
+    // A projection can leave a well-normalized state but a nonorthogonal
+    // right basis behind an almost empty Schmidt sector.
+    {
+        using namespace QC::Gates;
+        QC::TensorNetworks::MPSSimulatorImpl chain(7);
+        chain.SetSeed(42);
+        const auto apply = [&](const auto &gate, int a, int b = -1) {
+            AppliedGate<> op(gate.getRawOperatorMatrix());
+            op.setQubit1(a);
+            if (b >= 0)
+                op.setQubit2(b);
+            chain.ApplyGate(op);
+        };
+        apply(RyGate<>(M_PI / 7), 2);
+        apply(HadamardGate<>(), 5);
+        apply(DecrementGate<>(), 1, 2);
+        apply(ControlledYGate<>(), 3, 2);
+        apply(ControlledSquareRootNOTGate<>(), 4, 5);
+        apply(ControlledUGate<>(M_PI / 3, M_PI / 7), 1, 2);
+        apply(ControlledRxGate<>(M_PI / 5), 4, 3);
+        apply(CNOTGate<>(), 3, 2);
+        Eigen::VectorXcd expected = chain.getRegisterStorage();
+        const bool bit = chain.MeasureQubit(2);
+        for (Eigen::Index i = 0; i < expected.size(); ++i)
+            if (((i >> 2) & 1) != bit)
+                expected[i] = 0.;
+        double error = 0.;
+        if (!CheckCanonicalFormMPS(chain, 1E-10, error) ||
+            !((chain.getRegisterStorage() - expected.normalized()).norm() < 1E-10))
+        {
+            std::cout << "Projection behind a weak Schmidt sector failed, deviation: " << error << std::endl;
+            return false;
+        }
+    }
+
+    // A dense basis obscures the rank drop at the cut next to a
+    // projection. Keeping its numerical null space can spoil isometry.
+    for (int site : {2, 3})
+    {
+        QC::TensorNetworks::MPSSimulatorImpl chain(6);
+        chain.SetSeed(137);
+        for (int layer = 0; layer < 8; ++layer)
+        {
+            for (int i = 0; i < 6; ++i)
+                chain.ApplyGate(QC::Gates::RyGate<>(.31 + .19 * i + .07 * layer), i);
+            for (int i = layer % 2; i < 5; i += 2)
+                chain.ApplyGate(QC::Gates::CNOTGate<>(), i + 1, i);
+        }
+        chain.MeasureQubit(site);
+        double error = 0.;
+        if (!CheckCanonicalFormMPS(chain, 1E-10, error))
+        {
+            std::cout << "Projection did not restore the canonical form at site " << site << std::endl;
+            return false;
+        }
+    }
+
     std::vector<std::shared_ptr<QC::Gates::QuantumGateWithOp<>>> gates;
     FillOneQubitGates(gates);
     FillTwoQubitGates(gates);
@@ -2143,7 +2275,7 @@ static bool KrausGaugeModeRegressionTestMPS()
                       "MPS local density matrix in gauge mode");
         }
 
-        // Restoring the canonical form for a read applies none of the cuts the user asked for.
+        // Reading or saving the state applies none of the cuts the user asked for.
         {
             const double gamma = 0.999, expected = (1. - gamma) / (2. - gamma);
             Matrix noJump = Matrix::Zero(2, 2), jump = Matrix::Zero(2, 2);
@@ -2166,8 +2298,13 @@ static bool KrausGaugeModeRegressionTestMPS()
             prepare(saved);
             const auto state = saved.getState();
             Close(p11(saved), expected, "Saving an MPS state compressed it");
-            Require(saved.getMaxBondDimension() == 2 && !saved.InGaugeMode(),
-                    "Saving an MPS state did not restore the canonical form as it was");
+            Require(saved.getMaxBondDimension() == 2 && saved.InGaugeMode(), "Saving an MPS state changed its gauge");
+            saved.setState(state);
+            Require(saved.InGaugeMode(), "MPS restore forgot a persistent gauge");
+            Close(saved.GetProbability(1, false), expected, "MPS restore reused a stale spectrum");
+            saved.RepairGauge();
+            Require(!saved.InGaugeMode(), "Explicit MPS gauge repair left persistent environments");
+            Close(p11(saved), expected, "MPS gauge repair applied the relative cutoff");
             prepare(probed);
             Close(probed.GetProbability(1, false), expected, "MPS probability after a Kraus step");
             Close(p11(probed), expected, "Reading an MPS probability compressed the state");
@@ -2259,7 +2396,9 @@ static bool KrausGaugeModeRegressionTestMPS()
                 Close(chain.ExpectationValues({"IZIII"})[0], 1., "Wrong expectation after a numerical MPS cut");
                 Require(!chain.InGaugeMode(), "Roundoff alone made ordinary MPS reads build dense environments");
             }
-            const double p = std::norm(chain.getRegisterStorage()[6]);
+            // A supported row can retain both outputs of the controlled
+            // rotation. Sum the full marginal, including the rotated branch.
+            const double p = probabilityOfOne(chain.getRegisterStorage(), site);
             Require(p > 0. && std::abs(chain.GetProbability(site, false) / p - 1.) < 1E-12,
                     "A numerical rank cut left the wrong Gram on a weak MPS branch");
             Require(std::abs(chain.LocalDensityMatrix(site)(1, 1).real() / p - 1.) < 1E-12,
@@ -2286,7 +2425,7 @@ static bool KrausGaugeModeRegressionTestMPS()
             mps.ApplyGate(Gate(turn(1E-15), 1));
             mps.ApplyGate(Gate(cnot, 2, 1));
             mps.ApplyGate(Gate(controlled, 3, 2));
-            const double p = std::norm(mps.getRegisterStorage()[6]);
+            const double p = probabilityOfOne(mps.getRegisterStorage(), 1);
             mps.SaveState();
 
             // Read across the same bond in both directions. Each exterior split below changes
@@ -2365,9 +2504,31 @@ static bool KrausGaugeModeRegressionTestMPS()
             weak(1, 1) = .1;
             for (int step = 0; step < 16; ++step)
                 chain.ApplyKrausOperator({weak}, .5, 2);
-            chain.ApplyGate(Gate(cnot, 0, 1));
+            Impl retained = chain;
+            retained.ApplyGate(Gate(cnot, 0, 1));
+            const auto weight = retained.LocalDensityMatrix(2)(1, 1).real();
+            Require(std::abs(weight / 1E-32 - 1.) < 1E-12, "A disjoint weak MPS direction was lost");
+            retained.ApplyKrausOperator({one}, .5, 2);
+            Close(retained.getRegisterStorage()[7], 1., "Postselection lost a disjoint weak branch");
+
+            // Mix the control's output basis. The rows have disjoint column
+            // support even though each now has two entries. Their relative
+            // scale alone must not remove the independently resolved row.
+            Matrix mixed = cnot;
+            mixed.topRows(2) = (cnot.topRows(2) + cnot.bottomRows(2)) / std::sqrt(2.);
+            mixed.bottomRows(2) = (cnot.topRows(2) - cnot.bottomRows(2)) / std::sqrt(2.);
+            Impl supported = chain;
+            supported.ApplyGate(Gate(mixed, 0, 1));
+            Require(supported.getBondDimension(0) == 2 &&
+                        std::abs(supported.LocalDensityMatrix(2)(1, 1).real() / 1E-32 - 1.) < 1E-12,
+                    "A mixed disjoint MPS direction was lost");
+            supported.ApplyKrausOperator({one}, .5, 2);
+            Close(supported.GetProbability(2, false), 1., "Postselection lost a mixed disjoint MPS branch");
+            chain.setLimitBondDimension(1);
+            chain.ApplyGate(Gate(mixed, 0, 1));
+            Require(chain.getBondDimension(0) == 1, "Expected a requested MPS rank cut");
             Require(chain.LocalDensityMatrix(2)(1, 1) == Complex{},
-                    "A numerical rank cut left the wrong left Gram on a removed MPS branch");
+                    "A requested rank cut left the wrong left Gram on a removed MPS branch");
             Throws<std::domain_error>([&] { chain.ApplyKrausOperator({one}, .5, 2); },
                                       "A stale left MPS Gram gave a removed branch positive weight");
             Close(chain.getRegisterStorage().squaredNorm(), 1., "A refused projection changed the MPS norm");
@@ -3064,7 +3225,7 @@ static bool NonUnitaryGateTestMPS()
             (void)chain.GetProbability(2);
             Require(chain.InGaugeMode(), "The truncated MPS did not build read environments");
             Impl unread = chain;
-            (void)unread.getState();
+            unread.setState(unread.getState());
             Require(!unread.InGaugeMode(), "The MPS reference kept its read environments");
             Eigen::VectorXcd psi = chain.getRegisterStorage();
             const Matrix turn = Unitary(2, 510);
@@ -3503,7 +3664,7 @@ static bool NonUnitaryGateTestMPS()
 static void CheckTruncatedRoutingRollbackMPS()
 {
     using namespace QC::TensorNetworkRegression;
-    const Matrix identity = Matrix::Identity(4, 4);
+    const Matrix phase = QC::Gates::ControlledZGate<>().getRawOperatorMatrix();
     for (bool capRank : {false, true})
         for (bool meetInMiddle : {false, true})
         {
@@ -3519,12 +3680,12 @@ static void CheckTruncatedRoutingRollbackMPS()
             if (meetInMiddle)
                 initial.SetMeetingPositionCallback([](const auto &) { return 1; });
             else
-                initial.ApplyGate(Gate(identity, 0, 1));
+                initial.ApplyGate(Gate(phase, 0, 1));
             const auto before = initial.getRegisterStorage();
             const auto map = initial.getQubitsMap(), bonds = initial.getBondDimensions();
             Close(before.squaredNorm(), 1., "Initial capped GHZ state lost its norm");
             // Degenerate Schmidt values allow different choices of GHZ branch. Consistent cuts can succeed.
-            // Incompatible cuts give zero weight even to the identity channel and must roll back.
+            // Incompatible cuts give zero weight even to a unitary channel and must roll back.
             for (bool channel : {false, true})
                 for (bool observe : {false, true})
                 {
@@ -3535,9 +3696,9 @@ static void CheckTruncatedRoutingRollbackMPS()
                     try
                     {
                         if (channel)
-                            mps->ApplyKrausOperator({identity}, .5, 0, 3);
+                            mps->ApplyKrausOperator({phase}, .5, 0, 3);
                         else
-                            mps->ApplyGate(Gate(Matrix(.99 * identity), 0, 3));
+                            mps->ApplyGate(Gate(Matrix(.99 * phase), 0, 3));
                     }
                     catch (const std::domain_error &)
                     {
@@ -3609,7 +3770,7 @@ static void CheckNestedRoutingNotificationsMPS()
 {
     using namespace QC::TensorNetworkRegression;
     using Simulator = QC::TensorNetworks::MPSSimulator;
-    const Matrix accepted = .5 * Matrix::Identity(4, 4);
+    const Matrix accepted = .5 * QC::Gates::ControlledZGate<>().getRawOperatorMatrix();
     Matrix refused = Matrix::Zero(4, 4), refusedThree = Matrix::Zero(8, 8);
     refused(3, 3) = refusedThree(7, 7) = 1.;
     for (bool commit : {false, true})
@@ -3626,7 +3787,9 @@ static void CheckNestedRoutingNotificationsMPS()
             copy->ApplyGate(QC::Gates::CNOTGate<>(), 0, 1);
             Require(copyCalls == 1 && parentCalls == 0, "A simulator copy shared its parent's pending notifications");
 
-            mps.ApplyGate(Gate(Matrix(.5 * Matrix::Identity(8, 8)), 0, 2, 4));
+            Matrix trial = .5 * Matrix::Identity(8, 8);
+            trial(7, 7) = -.5;
+            mps.ApplyGate(Gate(trial, 0, 2, 4));
             const auto innerMap = mps.getQubitsMap();
             Throws<std::domain_error>([&] { mps.ApplyGate(Gate(refusedThree, 1, 2, 3)); },
                                       "Nested zero-weight filter was accepted");
@@ -3657,7 +3820,7 @@ static void CheckRoutingCallbackRegistrationMPS()
 {
     using namespace QC::TensorNetworkRegression;
     using Simulator = QC::TensorNetworks::MPSSimulator;
-    const Matrix identity = Matrix::Identity(4, 4);
+    const Matrix phase = QC::Gates::ControlledZGate<>().getRawOperatorMatrix();
     Simulator initial(5);
     initial.ApplyGate(QC::Gates::HadamardGate<>(), 1);
     initial.ApplyGate(QC::Gates::CNOTGate<>(), 2, 1);
@@ -3667,7 +3830,7 @@ static void CheckRoutingCallbackRegistrationMPS()
     std::vector<Simulator::IndexType> maxima;
     reference->SetBondDimensionCallback([&](const auto &v) { expected.push_back(v); });
     reference->SetBondDimensionSummaryCallback([&](auto v) { maxima.push_back(v); });
-    reference->ApplyGate(Gate(identity, 0, 4));
+    reference->ApplyGate(Gate(phase, 0, 4));
     Require(expected.size() == 4 && expected.front() != expected[1], "Expected changing bond snapshots during routing");
 
     for (bool summaryFirst : {false, true})
@@ -3693,7 +3856,7 @@ static void CheckRoutingCallbackRegistrationMPS()
                 if (observed.size() == 1)
                     mps->SetBondDimensionSummaryCallback(summary);
             });
-        mps->ApplyGate(Gate(Matrix(.5 * identity), 0, 4));
+        mps->ApplyGate(Gate(Matrix(.5 * phase), 0, 4));
         Require(
             std::equal(observed.begin(), observed.end(), expected.begin() + (summaryFirst ? 1 : 0), expected.end()) &&
                 observedMaxima == maxima,

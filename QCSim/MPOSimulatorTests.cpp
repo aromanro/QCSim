@@ -3660,6 +3660,39 @@ static bool CanonicalFormTestMPO()
     constexpr double tolerance = 1E-10;
     std::uniform_int_distribution gateDistr(0, static_cast<int>(gates.size()) - 1);
 
+    // Reproducible rank loss after a projection. The old weighted pair
+    // sweep could preserve the density matrix and still lose isometry.
+    for (unsigned seed : {4U, 34U, 95U})
+    {
+        std::mt19937 stream(seed);
+        QC::TensorNetworks::MPOSimulatorImpl measured(4);
+        measured.SetSeed(seed);
+        for (int i = 0; i < 30; ++i)
+        {
+            const auto &gate = gates[stream() % gates.size()];
+            if (gate->getQubitsNumber() == 1)
+                measured.ApplyGate(*gate, stream() % 4);
+            else
+            {
+                int a = stream() % 3, b = a + 1;
+                if (stream() % 2)
+                    std::swap(a, b);
+                measured.ApplyGate(*gate, a, b);
+            }
+        }
+        measured.MeasureQubit(stream() % 4);
+        const auto before = measured.getUnnormalizedDensityMatrix();
+        measured.ReCanonicalize();
+        double deviation = 0.;
+        if (!CheckCanonicalFormMPO(measured, tolerance, deviation) ||
+            !(measured.getUnnormalizedDensityMatrix() - before).isZero(tolerance))
+        {
+            std::cout << "MPO gauge repair failed for projection seed " << seed << ", deviation " << deviation
+                      << std::endl;
+            return false;
+        }
+    }
+
     for (int nrQubits = 2; nrQubits < 6; ++nrQubits)
     {
         std::uniform_int_distribution qubitDistr(0, nrQubits - 1);

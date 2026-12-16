@@ -1,9 +1,11 @@
 #pragma once
 
 #include "MPSSimulatorImpl.h"
+#include "TensorRouting.h"
 
 #include <algorithm>
 #include <functional>
+#include <optional>
 #include <unordered_set>
 #include <vector>
 
@@ -157,6 +159,76 @@ class MPSSimulator : public MPSSimulatorInterface,
         return impl.getTruncationMode();
     }
 
+    void setKeepNonzeroSingularValues(bool enable)
+    {
+        impl.setKeepNonzeroSingularValues(enable);
+    }
+
+    bool getKeepNonzeroSingularValues() const
+    {
+        return impl.getKeepNonzeroSingularValues();
+    }
+
+    void SetEnvironmentCacheBytes(size_t bytes)
+    {
+        impl.SetEnvironmentCacheBytes(bytes);
+    }
+
+    size_t GetEnvironmentCacheBytes() const
+    {
+        return impl.GetEnvironmentCacheBytes();
+    }
+
+    size_t GetEnvironmentCacheUsageBytes() const
+    {
+        return impl.GetEnvironmentCacheUsageBytes();
+    }
+
+    void setCutObserver(TensorCutObserver observer)
+    {
+        impl.setCutObserver(std::move(observer));
+    }
+
+    void setOptimizeThreeQubitCuts(bool enable)
+    {
+        impl.setOptimizeThreeQubitCuts(enable);
+    }
+
+    bool getOptimizeThreeQubitCuts() const
+    {
+        return impl.getOptimizeThreeQubitCuts();
+    }
+
+    bool setThreeQubitCutOrder(int order)
+    {
+        return impl.setThreeQubitCutOrder(order);
+    }
+
+    int getThreeQubitCutOrder() const
+    {
+        return impl.getThreeQubitCutOrder();
+    }
+
+    void setUseGramSplit(bool enable)
+    {
+        impl.setUseGramSplit(enable);
+    }
+
+    bool getUseGramSplit() const
+    {
+        return impl.getUseGramSplit();
+    }
+
+    void setStageIndependentGates(bool enable)
+    {
+        impl.setStageIndependentGates(enable);
+    }
+
+    bool getStageIndependentGates() const
+    {
+        return impl.getStageIndependentGates();
+    }
+
     // See MPSSimulatorImpl::setThreeQubitEnvironmentRefresh.
     void setThreeQubitEnvironmentRefresh(bool enable)
     {
@@ -186,6 +258,12 @@ class MPSSimulator : public MPSSimulatorInterface,
     void ReCanonicalize() override
     {
         impl.ReCanonicalize();
+    }
+
+    // Restore the gauge without applying a bond cap or a truncation threshold.
+    void RepairGauge()
+    {
+        impl.RepairGauge();
     }
 
     // The logical placement does not affect the norm. No state vector is materialized.
@@ -255,6 +333,13 @@ class MPSSimulator : public MPSSimulatorInterface,
     void ApplyStructuredGate(const Gates::StructuredGate &gate)
     {
         gate.Validate(impl.getNrQubits());
+        if (gate.kind == Gates::StructuredGate::Kind::Controlled && gate.Arity() <= 3 &&
+            InactiveControl(gate, [this](size_t q) { return impl.BasisBit(qubitsMap[q]); }))
+        {
+            if (bondDimensionCallback || bondDimensionSummaryCallback)
+                NotifyBondDimensions();
+            return;
+        }
         if (gate.kind == Gates::StructuredGate::Kind::Controlled && gate.Arity() > 3)
         {
             MatrixClass u(2, 2);
@@ -276,8 +361,7 @@ class MPSSimulator : public MPSSimulatorInterface,
         {
             // A wide diagonal or multiplexed table is applied where its qubits are, as the
             // chain operator of the table: no routing.
-            impl.ApplyChainOperator(
-                MPSSimulatorImpl::WideTableOperator(gate, [this](size_t qubit) { return qubitsMap[qubit]; }));
+            impl.ApplyChainOperator(impl.SupportedWideTable(gate, [this](size_t qubit) { return qubitsMap[qubit]; }));
             if (bondDimensionCallback || bondDimensionSummaryCallback)
                 NotifyBondDimensions();
             return;
@@ -312,11 +396,13 @@ class MPSSimulator : public MPSSimulatorInterface,
         if (gateQubits > 1)
             MPSSimulatorImpl::RequireGateMatrixSize(gate.getRawOperatorMatrix(), gateQubits);
 
-        // A SWAP only exchanges where the two logical qubits live, so it is applied to the map:
-        // no routing, no tensor update, no truncation and no bond dimension change to report
-        if (gateQubits == 2 && gate.isSwapGate() && qubit != controllingQubit1)
+        if (gateQubits == 2 && qubit != controllingQubit1 &&
+            TryPairGate(gate.getRawOperatorMatrix(), qubit, controllingQubit1))
         {
-            ExchangeQubitPositions(qubit, controllingQubit1);
+            // Named SWAPs historically only exchange labels. Matrix updates
+            // still report their final dimensions, with no intermediate cuts.
+            if (!gate.isSwapGate() && (bondDimensionCallback || bondDimensionSummaryCallback))
+                NotifyBondDimensions();
             return;
         }
 
@@ -335,6 +421,11 @@ class MPSSimulator : public MPSSimulatorInterface,
             const auto &matrix = gate.getRawOperatorMatrix();
             if (!matrix.allFinite())
                 throw std::invalid_argument("Gate matrix contains a non-finite value");
+            // Keep the advertised routing callbacks on their original path.
+            if (useOptimalMeetingPosition && !meetingPositionCallback && !bondDimensionCallback &&
+                !bondDimensionSummaryCallback && gate.isUnitary() &&
+                TryRestrictedGate(matrix, qubit, controllingQubit1))
+                return;
             if (!gate.isUnitary() && NeedsRoutingRollback(&matrix, 1))
             {
                 WithRoutingRollback(
@@ -355,6 +446,111 @@ class MPSSimulator : public MPSSimulatorInterface,
             NotifyBondDimensions();
     }
 
+  private:
+    using ScalarAction = MPSSimulatorImpl::ScalarAction;
+
+    static std::complex<double> ScaledCoefficient(std::complex<double> z, int exponent)
+    {
+        return {std::ldexp(z.real(), -exponent), std::ldexp(z.imag(), -exponent)};
+    }
+
+    void ApplyScalarAction(ScalarAction action, std::complex<double> c, IndexType qubit, IndexType other)
+    {
+        // The magnitude cancels on normalization. Preserve the selected
+        // coefficient's phase even if its squared norm is outside double.
+        if (c == std::complex<double>{})
+            throw std::domain_error("A zero operator cannot produce a normalized MPS");
+        if (c.imag() != 0. || c.real() < 0.)
+        {
+            const auto z = ScaledCoefficient(c, std::ilogb(std::max(std::abs(c.real()), std::abs(c.imag()))));
+            const auto phase = z / std::abs(z);
+            impl.ApplySingleQubitUnitary(qubitsMap[qubit], phase * MatrixClass::Identity(2, 2));
+        }
+        if (action != ScalarAction::Identity)
+            ExchangeQubitPositions(qubit, other);
+    }
+
+    bool TryPairGate(const MatrixClass &matrix, IndexType qubit, IndexType other)
+    {
+        const auto action = MPSSimulatorImpl::ClassifyScalarAction(matrix);
+        if (action != ScalarAction::Other)
+        {
+            ApplyScalarAction(action, matrix(0, 0), qubit, other);
+            return true;
+        }
+        // In A (x) B, nonzero entries (0,0) and (3,2) require
+        // A(1,1) and B(0,0), hence (2,2). Reject controlled flips early.
+        if (matrix(0, 0) != 0. && matrix(2, 2) == 0. && matrix(3, 2) != 0.)
+            return false;
+        return TryFactoredGate(matrix, qubit, other);
+    }
+
+    bool TryFactoredGate(const MatrixClass &matrix, IndexType qubit, IndexType other, IndexType third = 0,
+                         bool *delegatedPair = nullptr)
+    {
+        const IndexType sites[] = {qubit, other, third};
+        const int n = matrix.rows() == 4 ? 2 : 3;
+        if (n == 3)
+        {
+            int from[3];
+            if (detail::ClassifyWirePermutation(matrix, from))
+            {
+                ApplyScalarAction(ScalarAction::Identity, matrix(0, 0), qubit, other);
+                const IndexType old[] = {qubitsMap[qubit], qubitsMap[other], qubitsMap[third]};
+                for (int bit = 0; bit < 3; ++bit)
+                {
+                    qubitsMap[sites[bit]] = old[from[bit]];
+                    qubitsMapInv[old[from[bit]]] = sites[bit];
+                }
+                return true;
+            }
+        }
+        MatrixClass local[3];
+        for (int bit = 0; bit < n; ++bit)
+            if (detail::DropSpectator(matrix, bit, &local[0]))
+            {
+                const auto a = sites[bit == 0 ? 1 : 0];
+                if (n == 2)
+                    ApplyGate(Gates::SingleQubitGate<>(local[0]), a);
+                else
+                {
+                    if (delegatedPair)
+                        *delegatedPair = true;
+                    ApplyGate(Gates::TwoQubitsGate<>(local[0]), a, sites[bit == 2 ? 1 : 2]);
+                }
+                return true;
+            }
+        // A common positive gain cancels when normalizing this gate.
+        double gain;
+        if (!detail::ScaledLocalProduct(matrix, local, gain))
+            return false;
+        for (int i = 0; i < n; ++i)
+            impl.ApplySingleQubitUnitary(qubitsMap[sites[i]], local[i]);
+        return true;
+    }
+
+    bool TryRestrictedGate(const MatrixClass &matrix, IndexType first, IndexType second, IndexType third = 0)
+    {
+        const IndexType sites[] = {first, second, third};
+        MatrixClass reduced;
+        int active[2];
+        const int count =
+            RestrictedGate(matrix, [&](int j) { return impl.BasisBit(qubitsMap[sites[j]]); }, active, reduced);
+        if (count < 0)
+            return false;
+        if (count == 2)
+            ApplyGate(Gates::TwoQubitsGate<MatrixClass>(reduced), sites[active[0]], sites[active[1]]);
+        else
+        {
+            if (count == 1)
+                MPSSimulator::ApplyGate(Gates::SingleQubitGate<MatrixClass>(reduced), sites[active[0]]);
+            if (bondDimensionCallback || bondDimensionSummaryCallback)
+                NotifyBondDimensions();
+        }
+        return true;
+    }
+
+  public:
     void ApplyGate(const GateClass &gate, IndexType qubit, IndexType controllingQubit1,
                    IndexType controllingQubit2) override
     {
@@ -366,17 +562,37 @@ class MPSSimulator : public MPSSimulatorInterface,
         const auto &matrix = gate.getRawOperatorMatrix();
         ThreeSite::Validate(matrix, static_cast<IndexType>(impl.getNrQubits()), qubit, controllingQubit1,
                             controllingQubit2);
-        if ((matrix.array() == std::complex<double>(0.)).all())
+        // Reject before reducing the operator or opening a routed transaction.
+        if ((matrix.array() == std::complex<double>{}).all())
             throw std::domain_error("A zero three-qubit operator cannot produce a normalized MPS");
-        if (!ThreeSite::IsUnitary(matrix))
+        bool delegatedPair = false;
+        if (TryFactoredGate(matrix, qubit, controllingQubit1, controllingQubit2, &delegatedPair))
         {
-            WithRoutingRollback([&]() {
-                BringThreeQubitsTogether(qubit, controllingQubit1, controllingQubit2);
-                impl.ApplyThreeQubitGate(gate, qubitsMap[qubit], qubitsMap[controllingQubit1],
-                                         qubitsMap[controllingQubit2], false);
-            });
+            if (!delegatedPair && (bondDimensionCallback || bondDimensionSummaryCallback))
+                NotifyBondDimensions();
             return;
         }
+        const bool unitary = ThreeSite::IsUnitary(matrix);
+        // A general routed gate is also the reference for per-swap
+        // notifications on normalized filters. Keep that contract, as
+        // well as the existing shortcut for named controlled gates.
+        const bool observed = meetingPositionCallback || bondDimensionCallback || bondDimensionSummaryCallback;
+        if (unitary && (!observed || gate.isControlled()) &&
+            TryRestrictedGate(matrix, qubit, controllingQubit1, controllingQubit2))
+            return;
+        if (!unitary)
+        {
+            WithRoutingRollback(
+                [&]() {
+                    BringThreeQubitsTogether(qubit, controllingQubit1, controllingQubit2);
+                    impl.ApplyThreeQubitGate(gate, qubitsMap[qubit], qubitsMap[controllingQubit1],
+                                             qubitsMap[controllingQubit2], false);
+                },
+                qubitsMap[qubit], qubitsMap[controllingQubit1], nullptr, qubitsMap[controllingQubit2]);
+            return;
+        }
+        if (TryTripleTrain(matrix, qubit, controllingQubit1, controllingQubit2))
+            return;
         BringThreeQubitsTogether(qubit, controllingQubit1, controllingQubit2);
         impl.ApplyThreeQubitGate(gate, qubitsMap[qubit], qubitsMap[controllingQubit1], qubitsMap[controllingQubit2],
                                  true);
@@ -402,14 +618,151 @@ class MPSSimulator : public MPSSimulatorInterface,
     size_t ApplyKrausOperator(const std::vector<MatrixClass> &kraus, double random, IndexType qubit,
                               IndexType controllingQubit1)
     {
+        return ApplyPairKraus(kraus, random, qubit, controllingQubit1, nullptr);
+    }
+
+  private:
+    // Each c_k P_k has state-independent weight |c_k|^2. A trajectory
+    // applies just the selected permutation, even for a mixture of I and SWAP.
+    bool TryScalarTrajectory(const std::vector<MatrixClass> &kraus, double random, IndexType qubit, IndexType other,
+                             size_t &chosen)
+    {
+        if (kraus.empty())
+            return false;
+        double peak = 0.;
+        chosen = kraus.size();
+        for (size_t k = 0; k < kraus.size(); ++k)
+        {
+            const auto &matrix = kraus[k];
+            if (matrix.rows() != 4 || matrix.cols() != 4 ||
+                MPSSimulatorImpl::ClassifyScalarAction(matrix) == ScalarAction::Other)
+                return false;
+            const auto c = matrix(0, 0);
+            if (c != std::complex<double>{})
+            {
+                if (chosen == kraus.size())
+                    chosen = k;
+                peak = std::max({peak, std::abs(c.real()), std::abs(c.imag())});
+            }
+        }
+        if (chosen == kraus.size())
+            throw std::domain_error("No Kraus operator has any probability on this state");
+        // At zero the first nonzero branch wins, even below the scale of
+        // the largest coefficient. Use a common binary scale for other draws.
+        if (random != 0. && kraus.size() > 1)
+        {
+            const int exponent = std::ilogb(peak);
+            std::vector<double> weights(kraus.size());
+            double total = 0.;
+            for (size_t k = 0; k < kraus.size(); ++k)
+                total += weights[k] = std::norm(ScaledCoefficient(kraus[k](0, 0), exponent));
+            MPSSimulatorImpl::DrawOperator(weights.data(), weights.size(), total, 0., random, chosen);
+        }
+        const auto &selected = kraus[chosen];
+        ApplyScalarAction(selected(1, 1) == selected(0, 0) ? ScalarAction::Identity : ScalarAction::Swap01,
+                          selected(0, 0), qubit, other);
+        return true;
+    }
+
+    // For K_i = c_i (U_i x V_i), the weight is independent of the state.
+    // Validate the entire family before drawing. Only the winning factors
+    // act on the state, including their phase and logical wire order.
+    bool TryProductTrajectory(const std::vector<MatrixClass> &kraus, double random, IndexType first, IndexType second,
+                              size_t &chosen)
+    {
+        MatrixClass unit, factors[3];
+        std::vector<double> gains;
+        double peak = 0.;
+        chosen = kraus.size();
+        for (size_t i = 0; i < kraus.size(); ++i)
+        {
+            double gain;
+            // Renormalizing an already unitary product can change one
+            // coefficient by an ulp and defeat exact reconstruction.
+            if (kraus.size() == 1 && kraus[i].rows() == 4 && kraus[i].cols() == 4 &&
+                detail::ExactLocalProduct(kraus[i], factors))
+                gain = 1.;
+            else if (!detail::NormalizePair(kraus[i], gain, unit) ||
+                     (gain && !detail::ExactLocalProduct(unit, factors)))
+                return false;
+            if (gain && chosen == kraus.size())
+                chosen = i;
+            peak = std::max(peak, gain);
+            if (kraus.size() > 1)
+                gains.push_back(gain);
+        }
+        if (!peak)
+            return false;
+        if (!gains.empty())
+        {
+            if (random != 0.)
+            {
+                double total = 0.;
+                for (auto &value : gains)
+                {
+                    const double relative = value / peak;
+                    value = relative * relative;
+                    total += value;
+                }
+                MPSSimulatorImpl::DrawOperator(gains.data(), gains.size(), total, 0., random, chosen);
+            }
+            double gain;
+            if (!detail::NormalizePair(kraus[chosen], gain, unit) || !detail::ExactLocalProduct(unit, factors))
+                return false;
+        }
+        impl.ApplySingleQubitUnitary(qubitsMap[first], factors[0]);
+        impl.ApplySingleQubitUnitary(qubitsMap[second], factors[1]);
+        return true;
+    }
+
+    size_t ApplyPairKraus(const std::vector<MatrixClass> &kraus, double random, IndexType qubit,
+                          IndexType controllingQubit1, bool *committed)
+    {
         const IndexType count = static_cast<IndexType>(impl.getNrQubits());
         if (qubit < 0 || qubit >= count || controllingQubit1 < 0 || controllingQubit1 >= count ||
             qubit == controllingQubit1)
             throw std::invalid_argument("Qubit index out of bounds");
         size_t chosen = 0;
+        MPSSimulatorImpl::RequireKrausDraw(random);
+        if (TryScalarTrajectory(kraus, random, qubit, controllingQubit1, chosen))
+        {
+            if (committed)
+                *committed = true;
+            if (bondDimensionCallback || bondDimensionSummaryCallback)
+                NotifyBondDimensions();
+            return chosen;
+        }
+        // Only a common identity factor can be removed before the draw.
+        // Keep every member and its index, including zero-weight members.
+        if (!kraus.empty() && kraus.front().rows() == 4 && kraus.front().cols() == 4)
+            for (int bit = 0; bit < 2; ++bit)
+            {
+                if (!detail::DropSpectator(kraus.front(), bit, nullptr))
+                    continue;
+                MPSSimulatorImpl::RequireTwoQubitKrausOperators(kraus);
+                std::vector<MatrixClass> local(kraus.size());
+                size_t k = 0;
+                while (k < kraus.size() && detail::DropSpectator(kraus[k], bit, &local[k]))
+                    ++k;
+                if (k != kraus.size())
+                    continue;
+                chosen = impl.ApplyKrausOperator(local, random, qubitsMap[bit ? qubit : controllingQubit1]);
+                if (committed)
+                    *committed = true;
+                if (bondDimensionCallback || bondDimensionSummaryCallback)
+                    NotifyBondDimensions();
+                return chosen;
+            }
+        if (TryProductTrajectory(kraus, random, qubit, controllingQubit1, chosen))
+        {
+            if (committed)
+                *committed = true;
+            if (bondDimensionCallback || bondDimensionSummaryCallback)
+                NotifyBondDimensions();
+            return chosen;
+        }
         if (abs(qubitsMap[qubit] - qubitsMap[controllingQubit1]) > 1)
         {
-            MPSSimulatorImpl::RequireKrausDraw(random);
             MPSSimulatorImpl::RequireTwoQubitKrausOperators(kraus);
             const auto routed = [&]() {
                 BringTwoQubitsTogether(qubit, controllingQubit1);
@@ -417,16 +770,33 @@ class MPSSimulator : public MPSSimulatorInterface,
             };
             if (NeedsRoutingRollback(kraus.data(), kraus.size()))
             {
-                WithRoutingRollback(routed, qubitsMap[qubit], qubitsMap[controllingQubit1]);
+                WithRoutingRollback(routed, qubitsMap[qubit], qubitsMap[controllingQubit1], committed);
                 return chosen;
             }
             routed();
         }
         else
             chosen = impl.ApplyKrausOperator(kraus, random, qubitsMap[qubit], qubitsMap[controllingQubit1]);
+        if (committed)
+            *committed = true;
         if (bondDimensionCallback || bondDimensionSummaryCallback)
             NotifyBondDimensions();
         return chosen;
+    }
+
+  public:
+    // Advance the same generator as measurement by one draw on success.
+    // Rejected trajectories do not consume a draw.
+    size_t ApplyKrausOperatorSeeded(const std::vector<MatrixClass> &kraus, IndexType qubit)
+    {
+        return impl.DrawKraus([&](double draw) { return ApplyKrausOperator(kraus, draw, qubit); });
+    }
+
+    size_t ApplyKrausOperatorSeeded(const std::vector<MatrixClass> &kraus, IndexType qubit, IndexType other)
+    {
+        bool committed = false;
+        return impl.DrawKraus([&](double draw) { return ApplyPairKraus(kraus, draw, qubit, other, &committed); },
+                              &committed);
     }
 
     // Reduced density matrix of one qubit; the state is not changed.
@@ -439,8 +809,19 @@ class MPSSimulator : public MPSSimulatorInterface,
 
     void ApplyGates(const std::vector<Gates::AppliedGate<MatrixClass>> &gates) override
     {
-        for (const auto &gate : gates)
-            ApplyGate(gate);
+        for (size_t i = 0; i < gates.size();)
+        {
+            const size_t count = impl.stageIndependentGates && !bondDimensionCallback && !bondDimensionSummaryCallback
+                                     ? impl.StagePairs(gates, i, &qubitsMap)
+                                     : 0;
+            if (count)
+                i += count;
+            else
+                detail::ApplyBatchGate(gates, i++, qubitsMap,
+                                       pairRoutingMode == 2 && useOptimalMeetingPosition && !meetingPositionCallback &&
+                                           !bondDimensionCallback && !bondDimensionSummaryCallback,
+                                       nextPairA, nextPairB, [this](const auto &gate) { ApplyGate(gate); });
+        }
     }
 
     bool MeasureQubit(IndexType qubit) override
@@ -491,13 +872,7 @@ class MPSSimulator : public MPSSimulatorInterface,
 
     std::unordered_map<IndexType, bool> MeasureNoCollapse() override
     {
-        const auto measuredQubits = impl.MeasureNoCollapse();
-
-        std::unordered_map<IndexType, bool> res;
-        for (const auto &[qubit, val] : measuredQubits)
-            res[qubitsMapInv[qubit]] = val;
-
-        return res;
+        return impl.SampleAllSites(&qubitsMapInv);
     }
 
     double GetProbability(IndexType qubit, bool zeroVal = true) const override
@@ -554,6 +929,7 @@ class MPSSimulator : public MPSSimulatorInterface,
         state->canonicalBond = baseState->canonicalBond;
         state->schmidtValuesDiscarded = baseState->schmidtValuesDiscarded;
         state->weakBranchThreshold = baseState->weakBranchThreshold;
+        state->persistentGauge = baseState->persistentGauge;
         state->qubitsMap = qubitsMap;
         state->qubitsMapInv = qubitsMapInv;
         return state;
@@ -618,6 +994,13 @@ class MPSSimulator : public MPSSimulatorInterface,
         sim->impl.chi = impl.chi;
         sim->impl.singularValueThreshold = impl.singularValueThreshold;
         sim->impl.truncationMode = impl.truncationMode;
+        sim->impl.keepNonzeroSingularValues = impl.keepNonzeroSingularValues;
+        sim->impl.environmentCacheBytes = impl.environmentCacheBytes;
+        sim->impl.checkpoints = impl.checkpoints;
+        sim->impl.cutObserver = impl.cutObserver;
+        sim->impl.threeQubitCutOrder = impl.threeQubitCutOrder;
+        sim->impl.useGramSplit = impl.useGramSplit;
+        sim->impl.stageIndependentGates = impl.stageIndependentGates;
         sim->impl.enableMultithreading = impl.enableMultithreading;
         sim->impl.refreshThreeSiteEnvironments = impl.refreshThreeSiteEnvironments;
 
@@ -642,6 +1025,9 @@ class MPSSimulator : public MPSSimulatorInterface,
         }
 
         sim->useOptimalMeetingPosition = useOptimalMeetingPosition;
+        sim->pairRoutingMode = pairRoutingMode;
+        sim->nextPairA = nextPairA;
+        sim->nextPairB = nextPairB;
         sim->meetingPositionCallback = meetingPositionCallback;
         sim->bondDimensionCallback = bondDimensionCallback;
         sim->bondDimensionSummaryCallback = bondDimensionSummaryCallback;
@@ -658,6 +1044,7 @@ class MPSSimulator : public MPSSimulatorInterface,
             clonedSavedState->canonicalBond = simState->canonicalBond;
             clonedSavedState->schmidtValuesDiscarded = simState->schmidtValuesDiscarded;
             clonedSavedState->weakBranchThreshold = simState->weakBranchThreshold;
+            clonedSavedState->persistentGauge = simState->persistentGauge;
             clonedSavedState->qubitsMap = simState->qubitsMap;
             clonedSavedState->qubitsMapInv = simState->qubitsMapInv;
 
@@ -667,11 +1054,61 @@ class MPSSimulator : public MPSSimulatorInterface,
         return sim;
     }
 
+    // Clone() retains its independent stream. This variant replays the
+    // current stream, without changing the state-only checkpoint contract.
+    std::unique_ptr<MPSSimulator> CloneWithRandomState() const
+    {
+        auto sim = Clone();
+        sim->impl.rng = impl.rng;
+        sim->impl.uniformZeroOne = impl.uniformZeroOne;
+        return sim;
+    }
+
     // Enable/disable immediate meeting position optimization
     // using actual bond dimensions (no lookahead, just cheapest path)
     void SetUseOptimalMeetingPosition(bool enable)
     {
         useOptimalMeetingPosition = enable;
+    }
+
+    // Choose the smallest intervening bond when the cost model is off.
+    // An explicit meeting-position callback still has priority.
+    void SetUseBondCostRouting(bool enable)
+    {
+        pairRoutingMode = enable ? 1 : 0;
+    }
+
+    bool GetUseBondCostRouting() const
+    {
+        return pairRoutingMode != 0;
+    }
+
+    // 0 chooses the minimum bond, 1 estimates cost, and 2 prefers
+    // routes whose SWAPs and gate are guaranteed to fit the cap.
+    bool SetPairRoutingMode(int mode)
+    {
+        if (mode < 0 || mode > 2)
+            return false;
+        pairRoutingMode = mode;
+        return true;
+    }
+
+    // In mode 2, supply the next pair before a pair or automatic triple.
+    // (-1,-1) clears the hint. ApplyGates can infer a missing hint from
+    // the batch when no routing or bond observer callbacks are installed.
+    bool SetPairRoutingLookahead(IndexType a, IndexType b)
+    {
+        if ((a != -1 || b != -1) &&
+            (a < 0 || b < 0 || a == b || size_t(a) >= qubitsMap.size() || size_t(b) >= qubitsMap.size()))
+            return false;
+        nextPairA = a;
+        nextPairB = b;
+        return true;
+    }
+
+    int GetPairRoutingMode() const
+    {
+        return pairRoutingMode;
     }
 
     // Set a callback for external lookahead-based meeting position.
@@ -841,15 +1278,21 @@ class MPSSimulator : public MPSSimulatorInterface,
     // A refused operation must hide its tentative swaps and cuts from observers. Queue their historical
     // payloads until the outer operation commits. A nested refusal removes only its own events.
     template <class Operation>
-    void WithRoutingRollback(Operation &&operation, IndexType site1 = -1, IndexType site2 = -1)
+    void WithRoutingRollback(Operation &&operation, IndexType site1, IndexType site2,
+                             bool *operationCommitted = nullptr, IndexType site3 = -1)
     {
         // A meeting callback can change any site. The three-site algorithm can also sweep outside its route.
-        const bool local = site1 >= 0 && !meetingPositionCallback;
+        const bool local = site3 < 0 && !meetingPositionCallback;
         const size_t first = local ? static_cast<size_t>(std::min(site1, site2)) : 0;
         const size_t end = local ? static_cast<size_t>(std::max(site1, site2)) + 1 : qubitsMap.size();
         MPSSimulatorImpl::SavedRange<IndexType> previousInverse(qubitsMapInv, first, end);
         // A callback can replace the chain with one of another size. Keep both full maps in that case.
         auto previousMap = local ? std::vector<IndexType>{} : qubitsMap;
+        std::optional<detail::RoutedCuts> cuts;
+        // Even a contiguous triple can roll back after a split, for
+        // example while collecting the final bond notification.
+        if (impl.cutObserver)
+            cuts.emplace(impl.cutObserver);
         const bool nested = routingNotifications.active;
         const size_t firstEvent = routingNotifications.events.size();
         routingNotifications.active = true;
@@ -877,12 +1320,14 @@ class MPSSimulator : public MPSSimulatorInterface,
             throw;
         }
         routingNotifications.active = nested;
-        if (nested)
-            return;
-
+        if (operationCommitted)
+            *operationCommitted = true;
         // Detach the committed events before callbacks can start another routing operation.
         std::vector<BondNotification> committed;
-        committed.swap(routingNotifications.events);
+        if (!nested)
+            committed.swap(routingNotifications.events);
+        if (cuts)
+            cuts->Commit();
         std::vector<IndexType> dimensions;
         for (auto &event : committed)
         {
@@ -907,6 +1352,43 @@ class MPSSimulator : public MPSSimulatorInterface,
         else
             SwapQubits(qubit1, qubit2); // the heuristic
         assert(abs(qubitsMap[qubit1] - qubitsMap[qubit2]) == 1);
+    }
+
+    bool TryTripleTrain(const MatrixClass &matrix, IndexType a, IndexType b, IndexType c)
+    {
+        if (pairRoutingMode != 2 || !impl.limitSize || !useOptimalMeetingPosition || getThreeQubitCutOrder() ||
+            meetingPositionCallback || bondDimensionCallback || bondDimensionSummaryCallback ||
+            size_t(nextPairA) >= qubitsMap.size() || size_t(nextPairB) >= qubitsMap.size() ||
+            (impl.limitEntanglement && impl.singularValueThreshold > 0.))
+            return false;
+        const std::array<IndexType, 3> sites{qubitsMap[a], qubitsMap[b], qubitsMap[c]};
+        const auto bond = [&](IndexType i) -> double {
+            return i < 0 || i + 1 >= static_cast<IndexType>(qubitsMap.size()) ? 1. : double(impl.getBondDimension(i));
+        };
+        const double cap = double(impl.chi);
+        // Moving an unentangled endpoint is cheap. On the CPU the extra
+        // train sweep pays for itself primarily by avoiding lossy swaps.
+        // When the train fits, also consider the next forced join.
+        double peak = 1.;
+        const auto bounds = std::minmax_element(sites.begin(), sites.end());
+        for (IndexType i = *bounds.first; i < *bounds.second; ++i)
+            peak = std::max(peak, bond(i));
+        if (peak == 1.)
+            return false;
+        const bool trainFits = 2. * peak <= cap;
+        if (detail::EstimateTriplePlacement(bond, sites, qubitsMap[nextPairA], qubitsMap[nextPairB], 2, cap, true,
+                                            trainFits) != detail::TriplePlacement::Preserve)
+            return false;
+        // A basis permutation on rank-two cuts costs less to gather
+        // than to sweep. The next join bound can be pessimistic here.
+        // Keep the existing protection when the current cap binds.
+        if (trainFits && peak == 2. && ((matrix.array() == 0.) || (matrix.array() == 1.)).all())
+            return false;
+        ChainOperator train;
+        if (!MakeTripleTrain(matrix, sites, train))
+            return false;
+        impl.ApplyChainOperator(train);
+        return true;
     }
 
     // The median physical site stays fixed. Only the two outer sites move,
@@ -1099,86 +1581,26 @@ class MPSSimulator : public MPSSimulatorInterface,
         const IndexType span = realq2 - realq1;
         if (span <= 1)
             return realq1;
-
-        const IndexType nrQubits = static_cast<IndexType>(qubitsMap.size());
-        constexpr IndexType kMaxStackSpan = 128;
-        std::array<double, kMaxStackSpan + 2> bondsStack{};
-        std::array<double, kMaxStackSpan> prefixCutStack{};
-        std::array<double, kMaxStackSpan> suffixCutStack{};
-        std::vector<double> heapBuf;
-
-        double *bonds = bondsStack.data();
-        double *prefixCut = prefixCutStack.data();
-        double *suffixCut = suffixCutStack.data();
-        if (span > kMaxStackSpan)
+        if (!pairRoutingMode)
         {
-            heapBuf.resize(static_cast<size_t>(span) * 3 + 2, 0.0);
-            bonds = heapBuf.data();
-            prefixCut = bonds + span + 2;
-            suffixCut = prefixCut + span;
+            IndexType best = realq1;
+            for (IndexType i = realq1 + 1; i < realq2; ++i)
+                if (impl.getBondDimension(i) < impl.getBondDimension(best))
+                    best = i;
+            return best;
         }
 
-        // bonds[k] stores the bond dimension at bond index (realq1 - 1 + k)
-        bonds[0] = (realq1 > 0) ? static_cast<double>(impl.getBondDimension(realq1 - 1)) : 1.0;
-        for (IndexType i = 0; i < span; ++i)
-            bonds[i + 1] = static_cast<double>(impl.getBondDimension(realq1 + i));
-        bonds[span + 1] = (realq2 < nrQubits - 1) ? static_cast<double>(impl.getBondDimension(realq2)) : 1.0;
-
-        const double E1 = std::max(bonds[0], bonds[1]);
-        const double E2 = std::max(bonds[span], bonds[span + 1]);
-
-        prefixCut[0] = 0.0;
-        for (IndexType i = 0; i < span - 1; ++i)
-        {
-            const double bDim = bonds[i + 1];
-            double dmg = 0.0;
-            if (E1 > bDim)
-            {
-                const double inflated = std::min(E1, 2.0 * bDim);
-                dmg = inflated * inflated * inflated - bDim * bDim * bDim;
-            }
-            prefixCut[i + 1] = prefixCut[i] + dmg;
-        }
-
-        suffixCut[span - 1] = 0.0;
-        for (IndexType i = span - 1; i > 0; --i)
-        {
-            const double bDim = bonds[i + 1];
-            double dmg = 0.0;
-            if (E2 > bDim)
-            {
-                const double inflated = std::min(E2, 2.0 * bDim);
-                dmg = inflated * inflated * inflated - bDim * bDim * bDim;
-            }
-            suffixCut[i - 1] = suffixCut[i] + dmg;
-        }
-
-        const double c1 = bonds[0] * bonds[1];
-        const double c2 = bonds[span] * bonds[span + 1];
-
-        IndexType bestPos = realq1;
-        double bestScore = std::numeric_limits<double>::infinity();
-
-        for (IndexType i = 0; i < span; ++i)
-        {
-            const double bLeft = bonds[i];
-            const double bMid = bonds[i + 1];
-            const double bRight = bonds[i + 2];
-            const double localBond3 = bMid * bMid * bMid;
-            const double cutDamage = 0.5 * (prefixCut[i] + suffixCut[i]);
-            const double outerContext = 0.05 * (bLeft * bMid * bRight);
-            const double tieBreak =
-                (c2 > c1) ? (1e-6 * static_cast<double>(span - 1 - i)) : (1e-6 * static_cast<double>(i));
-            const double score = localBond3 + cutDamage + outerContext + tieBreak;
-
-            if (score < bestScore)
-            {
-                bestScore = score;
-                bestPos = realq1 + i;
-            }
-        }
-
-        return bestPos;
+        const auto bond = [&](IndexType i) -> double {
+            return i < 0 || i + 1 >= static_cast<IndexType>(qubitsMap.size()) ? 1. : double(impl.getBondDimension(i));
+        };
+        const bool hint = pairRoutingMode == 2 && size_t(nextPairA) < qubitsMap.size() &&
+                          size_t(nextPairB) < qubitsMap.size() && !detail::CheapRoutingSite(impl.gammas[realq1 + 1]) &&
+                          !detail::CheapRoutingSite(impl.gammas[realq2 - 1]);
+        return detail::EstimateMeetingPosition(
+            bond, realq1, realq2, 2,
+            pairRoutingMode == 2 && impl.limitSize ? double(impl.chi) : std::numeric_limits<double>::infinity(),
+            hint ? qubitsMap[nextPairA] : IndexType(-1), hint ? qubitsMap[nextPairB] : IndexType(-1),
+            [&](IndexType i) { return detail::ProductRoutingSite(impl.gammas[i], 2); });
     }
 
     MPSSimulatorImpl impl;
@@ -1187,6 +1609,8 @@ class MPSSimulator : public MPSSimulatorInterface,
     QC::Gates::SwapGate<MatrixClass> swapGate;
 
     bool useOptimalMeetingPosition = true;
+    int pairRoutingMode = 0;
+    IndexType nextPairA = -1, nextPairB = -1;
 
     MeetingPositionCallback meetingPositionCallback;
 

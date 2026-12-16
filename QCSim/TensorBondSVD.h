@@ -1,11 +1,13 @@
 #pragma once
 
+#include <Eigen/LU>
 #include <Eigen/SVD>
-
-#ifdef QCSIM_USE_LAPACKE
 #include <algorithm>
+#include <cmath>
 #include <complex>
 #include <limits>
+
+#ifdef QCSIM_USE_LAPACKE
 #include <stdexcept>
 
 // Netlib's C interface permits C++ callers to specify its compatible complex types.
@@ -32,6 +34,103 @@ namespace QC
 {
 namespace TensorNetworks
 {
+// Numerical rank limits which directions may survive. Their budget still
+// includes every singular value within the structural extent, including
+// the tail already filtered out. Match MakeTensorCut's normalization and
+// summation order so a reported loss at the threshold keeps the direction.
+inline Eigen::Index RankWithinDiscardedWeight(const Eigen::VectorXd &values, Eigen::Index supported, double cutoff,
+                                              Eigen::Index extent)
+{
+    extent = std::min(extent, values.size());
+    Eigen::Index kept = std::min(supported, extent);
+    if (kept <= 1 || cutoff == 0. || !(values[0] > 0.))
+        return kept;
+    const auto weight = [&](Eigen::Index i) {
+        const double ratio = values[i] / values[0];
+        return ratio * ratio;
+    };
+    double discarded = 0.;
+    for (Eigen::Index i = extent; i > kept;)
+        discarded += weight(--i);
+    double total = discarded;
+    for (Eigen::Index i = kept; i > 0;)
+        total += weight(--i);
+    while (kept > 1)
+    {
+        const double candidate = discarded + weight(kept - 1);
+        if (candidate / total >= cutoff)
+            break;
+        discarded = candidate;
+        --kept;
+    }
+    return kept;
+}
+
+// A global cutoff can erase a weak physical row even when all its entries are
+// accurate. Verify independence at the local scale before raising the rank.
+// Balance a scratch copy only. The original singular vectors, spectrum and
+// user cutoff remain in the physical metric. Pass a finite bound only when
+// support above it cannot affect rank reporting or threshold selection.
+inline Eigen::Index SupportedRank(const Eigen::MatrixXcd &input, const Eigen::VectorXd &values, Eigen::Index rank,
+                                  Eigen::Index bound = std::numeric_limits<Eigen::Index>::max())
+{
+    if (rank >= values.size() || !(values[rank] > 0.) || rank > bound)
+        return rank;
+
+    // Test the weaker rows and columns first. Ordinary dense, rank-deficient
+    // matrices need no additional factorization or matrix-sized allocation.
+    const auto magnitude = [](const std::complex<double> &z) {
+        return std::max(std::abs(z.real()), std::abs(z.imag()));
+    };
+    const auto largest = input.unaryExpr(magnitude).maxCoeff();
+    if (!(largest > 0.))
+        return rank;
+    const double limit = largest * (std::numeric_limits<double>::epsilon() * values.size() * 4.);
+    const auto weak = [limit, &magnitude](const auto &matrix) {
+        for (Eigen::Index j = 0; j < matrix.cols(); ++j)
+        {
+            double peak = 0.;
+            for (Eigen::Index i = 0; i < matrix.rows() && peak <= limit; ++i)
+                peak = std::max(peak, magnitude(matrix(i, j)));
+            if (peak > 0. && peak <= limit)
+                return true;
+        }
+        return false;
+    };
+    if (!weak(input) && !weak(input.transpose()))
+        return rank;
+
+    Eigen::MatrixXcd scaled = input;
+    const auto balance = [&magnitude](auto line) {
+        const double peak = line.unaryExpr(magnitude).maxCoeff();
+        if (peak > 0.)
+        {
+            const int shift = -std::ilogb(peak);
+            for (Eigen::Index i = 0; i < line.size(); ++i)
+                line[i] = {std::scalbn(line[i].real(), shift), std::scalbn(line[i].imag(), shift)};
+        }
+    };
+    for (Eigen::Index i = 0; i < scaled.rows(); ++i)
+        balance(scaled.row(i));
+    for (Eigen::Index j = 0; j < scaled.cols(); ++j)
+        balance(scaled.col(j));
+
+    // Demand well resolved pivots after balancing. In particular, do not
+    // restore cancellation noise in nearly dependent rows of comparable size.
+    Eigen::FullPivLU<Eigen::MatrixXcd> lu(scaled);
+    // Reserve a quarter of the significand for roundoff on the balanced
+    // matrix. A sqrt(epsilon) threshold loses resolved weak rotations.
+    const double eps = std::numeric_limits<double>::epsilon();
+    lu.setThreshold(std::sqrt(eps * std::sqrt(eps)));
+    if (lu.rank() <= rank)
+        return rank;
+    // Balancing cannot tell us where an independent direction occurs in
+    // the original spectrum. Cancellation noise can precede a still weaker
+    // isolated block. Preserve the positive tail before applying user limits.
+    while (rank < values.size() && values[rank] > 0.)
+        ++rank;
+    return rank;
+}
 #ifdef QCSIM_USE_LAPACKE
 // GESDD returns both thin factors. The Hastings update needs only V; local matrices
 // are released after each split so a large intermediate bond does not pin their storage.

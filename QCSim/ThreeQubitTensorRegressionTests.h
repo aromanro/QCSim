@@ -1169,6 +1169,455 @@ template <bool MPO> void Check()
     }
 }
 
+// A phase of 1e-13 is resolvable even though it lies below the old
+// width-dependent cutoff on the first 2 x 2048 unfolding.
+template <class Simulator> void CheckWeakTable()
+{
+    constexpr size_t width = 12;
+    std::vector<size_t> qubits(width);
+    for (size_t q = 0; q < width; ++q)
+        qubits[q] = width - 1 - q;
+    for (const size_t active : {2, 3, 12})
+    {
+        const double phase = active == 3 ? 1E-17 : 1E-13;
+        Simulator sim(width);
+        sim.ApplyGate(Gates::HadamardGate<>(), 0);
+        std::vector<Complex> table(size_t{1} << width);
+        for (size_t i = 0; i < table.size(); ++i)
+        {
+            bool odd = false;
+            for (size_t q = 0; q < width; ++q)
+                if (q < active - 1 || q + 1 == width)
+                    odd ^= ((i >> q) & 1) != 0;
+            table[i] = std::polar(1., odd ? -phase : phase);
+        }
+        sim.ApplyDiagonalGate(table, qubits);
+        const auto y = sim.ExpectationValues({"YIIIIIIIIIII"})[0];
+        Require(std::abs(y.real() / -std::sin(2. * phase) - 1.) < .01, "Wide table lost a weak phase");
+    }
+
+    // Eliminating every selector leaves the rotation target, or a scalar
+    // phase for a constant diagonal. Check the compressed table indexing too.
+    Simulator sim(5);
+    sim.ApplyGate(Gates::PauliXGate<>(), 3);
+    std::vector<double> angles(16, 0.);
+    for (size_t i = 0; i < angles.size(); ++i)
+        if (i & 4)
+            angles[i] = .8;
+    sim.ApplyMultiplexedRY(angles, 1, {2, 0, 3, 4});
+    sim.ApplyMultiplexedRY(std::vector<double>(16, -.2), 1, {2, 0, 3, 4});
+    sim.ApplyDiagonalGate(std::vector<Complex>(32, Complex(0., 1.)), {3, 1, 0, 4, 2});
+    Close(sim.GetProbability(1, false), std::pow(std::sin(.3), 2), "Idle table inputs changed an active argument");
+    if constexpr (std::is_same_v<Simulator, TensorNetworks::MPSSimulator>)
+        Close(sim.getBasisStateAmplitude(8), Complex(0., std::cos(.3)), "Constant diagonal lost its phase");
+    else
+    {
+        sim.ApplyDiagonalGate(std::vector<Complex>(32, Complex(0., .25)), {3, 1, 0, 4, 2});
+        Close(sim.Trace(), .0625, "A constant nonunitary diagonal lost its magnitude");
+    }
+}
+
+template <bool MPO, class Simulator> void CheckWideSupport()
+{
+    Simulator sim(5);
+    sim.ApplyGate(Gates::HadamardGate<>(), 0);
+    sim.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+    const Matrix before = Storage<MPO>(sim);
+    sim.setLimitBondDimension(1);
+    int cuts = 0;
+    sim.setCutObserver([&](const auto &) { ++cuts; });
+    const std::vector<size_t> wires{3, 0, 4, 1, 2};
+    for (int kind = 0; kind < 5; ++kind)
+    {
+        std::vector<Complex> table(32, 1.);
+        for (int i = 0; i < 32; ++i)
+        {
+            const int parity = i ^ (i >> 1) ^ (i >> 2) ^ (i >> 3) ^ (i >> 4);
+            if ((kind == 1 && (i & 4)) || (kind == 2 && (parity & 1)) || (kind == 3 && (i & 6) == 6) ||
+                (kind == 4 && i == 31))
+                table[i] = -1.;
+        }
+        sim.ApplyDiagonalGate(table, wires);
+        Close(Storage<MPO>(sim), before, "A wide table spent an unrelated bond");
+    }
+    sim.ApplyMCX(4, {0, 1, 2, 3});
+    sim.ApplyMCZ(4, {0, 1, 2, 3});
+    sim.ApplyMCZ(4, {0, 1, 2, 3}, 3); // live controls, target in |0>
+    sim.ApplyMultiplexedRY(std::vector<double>(16, .37), 4, {3, 0, 1, 2});
+    sim.ApplyGate(Gates::RyGate<>(-.37), 4);
+    // Exercise the product path without any fixed selector.
+    for (size_t q = 2; q < 5; ++q)
+        sim.ApplyGate(Gates::HadamardGate<>(), q);
+    std::vector<Complex> product(32, 1.);
+    for (int i = 0; i < 32; ++i)
+        for (int bit = 0; bit < 5; ++bit)
+            if (i & (1 << bit))
+                product[i] *= -1.;
+    sim.ApplyDiagonalGate(product, wires);
+    if constexpr (MPO)
+    {
+        const Matrix phased = Storage<true>(sim);
+        auto scaled = product;
+        for (auto &value : scaled)
+            value *= Complex(0., .5);
+        sim.ApplyDiagonalGate(scaled, wires);
+        Close(sim.Trace(), .25, "The common coefficient of a phase product was lost");
+        for (auto &value : scaled)
+            value *= -4.;
+        sim.ApplyDiagonalGate(scaled, wires);
+        Close(Storage<true>(sim), phased, "Reciprocal phase products did not recover the density");
+        for (int exponent : {-600, 600})
+        {
+            scaled = product;
+            for (auto &value : scaled)
+                value *= std::ldexp(1., exponent);
+            sim.ApplyDiagonalGate(scaled, wires);
+        }
+        Close(Storage<true>(sim), phased, "Extreme phase products lost the binary scale");
+    }
+    for (size_t q = 2; q < 5; ++q)
+    {
+        sim.ApplyGate(Gates::PauliZGate<>(), q);
+        sim.ApplyGate(Gates::HadamardGate<>(), q);
+    }
+    Close(Storage<MPO>(sim), before, "An idle selector or disabled control changed the state");
+    Require(cuts == 0, "A local product or disabled control emitted cuts");
+
+    // Both Bell inputs are live. A single conditional perturbation must
+    // reach the general split even when it is below roundoff in a norm.
+    sim.dontLimitBondDimension();
+    std::vector<Complex> almost(32, 1.);
+    almost[10] = Complex(1., 1E-17);
+    sim.ApplyDiagonalGate(almost, wires);
+    Require(cuts > 0, "A nonzero conditional phase was treated as a product");
+    if constexpr (MPO)
+    {
+        cuts = 0;
+        for (auto &value : almost)
+            value *= .5;
+        sim.ApplyDiagonalGate(almost, wires);
+        Require(cuts > 0, "A scaled conditional phase was treated as a product");
+        sim.ApplyDiagonalGate(std::vector<Complex>(32), wires);
+        Close(sim.Trace(), 0., "A zero diagonal filter left nonzero weight");
+    }
+
+    Simulator weak(5);
+    weak.ApplyGate(Gates::RyGate<>(2E-15), 0);
+    weak.ApplyMCX(4, {0, 1, 2, 3}, 1);
+    const double p = weak.GetProbability(4, false);
+    Require(std::abs(p / 1E-30 - 1.) < .01, "A weak occupied control was treated as disabled");
+}
+
+template <bool MPO, class Simulator> void CheckRoutedCutRollback()
+{
+    Simulator sim(4);
+    sim.ApplyGate(Gates::HadamardGate<>(), 0);
+    sim.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+    const Matrix before = Storage<MPO>(sim);
+    const auto placement = sim.getQubitsMap();
+    std::vector<Eigen::Index> bonds;
+    sim.setCutObserver([&](const auto &cut) { bonds.push_back(cut.bond); });
+    const auto filter = [&](const Gate &gate) {
+        if constexpr (MPO)
+            sim.ApplyOperatorAndNormalize(gate);
+        else
+            sim.ApplyGate(gate);
+    };
+    using Refusal = std::conditional_t<MPO, std::runtime_error, std::domain_error>;
+
+    // Both routes swap the entangled first pair before discovering that
+    // selecting |1> on the last qubit leaves nothing to normalize.
+    Matrix project = Matrix::Identity(8, 8);
+    project.topLeftCorner(4, 4).setZero();
+    project(7, 7) = -1.; // Keep the other two wires active in the routed test.
+    Throws<Refusal>([&] { filter(Gate(project, 0, 1, 2)); }, "Accepted an empty adjacent three-site branch");
+    Require(bonds.empty() && sim.getQubitsMap() == placement, "Refused adjacent filter published tentative cuts");
+    Close(Storage<MPO>(sim), before, "Refused adjacent filter changed the state");
+    Throws<Refusal>([&] { filter(Gate(project, 0, 2, 3)); }, "Accepted an empty three-site branch");
+    Require(bonds.empty() && sim.getQubitsMap() == placement, "Refused three-site route published tentative cuts");
+    Close(Storage<MPO>(sim), before, "Refused three-site route changed the state");
+
+    decltype(sim.Clone()) clone;
+    sim.SetMeetingPositionCallback([&](const auto &) {
+        clone = sim.Clone();
+        return 1;
+    });
+    project = Matrix::Identity(4, 4);
+    project.topLeftCorner(2, 2).setZero();
+    project(3, 3) = -1.;
+    Throws<Refusal>([&] { filter(Gate(project, 0, 3)); }, "Accepted an empty two-site branch");
+    Require(bonds.empty() && sim.getQubitsMap() == placement, "Refused two-site route published tentative cuts");
+    Close(Storage<MPO>(sim), before, "Refused two-site route changed the state");
+    Require(bool(clone), "Two-site filter skipped the requested route");
+    clone->ApplyGate(Gates::CNOTGate<>(), 1, 0);
+    Require(bonds == std::vector<Eigen::Index>{0}, "A clone inherited its source's pending cuts");
+
+    // Keep a scalar action on the occupied inputs while requiring a real
+    // split. An exact identity can bypass routing and has no cuts to report.
+    Matrix trial = .5 * Matrix::Identity(8, 8);
+    trial(7, 7) = -.5;
+    bonds.clear();
+    filter(Gate(trial, 0, 1, 2));
+    Require(bonds == std::vector<Eigen::Index>{1, 0}, "Adjacent filter lost or reordered its committed cuts");
+
+    bonds.clear();
+    filter(Gate(trial, 0, 2, 3));
+    Require(bonds == std::vector<Eigen::Index>{0, 2, 1}, "Committed route lost or reordered its cuts");
+    Close(Storage<MPO>(sim), before, "Committing a normalized scalar changed the state");
+}
+
+template <bool MPO, class Simulator> void CheckTriplePlacement()
+{
+    // Neither a logical exchange nor independent local gates need a join.
+    // Looking ahead to (0,4) would route (0,5) to the wrong end of the chain.
+    for (const Gate &next : {Gate(Gates::SwapGate<>(), 0, 4), Gate::Diagonal({1., -1., -1., 1.}, {0, 4}),
+                             Gate(Matrix(Gates::SwapGate<>().getRawOperatorMatrix() * .5), 0, 4)})
+    {
+        Simulator sim(6);
+        sim.SetPairRoutingMode(2);
+        sim.setLimitBondDimension(128);
+        for (int q = 0; q < 6; ++q)
+            sim.ApplyGate(Gates::RyGate<>(.75 + .119 * q), q);
+        for (int q = 0; q < 5; ++q)
+            sim.ApplyGate(Gates::CNOTGate<>(), q + 1, q);
+        auto reference = sim.Clone();
+        const std::vector<Gate> batch{Gate(Gates::CNOTGate<>(), 0, 5), Gate(Gates::RyGate<>(.037), 2), next};
+        for (const auto &step : batch)
+            reference->ApplyGate(step);
+        sim.ApplyGates(batch);
+        Require(sim.getQubitsMap() == reference->getQubitsMap(), "A local or map-only gate biased placement");
+        Close(Storage<MPO>(sim), Storage<MPO>(*reference), "Batch placement changed the logical result");
+    }
+
+    std::vector<Complex> phases(8);
+    for (int j = 0; j < 8; ++j)
+        phases[j] = std::polar(1., .18 * j * j);
+    for (const Gate &gate : {Gate::Diagonal(phases, {5, 0, 3}), Gate::MultiControlled(Gates::PauliXGate<>(), 5, {0, 3}),
+                             Gate::MultiplexedRotation(Gates::RotationAxis::Y, {.24, -.11, .46, .39}, 0, {3, 5})})
+        for (int next : {1, 3})
+        {
+            Simulator sim(6);
+            sim.SetMultithreading(false);
+            sim.SetPairRoutingMode(2);
+            sim.setLimitBondDimension(MPO ? 64 : 2);
+            sim.ApplyGate(Gates::HadamardGate<>(), 0);
+            for (int q = 1; q < 6; ++q)
+                sim.ApplyGate(Gates::CNOTGate<>(), q, q - 1);
+            // On an unmodified cat the MPO can implement the entire
+            // diagonal on one wire. Keep the same bonds but break the
+            // bit correlation so this test really exercises placement.
+            if constexpr (MPO)
+                if (gate.getStructuredGate()->kind == Gates::StructuredGate::Kind::Diagonal)
+                    sim.ApplyGate(Gates::RyGate<>(.31), 3);
+            Matrix expected = Storage<MPO>(sim);
+            const Matrix op = CompactReference(*gate.getStructuredGate(), 6);
+            if constexpr (MPO)
+                expected = (op * expected * op.adjoint()).eval();
+            else
+                expected = (op * expected).eval();
+            const auto cz = Gates::ControlledZGate<>().getRawOperatorMatrix();
+            Evolve<MPO>(expected, cz, {next, 0}, 6);
+            sim.ApplyGates({gate, Gate(cz, next, 0)});
+            Close(Storage<MPO>(sim), expected, "Triple continuation changed the logical result");
+            const auto map = sim.getQubitsMap();
+            Require(map[0] == (next == 3 ? 2 : 0) && map[5] == (next == 3 ? 4 : 5),
+                    "Triple placement did not use the next interaction");
+        }
+
+    // Entangled endpoints can give the gathered pair a wider join.
+    // Product endpoints leave the crossed ranks unchanged.
+    constexpr int d = MPO ? 4 : 2;
+    for (bool mirror : {false, true})
+    {
+        const auto site = [mirror](int i) { return mirror ? 7 - i : i; };
+        const std::array<int, 3> triple{site(0), site(2), site(4)};
+        const auto middle = [mirror](int i) {
+            const int cut = mirror ? 6 - i : i;
+            return (cut >= 0 && cut < 3) || cut == 4 ? double(MPO ? 4 : 2) : 1.;
+        };
+        using namespace TensorNetworks::detail;
+        // A rotated product can still carry the chain's virtual bond
+        // through it. Expose it at the boundary before the disjoint pair
+        // acts there. Check both orientations and a non-product control.
+        Eigen::Tensor<Complex, 3> carried(d, d, d);
+        for (int l = 0; l < d; ++l)
+            for (int p = 0; p < d; ++p)
+                for (int r = 0; r < d; ++r)
+                    carried(l, p, r) = l == r ? std::polar(.5, .13 * p) : Complex{};
+        const auto width = [=](int i) {
+            const int cut = mirror ? 6 - i : i;
+            return cut == 2 ? double(d * d) : cut >= 0 && cut < 5 ? double(d) : 1.;
+        };
+        const auto route = [&]() {
+            const auto ends = std::minmax({site(1), site(5)});
+            return EstimateMeetingPosition(width, ends.first, ends.second, d, d * d, site(3), site(4),
+                                           [&](int i) { return i == site(4) && ProductRoutingSite(carried, d); });
+        };
+        Require(route() == std::min(site(1), site(2)), "The disjoint pair missed its product boundary");
+        carried(0, 0, 1) = .01;
+        Require(route() == std::min(site(4), site(5)), "An entangled site displaced the local cost choice");
+        for (int cap : {d * d, d * d * d})
+            Require(EstimateTriplePlacement(middle, triple, site(2), site(4), d, cap, true) ==
+                        TriplePlacement::Preserve,
+                    "A shorter continuation displaced a cheaper narrow route");
+        Require(EstimateTriplePlacement(middle, triple, site(2), site(4), d, d * d, true, true) ==
+                    TriplePlacement::Preserve,
+                "A forced join exceeded the cap");
+        Require(EstimateTriplePlacement(middle, triple, site(2), site(4), d, d * d * d, true, true) ==
+                    TriplePlacement::Automatic,
+                "An exact join triggered an extra MPS sweep");
+    }
+
+    Simulator narrow(8);
+    narrow.SetMultithreading(false);
+    narrow.SetPairRoutingMode(2);
+    narrow.setLimitBondDimension(d * d);
+    for (int q : {0, 2, 7})
+        narrow.ApplyGate(Gates::HadamardGate<>(), q);
+    for (int q = 3; q <= 5; ++q)
+        narrow.ApplyGate(Gates::CNOTGate<>(), q, q - 1);
+    Matrix expected = Storage<MPO>(narrow);
+    const Gate phase = Gate::Diagonal(phases, {0, 4, 7});
+    const Matrix op = CompactReference(*phase.getStructuredGate(), 8);
+    if constexpr (MPO)
+        expected = (op * expected * op.adjoint()).eval();
+    else
+        expected = (op * expected).eval();
+    const auto cz = Gates::ControlledZGate<>().getRawOperatorMatrix();
+    Evolve<MPO>(expected, cz, {0, 3}, 8);
+    narrow.ApplyGates({phase, Gate(cz, 0, 3)});
+    Require(narrow.getQubitsMap()[7] == 5, "A product endpoint was charged an entangling swap");
+    Close(Storage<MPO>(narrow), expected, "Product continuation changed the logical result");
+
+    if constexpr (!MPO)
+    {
+        // Two entangled blocks give a wide bound for the next join.
+        // At rank two the permutation is cheaper on the gathered sites.
+        Simulator blocks(6);
+        blocks.SetMultithreading(false);
+        blocks.SetPairRoutingMode(2);
+        blocks.setLimitBondDimension(4);
+        for (int q = 0; q < 6; ++q)
+            blocks.ApplyGate(Gates::RyGate<>(.74 + .13 * q), q);
+        for (int q : {0, 1, 2, 4})
+            blocks.ApplyGate(Gates::CNOTGate<>(), q + 1, q);
+        const Gate flip = Gate::MultiControlled(Gates::PauliXGate<>(), 4, {0, 2});
+        Matrix result = CompactReference(*flip.getStructuredGate(), 6) * Storage<false>(blocks);
+        blocks.SetPairRoutingLookahead(2, 4);
+        blocks.ApplyGate(flip);
+        Require(blocks.getQubitsMap()[0] == 1, "A rank-two permutation made an unnecessary sweep");
+        Close(Storage<false>(blocks), result, "Routed rank-two permutation lost amplitudes");
+    }
+
+    Simulator routed(6);
+    for (int q : {0, 3, 5})
+        routed.ApplyGate(Gates::HadamardGate<>(), q);
+    routed.SetPairRoutingMode(2);
+    routed.SetPairRoutingLookahead(0, 1);
+    routed.setThreeQubitCutOrder(1);
+    routed.ApplyDiagonalGate(phases, {5, 0, 3});
+    Require(routed.getQubitsMap()[0] == 2, "A hint overrode the explicit three-site cut order");
+}
+
+template <bool MPO, class Simulator> void CheckSupportedControls()
+{
+    for (int order : {0, 2})
+    {
+        Simulator sim(8);
+        sim.setLimitBondDimension(MPO ? 4 : 2);
+        sim.setThreeQubitCutOrder(order);
+        sim.SetInitialQubitsMap({7, 6, 5, 4, 3, 2, 1, 0});
+        for (int q : {0, 2, 4})
+        {
+            sim.ApplyGate(Gates::HadamardGate<>(), q);
+            sim.ApplyGate(Gates::CNOTGate<>(), q + 1, q);
+        }
+        const Matrix before = Storage<MPO>(sim);
+        auto map = sim.getQubitsMap();
+        int cuts = 0;
+        sim.setCutObserver([&](const auto &) { ++cuts; });
+        sim.ApplyMCX(5, {0, 6});
+        sim.ApplyMCX(5, {6, 0}, 1);
+        sim.ApplyMCZ(6, {0, 1});
+        sim.ApplyMCZ(6, {0});
+        sim.ApplyGate(Gates::ToffoliGate<>(), 5, 6, 0);
+        sim.ApplyGate(Gates::CCZGate<>(), 0, 1, 6);
+        sim.ApplyGate(Gate(Gates::ToffoliGate<>().getRawOperatorMatrix(), 5, 0, 6));
+        sim.ApplyGate(Gates::FredkinGate<>(), 5, 0, 6);
+        sim.ApplyGate(Gates::FredkinGate<>(), 6, 7, 0);
+        sim.ApplyMultiplexedRY({0., .61, .39, .33}, 0, {6, 7});
+        Matrix filter = Matrix::Identity(2, 2);
+        filter(1, 1) = .5;
+        sim.ApplyMultiControlledGate(filter, 6, {1, 0}, 0);
+        sim.ApplyGate(Gates::PauliXGate<>(), 6);
+        sim.ApplyMCX(5, {6, 0}, 2); // open control on a one bit
+        sim.ApplyGate(Gates::PauliXGate<>(), 6);
+        Require(!cuts && map == sim.getQubitsMap(), "An inactive control changed the placement or issued a cut");
+        Close(Storage<MPO>(sim), before, "Routing an inactive control damaged a Bell pair");
+        if constexpr (MPO)
+            for (int n : {2, 3})
+            {
+                const int d = 1 << n;
+                Matrix product = Matrix::Zero(d, d);
+                for (int j = 0; j < d; ++j)
+                    product(d - 1 - j, j) = Complex(0., .5);
+                const Gate gate(product, 0, 5, 3);
+                sim.ApplyOperator(gate);
+                Close(sim.Trace(), .25, "A scaled product lost its raw weight");
+                sim.ApplyOperatorAndNormalize(gate);
+                Close(Storage<true>(sim), before, "Product postselection lost the initial weight or coherence");
+                Require(!cuts && map == sim.getQubitsMap(), "A scaled local product triggered routing");
+            }
+
+        sim.ApplyMCX(0, {6, 7}, 0);
+        Matrix product = Matrix::Zero(8, 8);
+        for (int j = 0; j < 8; ++j)
+            product(7 - j, j) = Complex(.3, .4);
+        sim.ApplyGate(Gate(product, 0, 5, 3));
+        Require(!cuts && map == sim.getQubitsMap(), "A restricted X or complex product triggered routing");
+        sim.ApplyGate(Gates::PauliXGate<>(), 6);
+        sim.ApplyGate(Gates::FredkinGate<>(), 5, 0, 6);
+        std::swap(map[0], map[5]);
+        Require(!cuts && map == sim.getQubitsMap(), "An enabled Fredkin did not reduce to a logical SWAP");
+        Eigen::VectorXcd expected = Eigen::VectorXcd::Zero(256);
+        for (int i : {0, 3, 12, 15, 48, 51, 60, 63})
+        {
+            // The two flips on 0 cancel. Flip 3, 5 and 6, then exchange 0 and 5.
+            int j = i ^ (1 << 3) ^ (1 << 5) ^ (1 << 6);
+            if ((j & 1) != ((j >> 5) & 1))
+                j ^= 1 | (1 << 5);
+            expected[j] = std::sqrt(.125) * (MPO ? Complex(.3, .4) : Complex(.6, .8));
+        }
+        if constexpr (MPO)
+            Close(Storage<true>(sim), Matrix(expected * expected.adjoint()), "Restricted density or trace");
+        else
+            Close(Storage<false>(sim), Matrix(expected), "Restricted state or complex phase");
+    }
+    Simulator weak(3);
+    weak.ApplyGate(Gates::RyGate<>(2E-8), 0);
+    weak.ApplyMCX(2, {1, 0}, 2);
+    Require(std::abs(weak.GetProbability(2, false) / 1E-16 - 1.) < .01, "Skipped a weak open control");
+}
+
+template <class Simulator> void CheckIsolatedControls()
+{
+    for (bool on : {false, true})
+    {
+        Simulator sim(6);
+        sim.SetInitialQubitsMap({5, 2, 1, 4, 3, 0});
+        const auto mapping = sim.getQubitsMap();
+        if (on)
+            sim.ApplyGate(Gates::PauliXGate<>(), 0);
+        sim.ApplyGate(Gates::CNOTGate<>(), 5, 0);
+        Require(sim.getQubitsMap() == mapping, "Routed an isolated basis control");
+        Close(sim.GetProbability(5, false), on ? 1. : 0., "Wrong target after skipping control routing");
+    }
+    Simulator sim(6);
+    sim.ApplyGate(Gates::RyGate<>(.01), 0);
+    sim.ApplyGate(Gates::CNOTGate<>(), 5, 0);
+    Close(sim.GetProbability(5, false), std::pow(std::sin(.005), 2), "Skipped a coherent control");
+}
+
 inline bool Run(bool mpo)
 {
     try
@@ -1182,7 +1631,13 @@ inline bool Run(bool mpo)
             CheckCompactGates<true, TensorNetworks::MPOSimulator>();
             CheckCompactGates<true, TensorNetworks::MPOSimulatorImpl>();
             CheckWideTables<true, TensorNetworks::MPOSimulator>();
+            CheckWideSupport<true, TensorNetworks::MPOSimulator>();
             CheckWideTables<true, TensorNetworks::MPOSimulatorImpl>();
+            CheckWeakTable<TensorNetworks::MPOSimulator>();
+            CheckIsolatedControls<TensorNetworks::MPOSimulator>();
+            CheckTriplePlacement<true, TensorNetworks::MPOSimulator>();
+            CheckSupportedControls<true, TensorNetworks::MPOSimulator>();
+            CheckRoutedCutRollback<true, TensorNetworks::MPOSimulator>();
         }
         else
         {
@@ -1191,7 +1646,13 @@ inline bool Run(bool mpo)
             CheckCompactGates<false, TensorNetworks::MPSSimulator>();
             CheckCompactGates<false, TensorNetworks::MPSSimulatorImpl>();
             CheckWideTables<false, TensorNetworks::MPSSimulator>();
+            CheckWideSupport<false, TensorNetworks::MPSSimulator>();
             CheckWideTables<false, TensorNetworks::MPSSimulatorImpl>();
+            CheckWeakTable<TensorNetworks::MPSSimulator>();
+            CheckIsolatedControls<TensorNetworks::MPSSimulator>();
+            CheckTriplePlacement<false, TensorNetworks::MPSSimulator>();
+            CheckSupportedControls<false, TensorNetworks::MPSSimulator>();
+            CheckRoutedCutRollback<false, TensorNetworks::MPSSimulator>();
         }
         std::cout << "Three-qubit tensor routing, contractions, splits and lifecycle: passed\n";
         return true;
