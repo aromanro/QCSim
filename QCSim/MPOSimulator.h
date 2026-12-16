@@ -396,6 +396,9 @@ class MPOSimulator : public MPOSimulatorInterface,
                                 controllingQubit1, controllingQubit2);
             if (TryFactoredOperator(gate, qubit, controllingQubit1, false, controllingQubit2) ||
                 TryRestrictedGate(gate.getRawOperatorMatrix(), qubit, controllingQubit1, controllingQubit2) ||
+                (!meetingPositionCallback && !bondDimensionCallback && !bondDimensionSummaryCallback &&
+                 impl.TryCorrelatedPhase(gate.getRawOperatorMatrix(), {qubitsMap[qubit], qubitsMap[controllingQubit1],
+                                                                       qubitsMap[controllingQubit2]})) ||
                 TryTripleTrain(gate.getRawOperatorMatrix(), qubit, controllingQubit1, controllingQubit2))
                 return;
             BringThreeQubitsTogether(qubit, controllingQubit1, controllingQubit2);
@@ -2193,7 +2196,8 @@ class MPOSimulator : public MPOSimulatorInterface,
         return detail::EstimateMeetingPosition(
             bond, realq1, realq2, 4,
             pairRoutingMode == 2 && impl.limitSize ? double(impl.chi) : std::numeric_limits<double>::infinity(),
-            hint ? qubitsMap[nextPairA] : IndexType(-1), hint ? qubitsMap[nextPairB] : IndexType(-1));
+            hint ? qubitsMap[nextPairA] : IndexType(-1), hint ? qubitsMap[nextPairB] : IndexType(-1),
+            [&](IndexType i) { return detail::ProductRoutingSite(impl.gammas[i], 4); });
     }
 
     MPOSimulatorImpl impl;

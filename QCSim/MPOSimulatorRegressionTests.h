@@ -2696,6 +2696,75 @@ template <class Sim> void BalancedFilterProducts()
                 }
 }
 
+inline void CorrelatedTriplePhases()
+{
+    using Complex = std::complex<double>;
+    std::vector<Complex> phases;
+    for (int i = 0; i < 8; ++i)
+        phases.push_back(std::polar(1., .07 * i * i));
+    const auto prepare = [](Simulator &sim) {
+        sim.ApplyGate(Gates::HadamardGate<>(), 0);
+        for (Index q = 1; q < 5; ++q)
+            sim.ApplyGate(Gates::CNOTGate<>(), q, q - 1);
+    };
+    for (bool keep : {false, true})
+    {
+        // The flipped cat occupies words 001 and 110 in the gate's bit order.
+        // None of the three individual sites has a fixed value.
+        Simulator sim(5);
+        sim.SetInitialQubitsMap({4, 3, 2, 1, 0});
+        sim.setKeepNonzeroSingularValues(keep);
+        sim.setLimitBondDimension(4);
+        prepare(sim);
+        sim.ApplyGate(Gates::PauliXGate<>(), 2);
+        const auto map = sim.getQubitsMap(), bonds = sim.getBondDimensions();
+        sim.ApplyDiagonalGate(phases, {2, 4, 0});
+        sim.ApplyMCZ(0, {2, 4}, 2);
+        Require(sim.getQubitsMap() == map && sim.getBondDimensions() == bonds, "Correlated phase recut the cat");
+        Matrix expected = Matrix::Zero(32, 32);
+        expected(4, 4) = expected(27, 27) = .5;
+        expected(4, 27) = -.5 * phases[1] * std::conj(phases[6]);
+        expected(27, 4) = std::conj(expected(4, 27));
+        Close(sim.getUnnormalizedDensityMatrix(), expected, "Wrong mapped phase or open control");
+
+        // Add a third word on just one density leg. A phase chosen from the
+        // opposite leg alone would incorrectly treat this as a two-word cat.
+        for (int leg : {1, 2})
+        {
+            Simulator weak(5);
+            weak.setKeepNonzeroSingularValues(keep);
+            prepare(weak);
+            Matrix transfer = Matrix::Identity(4, 4);
+            transfer(leg, 0) = 1E-10;
+            weak.ApplySuperoperator(transfer, 2);
+            weak.ApplyDiagonalGate(phases, {2, 4, 0});
+            const Matrix rho = weak.getUnnormalizedDensityMatrix();
+            const auto value = leg == 1 ? rho(4, 0) : rho(0, 4);
+            Require(std::abs(value - 5E-11 * (leg == 1 ? phases[1] : std::conj(phases[1]))) < 1E-14,
+                    "Correlated phase ignored weak ket or bra support");
+        }
+    }
+
+    for (int mode = 0; mode < 4; ++mode)
+    {
+        Simulator sim(5);
+        prepare(sim);
+        const auto map = sim.getQubitsMap();
+        int cuts = 0;
+        if (mode == 0)
+            sim.setCutObserver([&](const auto &) { ++cuts; });
+        else if (mode == 1)
+            sim.setThreeQubitCutOrder(1);
+        else if (mode == 2)
+            sim.setLimitEntanglement(.8);
+        else
+            sim.setLimitBondDimension(1);
+        sim.ApplyDiagonalGate(phases, {2, 4, 0});
+        Require(sim.getQubitsMap() != map && (mode != 0 || cuts >= 2) && (mode < 2 || sim.getMaxBondDimension() == 1),
+                "Correlated phase bypassed requested cuts");
+    }
+}
+
 inline void WeakFilterDirections()
 {
     // A cached trace cannot certify the range of a Kraus contribution.
@@ -3066,6 +3135,7 @@ inline bool Run()
         {"wide diagonal on fixed input bits", WideDiagonalSupport<Simulator>},
         {"direct wide diagonal on fixed input bits", WideDiagonalSupport<Implementation>},
         {"balanced filter products", BalancedFilterProducts<Simulator>},
+        {"correlated triple phases", CorrelatedTriplePhases},
         {"weak filter directions", WeakFilterDirections},
         {"mixed weak coherences", WeakCoherences},
         {"direct balanced filter products", BalancedFilterProducts<Implementation>},

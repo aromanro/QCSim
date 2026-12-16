@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <limits>
 #include <utility>
@@ -232,10 +233,39 @@ template <class Tensor> bool CheapRoutingSite(const Tensor &site)
     return true;
 }
 
+// Uncomputation can leave a product site between two nontrivial bonds.
+// In (left, physical, right) storage its physical slices are proportional.
+// This small, approximate test only breaks routing ties. Never use it to
+// discard entries or to prove that a split fits.
+template <class Tensor> bool ProductRoutingSite(const Tensor &site, int d)
+{
+    const auto left = site.dimension(0);
+    if (site.size() > 64 || left <= 1 || site.size() <= left * d)
+        return false;
+    const auto *v = site.data();
+    int pivot = 0;
+    for (int i = 1; i < site.size(); ++i)
+        if (std::abs(v[i]) > std::abs(v[pivot]))
+            pivot = i;
+    const double scale = std::abs(v[pivot]);
+    if (!(scale > 0.) || !std::isfinite(scale))
+        return false;
+    const auto slice = [&](int i) { return (i / left) % d; };
+    for (int i = 0; i < site.size(); ++i)
+    {
+        const auto offset = (slice(i) - slice(pivot)) * left;
+        const auto expected = (v[pivot + offset] / v[pivot]) * v[i - offset];
+        if (!(std::abs(v[i] - expected) <= 64. * std::numeric_limits<double>::epsilon() * scale))
+            return false;
+    }
+    return true;
+}
+
 // Internal bond i joins sites i and i+1. Both exterior bonds have rank one.
-template <class Index, class Bond>
-Index EstimateMeetingPosition(const Bond &bond, Index left, Index right, int d, double cap, Index nextA = -1,
-                              Index nextB = -1)
+template <class Index, class Bond, class Product = bool (*)(Index)>
+Index EstimateMeetingPosition(
+    const Bond &bond, Index left, Index right, int d, double cap, Index nextA = -1, Index nextB = -1,
+    Product product = [](Index) { return false; })
 {
     const Index span = right - left;
     if (span <= 1)
@@ -308,6 +338,18 @@ Index EstimateMeetingPosition(const Bond &bond, Index left, Index right, int d, 
         }
         prefix += crossing(a, bond(i));
         rank = advance(rank, bond(i + 1));
+    }
+    // Equal endpoint widths give the two end meetings the same cubic
+    // work. Check that the full prefix and suffix both fit. Moving an
+    // interior pair outward then gives its next split a rank-one exterior
+    // and may also detach a product site left by uncomputation.
+    if (nextA >= 0 && span >= 3 && std::abs(nextA - nextB) == 1 && cap >= d && std::isfinite(cap) && a == b &&
+        bond(left) == bond(right - 1) && rank != 0. && advance(bond(left - 1), suffix[0].rank) != 0.)
+    {
+        if (choice == right - 1 && std::max(nextA, nextB) == right - 1 && bond(right) == 1. && product(right - 1))
+            return left;
+        if (choice == left && std::min(nextA, nextB) == left + 1 && bond(left - 1) == 1. && product(left + 1))
+            return right - 1;
     }
     return choice;
 }

@@ -1403,6 +1403,12 @@ template <bool MPO, class Simulator> void CheckTriplePlacement()
             sim.ApplyGate(Gates::HadamardGate<>(), 0);
             for (int q = 1; q < 6; ++q)
                 sim.ApplyGate(Gates::CNOTGate<>(), q, q - 1);
+            // On an unmodified cat the MPO can implement the entire
+            // diagonal on one wire. Keep the same bonds but break the
+            // bit correlation so this test really exercises placement.
+            if constexpr (MPO)
+                if (gate.getStructuredGate()->kind == Gates::StructuredGate::Kind::Diagonal)
+                    sim.ApplyGate(Gates::RyGate<>(.31), 3);
             Matrix expected = Storage<MPO>(sim);
             const Matrix op = CompactReference(*gate.getStructuredGate(), 6);
             if constexpr (MPO)
@@ -1430,6 +1436,26 @@ template <bool MPO, class Simulator> void CheckTriplePlacement()
             return (cut >= 0 && cut < 3) || cut == 4 ? double(MPO ? 4 : 2) : 1.;
         };
         using namespace TensorNetworks::detail;
+        // A rotated product can still carry the chain's virtual bond
+        // through it. Expose it at the boundary before the disjoint pair
+        // acts there. Check both orientations and a non-product control.
+        Eigen::Tensor<Complex, 3> carried(d, d, d);
+        for (int l = 0; l < d; ++l)
+            for (int p = 0; p < d; ++p)
+                for (int r = 0; r < d; ++r)
+                    carried(l, p, r) = l == r ? std::polar(.5, .13 * p) : Complex{};
+        const auto width = [=](int i) {
+            const int cut = mirror ? 6 - i : i;
+            return cut == 2 ? double(d * d) : cut >= 0 && cut < 5 ? double(d) : 1.;
+        };
+        const auto route = [&]() {
+            const auto ends = std::minmax({site(1), site(5)});
+            return EstimateMeetingPosition(width, ends.first, ends.second, d, d * d, site(3), site(4),
+                                           [&](int i) { return i == site(4) && ProductRoutingSite(carried, d); });
+        };
+        Require(route() == std::min(site(1), site(2)), "The disjoint pair missed its product boundary");
+        carried(0, 0, 1) = .01;
+        Require(route() == std::min(site(4), site(5)), "An entangled site displaced the local cost choice");
         for (int cap : {d * d, d * d * d})
             Require(EstimateTriplePlacement(middle, triple, site(2), site(4), d, cap, true) ==
                         TriplePlacement::Preserve,

@@ -99,8 +99,43 @@ inline std::vector<Gate> PauliGates(const std::string &pauli)
     return gates;
 }
 
+template <class Sim> void CheckSharedSuffix()
+{
+    Sim sim(48, 1);
+    sim.ApplyGate(Gates::HadamardGate<>(), 0);
+    for (size_t q = 1; q < 48; ++q)
+        sim.ApplyGate(Gates::CNOTGate<>(), q, q - 1);
+    sim.ApplyGate(Gates::RyGate<>(.35), 26);
+    std::vector<size_t> wires(73);
+    for (size_t i = 0; i < wires.size(); ++i)
+        wires[i] = (17 * i) % 48;
+
+    for (bool broadSuffix : {false, true})
+    {
+        // The narrow prefix remains identical. The second circuit produces
+        // enough late branches to exhaust the bounded continuation cache.
+        if (broadSuffix)
+            for (size_t q = 18; q < 48; ++q)
+                sim.ApplyGate(Gates::HadamardGate<>(), q);
+        constexpr size_t shots = 313;
+        sim.SetSeed(103);
+        std::unordered_map<std::vector<bool>, size_t> reference;
+        for (size_t i = 0; i < shots; ++i)
+        {
+            const auto one = sim.SampleCountsMany(wires, 1);
+            Require(one.size() == 1, "A scalar tensor draw must return one outcome");
+            ++reference[one.begin()->first];
+        }
+        const auto next = sim.MeasureNoCollapse();
+        sim.SetSeed(103);
+        Require(sim.SampleCountsMany(wires, shots) == reference && sim.MeasureNoCollapse() == next,
+                "Repeated tensor prefixes changed the sampled outcomes or subsequent draw");
+    }
+}
+
 template <class Sim> void CheckSamplingBatch()
 {
+    CheckSharedSuffix<Sim>();
     Sim sim(70, 1);
     for (size_t q : {0, 3, 6, 14, 65, 68})
         sim.ApplyGate(Gates::HadamardGate<>(), q);

@@ -1599,7 +1599,8 @@ class MPSSimulator : public MPSSimulatorInterface,
         return detail::EstimateMeetingPosition(
             bond, realq1, realq2, 2,
             pairRoutingMode == 2 && impl.limitSize ? double(impl.chi) : std::numeric_limits<double>::infinity(),
-            hint ? qubitsMap[nextPairA] : IndexType(-1), hint ? qubitsMap[nextPairB] : IndexType(-1));
+            hint ? qubitsMap[nextPairA] : IndexType(-1), hint ? qubitsMap[nextPairB] : IndexType(-1),
+            [&](IndexType i) { return detail::ProductRoutingSite(impl.gammas[i], 2); });
     }
 
     MPSSimulatorImpl impl;

@@ -859,6 +859,83 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         return ProjectedSlice(gamma.data(), gamma.dimension(0), gamma.dimension(3));
     }
 
+    // On correlated bits a three-site diagonal may act as a single phase, even
+    // when no bit is fixed. Check only narrow connected intervals where the
+    // proof is inexpensive, and leave explicitly requested cuts unchanged.
+    bool TryCorrelatedPhase(const MatrixClass &gate, const std::array<IndexType, 3> &sites)
+    {
+        if (threeQubitCutOrder || cutObserver || (limitEntanglement && singularValueThreshold > 0.))
+            return false;
+        for (int j = 0; j < 8; ++j)
+            if (std::abs(std::norm(gate(j, j)) - 1.) > 8. * std::numeric_limits<double>::epsilon())
+                return false;
+        const auto bounds = std::minmax_element(sites.begin(), sites.end());
+        const IndexType first = *bounds.first, last = *bounds.second;
+        if (last - first >= 256 || gammas[first].dimension(0) > 4 || gammas[last].dimension(3) > 4)
+            return false;
+        for (IndexType q = first; q < last; ++q)
+        {
+            const IndexType width = gammas[q].dimension(3);
+            if (width == 1 || width > 4 || (limitSize && width > chi))
+                return false;
+        }
+        for (int j = 0; j < 8; ++j)
+            for (int i = 0; i < 8; ++i)
+                if (i != j && gate(i, j) != std::complex<double>{})
+                    return false;
+
+        // Each virtual index carries sets of possible three-bit strings for
+        // ket (low byte) and bra (high byte). Ignore cancellations and exterior
+        // constraints: this can only enlarge the sets and force a fallback.
+        std::array<unsigned, 4> paths{0xffff, 0xffff, 0xffff, 0xffff};
+        for (IndexType q = first; q <= last; ++q)
+        {
+            const auto &gamma = gammas[q];
+            const IndexType L = gamma.dimension(0), R = gamma.dimension(3);
+            const unsigned ones = q == sites[0] ? 0xaa : q == sites[1] ? 0xcc : q == sites[2] ? 0xf0 : 0;
+            std::array<unsigned, 4> next{};
+            for (int p = 0; p < 4; ++p)
+            {
+                const unsigned ket = (p & 1) ? ones : (ones ^ 255u);
+                const unsigned bra = (p & 2) ? ones : (ones ^ 255u);
+                const unsigned mask = ones ? ket | (bra << 8) : 0xffffu;
+                for (IndexType r = 0; r < R; ++r)
+                {
+                    const auto *line = gamma.data() + (4 * r + p) * L;
+                    for (IndexType l = 0; l < L; ++l)
+                        if (line[l] != std::complex<double>{})
+                            next[r] |= paths[l] & mask;
+                }
+            }
+            paths = next;
+        }
+        const unsigned both = paths[0] | paths[1] | paths[2] | paths[3];
+        const unsigned occupied = (both & 255u) | (both >> 8);
+        if (!occupied || occupied == 255)
+            return false;
+        for (int j = 0; j < 3; ++j)
+        {
+            std::complex<double> phase[2]{1., 1.};
+            bool seen[2]{}, matches = true;
+            for (int i = 0; i < 8 && matches; ++i)
+                if (occupied & (1u << i))
+                {
+                    const int bit = (i >> j) & 1;
+                    matches = !seen[bit] || phase[bit] == gate(i, i);
+                    phase[bit] = gate(i, i);
+                    seen[bit] = true;
+                }
+            if (matches)
+            {
+                MatrixClass local(2, 2);
+                local << phase[0], 0., 0., phase[1];
+                ApplyValidatedOperator(local, 1, sites[j], 0, true);
+                return true;
+            }
+        }
+        return false;
+    }
+
     // On either side of the target the bond is a mismatch flag propagated
     // inward from zero at the outer edge. At the target only (0,0) applies U.
     // This still uses rank two but never forms 1 + (U - 1) on an enabled path.
