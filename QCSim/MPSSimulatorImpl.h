@@ -2658,7 +2658,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         return rank;
     }
 
-    // rankBound is the largest bond the caller can keep, see SupportBound.
+    // rankBound limits the support check only. See SupportBound.
     SplitFactors ComputeSplitSVD(const MatrixClass &input, bool preserveSupport = false,
                                  IndexType rankBound = std::numeric_limits<IndexType>::max())
     {
@@ -4519,11 +4519,14 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         canonicalBond = qubit1;
     }
 
-    // The cap KeptBondDimension imposes after any threshold. A numerical rank above it is cut
-    // to it, so the weak-support test cannot change the split.
+    // DiscardedWeight sums the entire supported tail before KeptBondDimension
+    // imposes either cap. Observers also need the rank before those limits.
     IndexType SupportBound(bool applyUserCompression,
                            IndexType maxBondDimension = std::numeric_limits<IndexType>::max()) const
     {
+        if (applyUserCompression && (cutObserver || (limitEntanglement && singularValueThreshold > 0. &&
+                                                     truncationMode == TruncationMode::DiscardedWeight)))
+            return std::numeric_limits<IndexType>::max();
         return applyUserCompression && limitSize ? std::min(maxBondDimension, chi) : maxBondDimension;
     }
 

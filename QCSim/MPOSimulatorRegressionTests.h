@@ -2822,6 +2822,40 @@ inline void WeakFilterDirections()
             }
 }
 
+inline void CappedWeakTail()
+{
+    // Copying a partially dephased bit produces four independent Schmidt
+    // directions with relative sizes near 1, 2^-46, 2^-46 and 2^-52. Only
+    // counting the last direction puts the rank-one loss above this budget.
+    constexpr double budget = 0x1p-91 + 0x1p-105;
+    Matrix copy = Matrix::Zero(8, 8);
+    for (int i = 0; i < 8; ++i)
+        copy(i & 1 ? i ^ 6 : i, i) = 1.;
+    for (int n : {2, 3})
+        for (bool observe : {false, true})
+            for (double cutoff : {0., budget})
+            {
+                Simulator sim(n);
+                sim.ApplyGate(Gates::RyGate<>(0x1p-25), 0);
+                sim.ApplyPhaseFlipNoise(0, .5 - 0x1p-21);
+                sim.setLimitBondDimension(2);
+                sim.setLimitEntanglement(cutoff);
+                sim.setThreeQubitCutOrder(1);
+                std::vector<TensorNetworks::TensorCut> cuts;
+                if (observe)
+                    sim.setCutObserver([&](const auto &cut) { cuts.push_back(cut); });
+                if (n == 2)
+                    sim.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+                else
+                    sim.ApplyGate(Gates::AppliedGate<>(copy, 0, 1, 2));
+                Require(sim.getBondDimensions()[0] == 2, "MPO discarded a supported weight before applying the cap");
+                if (observe)
+                    Require(cuts.size() == size_t(n - 1) && cuts[0].numericalRank == 4 && cuts[0].retainedRank == 2 &&
+                                cuts[0].discardedWeight < budget,
+                            "MPO cap changed the supported rank or discarded weight");
+            }
+}
+
 inline void WeakCoherences()
 {
     // A trace check alone misses errors between two distinct weak
@@ -3137,6 +3171,7 @@ inline bool Run()
         {"balanced filter products", BalancedFilterProducts<Simulator>},
         {"correlated triple phases", CorrelatedTriplePhases},
         {"weak filter directions", WeakFilterDirections},
+        {"capped weak tail", CappedWeakTail},
         {"mixed weak coherences", WeakCoherences},
         {"direct balanced filter products", BalancedFilterProducts<Implementation>},
         {"scaled operator range", ScaledOperatorRange},

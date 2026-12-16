@@ -695,6 +695,41 @@ inline void CheckStagedPairs()
     }
 }
 
+inline void CheckCappedWeakTail()
+{
+    // Swapping the inner halves of two Bell pairs makes the four filter
+    // coefficients the Schmidt spectrum up to a common factor. The smallest
+    // is below the global rank threshold but has an independent physical row.
+    Matrix filter = Matrix::Zero(4, 4);
+    filter(0, 0) = 1.;
+    filter(1, 2) = filter(2, 1) = 0x1p-46;
+    filter(3, 3) = 0x1p-52;
+    // The two middle weights sum to 2^-91. Adding the last weight
+    // (2^-104) crosses this budget, so a second direction must survive.
+    constexpr double budget = 0x1p-91 + 0x1p-105;
+    for (bool observe : {false, true})
+        for (double cutoff : {0., budget})
+        {
+            MPSSimulator sim(4);
+            for (int q : {0, 2})
+            {
+                sim.ApplyGate(Gates::HadamardGate<>(), q);
+                sim.ApplyGate(Gates::CNOTGate<>(), q + 1, q);
+            }
+            sim.setLimitBondDimension(2);
+            sim.setLimitEntanglement(cutoff);
+            std::vector<TensorNetworks::TensorCut> cuts;
+            if (observe)
+                sim.setCutObserver([&](const auto &cut) { cuts.push_back(cut); });
+            sim.ApplyKrausOperator({filter}, .25, 1, 2);
+            Require(sim.getBondDimensions()[1] == 2, "MPS discarded a supported weight before applying the cap");
+            if (observe)
+                Require(cuts.size() == 1 && cuts[0].numericalRank == 4 && cuts[0].retainedRank == 2 &&
+                            cuts[0].discardedWeight < budget,
+                        "MPS cap changed the supported rank or discarded weight");
+        }
+}
+
 inline void CheckCutObserver()
 {
     MPSSimulator sim(2);
@@ -823,6 +858,7 @@ inline bool Run()
         CheckWeakDirections();
         CheckGaugeSupport();
         CheckRectangularFilter();
+        CheckCappedWeakTail();
         CheckCutObserver();
         CheckRoutedObserverAssignment();
         CheckLogicalPermutations();

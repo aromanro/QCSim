@@ -37,8 +37,8 @@ namespace TensorNetworks
 // A global cutoff can erase a weak physical row even when all its entries are
 // accurate. Verify independence at the local scale before raising the rank.
 // Balance a scratch copy only. The original singular vectors, spectrum and
-// user cutoff remain in the physical metric. A rank above the caller's bound
-// is cut to that bound whatever the weaker lines support, so it needs no test.
+// user cutoff remain in the physical metric. Pass a finite bound only when
+// support above it cannot affect rank reporting or threshold selection.
 inline Eigen::Index SupportedRank(const Eigen::MatrixXcd &input, const Eigen::VectorXd &values, Eigen::Index rank,
                                   Eigen::Index bound = std::numeric_limits<Eigen::Index>::max())
 {
