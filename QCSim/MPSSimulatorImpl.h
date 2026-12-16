@@ -2646,10 +2646,11 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     };
 
     template <class Solver>
-    IndexType SolverRank(const Solver &solver, const MatrixClass &input, bool preserveSupport = false) const
+    IndexType SolverRank(const Solver &solver, const MatrixClass &input, bool preserveSupport = false,
+                         IndexType rankBound = std::numeric_limits<IndexType>::max()) const
     {
         if (!preserveSupport && !keepNonzeroSingularValues)
-            return SupportedRank(input, solver.singularValues(), solver.rank());
+            return SupportedRank(input, solver.singularValues(), solver.rank(), rankBound);
         const auto &values = solver.singularValues();
         IndexType rank = values.size();
         while (rank > 0 && values[rank - 1] == 0.)
@@ -2657,7 +2658,9 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         return rank;
     }
 
-    SplitFactors ComputeSplitSVD(const MatrixClass &input, bool preserveSupport = false)
+    // rankBound is the largest bond the caller can keep, see SupportBound.
+    SplitFactors ComputeSplitSVD(const MatrixClass &input, bool preserveSupport = false,
+                                 IndexType rankBound = std::numeric_limits<IndexType>::max())
     {
 #ifdef USE_FAST_SVD
         if (input.rows() >= blockSizeLimit || input.cols() >= blockSizeLimit)
@@ -2665,13 +2668,14 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             ComputeTensorBondSVD(SVD, input, enableMultithreading);
             if (SVD.info() != Eigen::Success)
                 throw std::runtime_error("MPS bond SVD failed (non-finite or numerically invalid input)");
-            return {SVD.matrixV(), SVD.singularValues(), SolverRank(SVD, input, preserveSupport)};
+            return {SVD.matrixV(), SVD.singularValues(), SolverRank(SVD, input, preserveSupport, rankBound)};
         }
 #endif
         jacobiSVD.compute(input);
         if (jacobiSVD.info() != Eigen::Success)
             throw std::runtime_error("MPS bond SVD failed (non-finite or numerically invalid input)");
-        return {jacobiSVD.matrixV(), jacobiSVD.singularValues(), SolverRank(jacobiSVD, input, preserveSupport)};
+        return {jacobiSVD.matrixV(), jacobiSVD.singularValues(),
+                SolverRank(jacobiSVD, input, preserveSupport, rankBound)};
     }
 
     // Measurement or routing can leave one physical slice of the right site exactly zero. The left
@@ -2680,7 +2684,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     // occupied columns and embed V with exact zeros, preserving orthogonality even for small singular
     // values. The metric factors never mix the two physical slices.
     SplitFactors SplitWithSupport(const MatrixClass &theta, const MatrixClass &weighted, MatrixClass &expandedV,
-                                  bool interleaved = false, bool preserveSupport = false)
+                                  bool interleaved = false, bool preserveSupport = false,
+                                  IndexType rankBound = std::numeric_limits<IndexType>::max())
     {
         // Pair splits pack columns as s*R+r. Three-site splits use s+2*r.
         const IndexType R = theta.cols() / 2, stride = interleaved ? 2 : 1;
@@ -2690,11 +2695,11 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         const IndexType second = interleaved ? 1 : R;
         const bool absent0 = EmptyPhysicalSlice(slice(theta, 0)), absent1 = EmptyPhysicalSlice(slice(theta, second));
         if (absent0 == absent1)
-            return ComputeSplitSVD(weighted, preserveSupport);
+            return ComputeSplitSVD(weighted, preserveSupport, rankBound);
 
         const IndexType start = absent0 ? second : 0;
         const MatrixClass compact = slice(weighted, start);
-        auto factors = ComputeSplitSVD(compact, preserveSupport);
+        auto factors = ComputeSplitSVD(compact, preserveSupport, rankBound);
         expandedV.setZero(2 * R, factors.V.cols());
         for (IndexType r = 0; r < R; ++r)
             expandedV.row(start + stride * r) = factors.V.row(r);
@@ -2708,7 +2713,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         {
             while (factors.rank > 0 && factors.values[factors.rank - 1] < cutoff)
                 --factors.rank;
-            factors.rank = SupportedRank(compact, factors.values, factors.rank);
+            factors.rank = SupportedRank(compact, factors.values, factors.rank, rankBound);
         }
         return {expandedV, factors.values, factors.rank};
     }
@@ -2737,7 +2742,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         if (leftLambda)
             weighted = ThreeSite::Weighted(*unweighted, leftLambda, leftDimension);
         MatrixClass expandedV;
-        const auto [V, values, rank] = SplitWithSupport(theta, leftLambda ? weighted : *unweighted, expandedV, true);
+        const auto [V, values, rank] =
+            SplitWithSupport(theta, leftLambda ? weighted : *unweighted, expandedV, true, false, SupportBound(true));
         const IndexType kept = KeptBondDimension(values, rank, true);
         if (cut)
             *cut = MakeTensorCut(0, theta.rows(), theta.cols(), values, rank, kept);
@@ -4010,9 +4016,9 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         const bool capped = tryCapped && !cutObserver && TryCappedSpectrum(weighted, expandedV, retained);
         // The capped solver returns only the retained vectors, and succeeds
         // only if it also found a resolved discarded direction.
-        const auto [VmatrixFull, SvaluesFull, numericalRank] = capped
-                                                                   ? SplitFactors{expandedV, retained, retained.size()}
-                                                                   : SplitWithSupport(thetaMatrix, weighted, expandedV);
+        const auto [VmatrixFull, SvaluesFull, numericalRank] =
+            capped ? SplitFactors{expandedV, retained, retained.size()}
+                   : SplitWithSupport(thetaMatrix, weighted, expandedV, false, false, SupportBound(true));
         const IndexType sz = KeptBondDimension(SvaluesFull, numericalRank, true);
 
         LambdaType newLambda = SvaluesFull.head(sz);
@@ -4281,6 +4287,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         }
         if (count < 2)
             return 0;
+        const IndexType rankBound = SupportBound(true);
 #pragma omp parallel for num_threads(count) schedule(static)
         for (int i = 0; i < count; ++i)
         {
@@ -4295,7 +4302,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                 p.theta = ConstructTheta(gates[offset + i], p.first, false, false, p.reversed);
                 MatrixClass expanded;
                 const MatrixClass weighted = WeightBySchmidt(p.theta, p.first);
-                const auto split = worker.SplitWithSupport(p.theta, p.first ? weighted : p.theta, expanded);
+                const auto split =
+                    worker.SplitWithSupport(p.theta, p.first ? weighted : p.theta, expanded, false, false, rankBound);
                 p.rank = split.rank;
                 p.values = split.values;
                 p.V = split.V.leftCols(std::max<IndexType>(1, split.rank));
@@ -4389,7 +4397,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         // policy there so numerical null vectors do not spoil the next basis.
         FinishSplit(thetaMatrix, qubit1, qubit2, applyUserCompression, maxBondDimension,
                     SplitWithSupport(thetaMatrix, qubit1 == 0 ? thetaMatrix : weightedTheta, expandedV, false,
-                                     purpose == SplitPurpose::Gauge));
+                                     purpose == SplitPurpose::Gauge,
+                                     SupportBound(applyUserCompression, maxBondDimension)));
     }
 
     void FinishSplit(const MatrixClass &thetaMatrix, IndexType qubit1, IndexType qubit2, bool applyUserCompression,
@@ -4508,6 +4517,14 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         gammas[qubit1] = std::move(newLeft);
         gammas[qubit2] = std::move(newRight);
         canonicalBond = qubit1;
+    }
+
+    // The cap KeptBondDimension imposes after any threshold. A numerical rank above it is cut
+    // to it, so the weak-support test cannot change the split.
+    IndexType SupportBound(bool applyUserCompression,
+                           IndexType maxBondDimension = std::numeric_limits<IndexType>::max()) const
+    {
+        return applyUserCompression && limitSize ? std::min(maxBondDimension, chi) : maxBondDimension;
     }
 
     // Apply the threshold to the entire numerical spectrum before imposing a cap.

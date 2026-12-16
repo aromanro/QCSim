@@ -326,10 +326,13 @@ For repeated noncollapsing MPO samples of sparse subsets, enable
 consumes one draw per distinct requested site in physical order. The default
 preserves the original seeded sequence through the last requested site.
 
-Both concrete simulators use the local bond-cost estimate by default.
-With optimal meeting positions enabled, `SetUseBondCostRouting(false)`
-selects the leftmost smallest intervening bond. An explicit meeting-position
-callback keeps priority. A different route can change lossy results.
+With optimal meeting positions enabled, both concrete simulators bring a
+distant pair together at the leftmost smallest intervening bond by default
+(pair routing mode 0, the same rule as the GPU library).
+`SetUseBondCostRouting(true)` or `SetPairRoutingMode(1)` selects the local
+bond-cost estimate instead, and mode 2 the cap-aware one. An explicit
+meeting-position callback keeps priority. A different route can change
+lossy results.
 
 Both concrete simulators accept `setCutObserver(callback)`. The callback
 takes a `const QC::TensorNetworks::TensorCut &` for two-site SVD decisions,

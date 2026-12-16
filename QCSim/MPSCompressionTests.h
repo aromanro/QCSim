@@ -764,8 +764,8 @@ inline void CheckMeetingPolicy()
     MPSSimulator sim(6);
     sim.ApplyGate(Gates::HadamardGate<>(), 4);
     sim.ApplyGate(Gates::CNOTGate<>(), 5, 4);
-    Require(sim.GetUseBondCostRouting(), "The MPS default routing cost model changed");
-    Require(sim.GetPairRoutingMode() == 1 && sim.SetPairRoutingMode(2) && !sim.SetPairRoutingMode(-1) &&
+    Require(!sim.GetUseBondCostRouting(), "The MPS default routing policy changed");
+    Require(sim.GetPairRoutingMode() == 0 && sim.SetPairRoutingMode(2) && !sim.SetPairRoutingMode(-1) &&
                 !sim.SetPairRoutingMode(3) && sim.Clone()->GetPairRoutingMode() == 2,
             "The MPS cap-aware routing policy was not preserved");
     {

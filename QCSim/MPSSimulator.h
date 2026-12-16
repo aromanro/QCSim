@@ -1609,7 +1609,7 @@ class MPSSimulator : public MPSSimulatorInterface,
     QC::Gates::SwapGate<MatrixClass> swapGate;
 
     bool useOptimalMeetingPosition = true;
-    int pairRoutingMode = 1;
+    int pairRoutingMode = 0;
     IndexType nextPairA = -1, nextPairB = -1;
 
     MeetingPositionCallback meetingPositionCallback;

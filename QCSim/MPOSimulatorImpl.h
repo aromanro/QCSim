@@ -2454,7 +2454,8 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             ThreeSite::ScalePowerOfTwo(scaled, -exponent);
         }
         const auto &values = exponent ? scaled : raw;
-        const IndexType rank = SupportedRank(input, values, NumericalRank(values, nonzero, threshold));
+        const IndexType rank = SupportedRank(input, values, NumericalRank(values, nonzero, threshold),
+                                             limitSize ? chi : std::numeric_limits<IndexType>::max());
         IndexType kept =
             limitEntanglement ? ComputeCompressedRank(values, rank, truncationMode, singularValueThreshold) : rank;
         kept = std::max<IndexType>(1, limitSize ? std::min(chi, kept) : kept);
@@ -2956,8 +2957,12 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         if (valuesExponent)
             ThreeSite::ScalePowerOfTwo(Svalues, -valuesExponent);
 
+        // Neither bound lets a weakly supported tail above it survive, so it needs no test there.
+        const IndexType supportBound =
+            applyUserCompression && limitSize ? std::min<IndexType>(chi, rankBound) : rankBound;
         const IndexType numericalRank = std::min<IndexType>(
-            SupportedRank(svdMatrix, Svalues, NumericalRank(Svalues, nonzeroValues, rankThreshold)), rankBound);
+            SupportedRank(svdMatrix, Svalues, NumericalRank(Svalues, nonzeroValues, rankThreshold), supportBound),
+            rankBound);
 
         // If user-requested compression is enabled, further reduce the rank according to
         // the configured truncation mode, applied on the (still descending-sorted) singular values.
