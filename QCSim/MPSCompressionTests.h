@@ -407,6 +407,55 @@ inline void CheckRectangularFilter()
                         "A rectangular exterior changed the weak draw");
                 Close(sim.getRegisterStorage(), expected, "A rectangular exterior changed the conditional state");
             }
+
+    // The target pair is entangled. With a tilted copy the two
+    // exterior states also overlap. Compare with the stored input
+    // immediately before postselection, including preparation error.
+    for (bool positive : {false, true})
+        for (int witness : {1, 2})
+            for (double angle : {0., .7})
+                for (bool pair : {false, true})
+                {
+                    const int target = 3 - witness, copy = witness == 1 ? 0 : 3, other = 3 - copy;
+                    MPSSimulator sim(4);
+                    sim.setKeepNonzeroSingularValues(positive);
+                    sim.ApplyGate(Gates::HadamardGate<>(), witness);
+                    sim.ApplyGate(Gates::CNOTGate<>(), target, witness);
+                    sim.ApplyGate(Gates::HadamardGate<>(), witness);
+                    sim.ApplyGate(Gates::HadamardGate<>(), target);
+                    if (angle)
+                        sim.ApplyGate(Gates::RyGate<>(angle), copy);
+                    sim.ApplyGate(Gates::CNOTGate<>(), copy, witness);
+                    sim.ApplyGate(Gates::HadamardGate<>(), other);
+                    sim.ApplyGate(Gates::ControlledZGate<>(), target, other);
+                    const double eta = 0x1p-52, draw = eta * eta;
+                    Matrix damp = Matrix::Identity(2, 2);
+                    const int steps = positive ? 52 : 1;
+                    damp(0, 0) = steps == 1 ? eta : .5;
+                    for (int step = 0; step < steps; ++step)
+                        sim.ApplyKrausOperator({damp}, .2, witness);
+                    const Vector input = sim.getRegisterStorage();
+                    double population = 0.;
+                    for (int i = 0; i < 16; ++i)
+                        if (!(i & (1 << target)))
+                            population += std::norm(input[i]);
+                    Close(sim.GetProbability(target) / population, 1., "Inconsistent weak marginal");
+                    const int d = pair ? 4 : 2;
+                    Matrix k = Matrix::Identity(d, d), c = Matrix::Zero(d, d);
+                    for (int i = 1; i < d; i += 2)
+                    {
+                        k(i, i) = Complex(0, i == 1 ? eta : -eta);
+                        c(i, i) = std::sqrt(1. - draw);
+                    }
+                    std::vector<int> sites{target};
+                    if (pair)
+                        sites.push_back(other);
+                    const Vector expected = ApplyDense(input, k, sites).normalized();
+                    const auto selected = pair ? sim.ApplyKrausOperator({k, c}, draw, target, other)
+                                               : sim.ApplyKrausOperator({k, c}, draw, target);
+                    Require(selected == 0, "Inconsistent weak branch choice");
+                    Close(sim.getRegisterStorage(), expected, "Inconsistent weak conditional amplitudes");
+                }
 }
 
 inline void CheckLogicalPermutations()

@@ -421,12 +421,10 @@ class MPSSimulator : public MPSSimulatorInterface,
             const auto &matrix = gate.getRawOperatorMatrix();
             if (!matrix.allFinite())
                 throw std::invalid_argument("Gate matrix contains a non-finite value");
-            // An isolated basis control has no entanglement to transport. Test
-            // exact zeros in both the tensor and the controlled matrix, so a
-            // small amplitude or coupling still takes the ordinary route.
             // Keep the advertised routing callbacks on their original path.
             if (useOptimalMeetingPosition && !meetingPositionCallback && !bondDimensionCallback &&
-                !bondDimensionSummaryCallback && gate.isUnitary() && TryIsolatedControl(matrix, qubit1, qubit2))
+                !bondDimensionSummaryCallback && gate.isUnitary() &&
+                TryRestrictedGate(matrix, qubit, controllingQubit1))
                 return;
             if (!gate.isUnitary() && NeedsRoutingRollback(&matrix, 1))
             {
@@ -531,24 +529,23 @@ class MPSSimulator : public MPSSimulatorInterface,
         return true;
     }
 
-    bool TryIsolatedControl(const MatrixClass &matrix, IndexType target, IndexType control)
+    bool TryRestrictedGate(const MatrixClass &matrix, IndexType first, IndexType second, IndexType third = 0)
     {
-        const auto &site = impl.gammas[control];
-        if (site.dimension(0) != 1 || site.dimension(2) != 1)
+        const IndexType sites[] = {first, second, third};
+        MatrixClass reduced;
+        int active[2];
+        const int count =
+            RestrictedGate(matrix, [&](int j) { return impl.BasisBit(qubitsMap[sites[j]]); }, active, reduced);
+        if (count < 0)
             return false;
-        const bool zero = site(0, 0, 0) != 0., one = site(0, 1, 0) != 0.;
-        if (zero == one)
-            return false;
-        for (IndexType i = 0; i < 2; ++i)
-            for (IndexType j = 0; j < 4; ++j)
-                if (matrix(i, j) != double(i == j) || matrix(j, i) != double(i == j))
-                    return false;
-        if (one)
+        if (count == 2)
+            ApplyGate(Gates::TwoQubitsGate<MatrixClass>(reduced), sites[active[0]], sites[active[1]]);
+        else
         {
-            const Eigen::Matrix2cd u = matrix.bottomRightCorner(2, 2);
-            if (!(u.adjoint() * u).isIdentity(32. * std::numeric_limits<double>::epsilon()))
-                return false;
-            impl.ApplySingleQubitUnitary(target, u);
+            if (count == 1)
+                MPSSimulator::ApplyGate(Gates::SingleQubitGate<MatrixClass>(reduced), sites[active[0]]);
+            if (bondDimensionCallback || bondDimensionSummaryCallback)
+                NotifyBondDimensions();
         }
         return true;
     }
@@ -569,16 +566,21 @@ class MPSSimulator : public MPSSimulatorInterface,
         if ((matrix.array() == std::complex<double>{}).all())
             throw std::domain_error("A zero three-qubit operator cannot produce a normalized MPS");
         bool delegatedPair = false;
-        const IndexType sites[] = {qubit, controllingQubit1, controllingQubit2};
-        if ((gate.isControlled() &&
-             InactiveControlledTriple(matrix, [&](int j) { return impl.BasisBit(qubitsMap[sites[j]]); })) ||
-            TryFactoredGate(matrix, qubit, controllingQubit1, controllingQubit2, &delegatedPair))
+        if (TryFactoredGate(matrix, qubit, controllingQubit1, controllingQubit2, &delegatedPair))
         {
             if (!delegatedPair && (bondDimensionCallback || bondDimensionSummaryCallback))
                 NotifyBondDimensions();
             return;
         }
-        if (!ThreeSite::IsUnitary(matrix))
+        const bool unitary = ThreeSite::IsUnitary(matrix);
+        // A general routed gate is also the reference for per-swap
+        // notifications on normalized filters. Keep that contract, as
+        // well as the existing shortcut for named controlled gates.
+        const bool observed = meetingPositionCallback || bondDimensionCallback || bondDimensionSummaryCallback;
+        if (unitary && (!observed || gate.isControlled()) &&
+            TryRestrictedGate(matrix, qubit, controllingQubit1, controllingQubit2))
+            return;
+        if (!unitary)
         {
             WithRoutingRollback(
                 [&]() {

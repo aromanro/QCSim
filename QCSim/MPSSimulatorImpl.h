@@ -1380,6 +1380,12 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                 rightValid = std::max(rightValid, qubit);
                 if (strong || (!rankOne && (gain > 4. || rho.determinant().real() <= DensityRounding)))
                     BalanceAmplifiedSite(qubit);
+                // Several moderate filters can produce the same contrast
+                // as a single strong attenuation. Inspect the stored slices.
+                if (!strong && !rankOne &&
+                    ((drawn(0, 0) == 0. && drawn(1, 1) == 0.) || (drawn(0, 1) == 0. && drawn(1, 0) == 0.)) &&
+                    WeakPhysicalSlices(gammas[qubit]) && !ExposeFilteredNeighbor(qubit, qubit + 1))
+                    ExposeFilteredNeighbor(qubit, qubit - 1);
                 // A projection leaves the site in one state. Split again
                 // where the projection left it, after any large transfer.
                 if (rankOne)
@@ -2347,25 +2353,108 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             }
     }
 
+    // After attenuation, an entangled neighbor can hold a small physical
+    // population in the difference of two large virtual contributions.
+    // Contract that bond before rounding the exterior against a prefix.
+    // Keep an orthonormal exterior and transfer the small amplitudes to
+    // the neighbor. The branch draw and the update then see the same rows.
+    bool ExposeFilteredNeighbor(IndexType site, IndexType target)
+    {
+        if (target < 0 || target >= static_cast<IndexType>(gammas.size()))
+            return false;
+        const bool left = site < target;
+        const IndexType begin = std::min(site, target);
+        auto &a = gammas[begin], &b = gammas[begin + 1];
+        const IndexType rows = 2 * a.dimension(0), cols = 2 * b.dimension(2);
+        if (a.dimension(2) != 2 || rows <= 2 || cols <= 2)
+            return false;
+        Eigen::Map<MatrixClass> first(a.data(), rows, 2), second(b.data(), 2, cols);
+        MatrixClass pair(rows, cols);
+        TransferSite(Eigen::Map<MatrixClass>(pair.data(), rows, cols), first, second, true);
+        if (!left)
+            pair.transposeInPlace();
+
+        // Start with the largest column. Choose the most independent
+        // second column by angle so a small magnitude does not hide it.
+        IndexType pivot = 0;
+        Eigen::VectorXd norms(pair.cols());
+        double peak[2]{};
+        for (IndexType j = 0; j < pair.cols(); ++j)
+        {
+            const int bit = left ? j % 2 : j >= pair.cols() / 2;
+            norms[j] = pair.col(j).stableNorm();
+            if (!std::isfinite(norms[j]))
+                return false;
+            peak[bit] = std::max(peak[bit], norms[j]);
+            if (norms[j] > norms[pivot])
+                pivot = j;
+        }
+        if (!(std::min(peak[0], peak[1]) > 0. && std::min(peak[0], peak[1]) <= 0x1p-8 * std::max(peak[0], peak[1])))
+            return false;
+        MatrixClass basis(pair.rows(), 2);
+        basis.col(0) = pair.col(pivot) / norms[pivot];
+        double largest = 0.;
+        VectorClass direction(pair.rows());
+        for (IndexType j = 0; j < pair.cols(); ++j)
+            if (j != pivot && norms[j] > 0.)
+            {
+                direction = pair.col(j) / norms[j];
+                direction -= basis.col(0).dot(direction) * basis.col(0);
+                const double length = direction.norm();
+                if (length > largest)
+                {
+                    basis.col(1) = direction;
+                    largest = length;
+                }
+            }
+        if (!(largest > .125))
+            return false;
+        basis.col(1) /= largest;
+        MatrixClass transfer = basis.adjoint() * pair;
+        for (IndexType j = 0; j < pair.cols(); ++j)
+        {
+            const double residual = (basis * transfer.col(j) - pair.col(j)).stableNorm();
+            if (!(residual <= 64. * std::numeric_limits<double>::epsilon() * norms[j]))
+                return false;
+        }
+        if (left)
+        {
+            first = basis;
+            second = transfer;
+        }
+        else
+        {
+            first = transfer.transpose();
+            second = basis.transpose();
+        }
+        leftValid = std::min(leftValid, begin);
+        rightValid = std::max(rightValid, begin + 1);
+        return true;
+    }
+
     // An attenuated physical slice on a two-dimensional bond can be
     // smaller than a residual from a fused multiply-add in a dense read.
     // Use the same compensated contraction as the next filter. The
     // contrast only selects arithmetic and never drops a component.
+    static bool WeakPhysicalSlices(const GammaType &g)
+    {
+        if (g.dimension(0) != 2 && g.dimension(2) != 2)
+            return false;
+        const auto peak = [&](int bit) {
+            const auto slice = Slice(g, bit);
+            return std::max(slice.real().cwiseAbs().maxCoeff(), slice.imag().cwiseAbs().maxCoeff());
+        };
+        const double a = peak(0), b = peak(1);
+        return a && b && std::min(a, b) <= 0x1p-16 * std::max(a, b);
+    }
+
     bool HasWeakPair() const
     {
         if (!gaugeMode || gaugeForReads)
             return false;
         for (const auto &g : gammas)
-            if (g.dimension(0) == 2 || g.dimension(2) == 2)
-            {
-                const auto peak = [&](int bit) {
-                    const auto slice = Slice(g, bit);
-                    return std::max(slice.real().cwiseAbs().maxCoeff(), slice.imag().cwiseAbs().maxCoeff());
-                };
-                const double a = peak(0), b = peak(1);
-                if (a && b && std::min(a, b) <= 0x1p-16 * std::max(a, b))
-                    return true;
-            }
+            if (WeakPhysicalSlices(g))
+                return true;
         return false;
     }
 

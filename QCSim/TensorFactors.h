@@ -99,11 +99,13 @@ inline bool ExactLocalProduct(const Eigen::MatrixXcd &matrix, Eigen::MatrixXcd l
     if (!(peak >= 0.0625 && peak <= 1. + 32. * std::numeric_limits<double>::epsilon()))
         return false;
     // In a local product, toggling one input cannot change the other output factors.
+    bool monomial = peak >= 1. - 32. * std::numeric_limits<double>::epsilon();
     for (int q = 0; q < n; ++q)
     {
         const int bit = 1 << q;
         if (at(pivot, bit) == 0. && at(pivot ^ bit, bit) == 0.)
             return false;
+        monomial = monomial && at(pivot ^ bit, 0) == 0. && at(pivot, bit) == 0.;
     }
     std::complex<double> f[3][4];
     auto remaining = at(pivot, 0);
@@ -118,7 +120,13 @@ inline bool ExactLocalProduct(const Eigen::MatrixXcd &matrix, Eigen::MatrixXcd l
             const auto v = at(r | ((i & 1) << q), (i >> 1) << q);
             if (std::abs(v.real()) > 2. || std::abs(v.imag()) > 2.)
                 return false;
-            f[q][i] = q + 1 < n ? v / length : v / at(pivot, 0) * remaining;
+            // A monomial product can keep its common phase on the last
+            // wire. Repeated division of the phase can spoil an otherwise
+            // exact reconstruction. Verify every matrix entry below.
+            if (monomial)
+                f[q][i] = q + 1 == n ? v : v == at(pivot, 0) ? 1. : v / at(pivot, 0);
+            else
+                f[q][i] = q + 1 < n ? v / length : v / at(pivot, 0) * remaining;
         }
         const auto *u = f[q];
         const double tol = 32. * std::numeric_limits<double>::epsilon();
@@ -126,7 +134,8 @@ inline bool ExactLocalProduct(const Eigen::MatrixXcd &matrix, Eigen::MatrixXcd l
               std::abs(std::norm(u[2]) + std::norm(u[3]) - 1.) <= tol &&
               std::abs(std::conj(u[0]) * u[2] + std::conj(u[1]) * u[3]) <= tol))
             return false;
-        remaining /= u[(pivot >> q) & 1];
+        if (!monomial)
+            remaining /= u[(pivot >> q) & 1];
     }
     for (int c = 0; c < dim; ++c)
         for (int r = 0; r < dim; ++r)
@@ -270,18 +279,51 @@ inline bool FactorPairMap(const Eigen::MatrixXcd &matrix, Eigen::MatrixXcd &a, E
         return false;
     a.resize(4, 4);
     b.resize(4, 4);
-    for (int i = 0; i < 16; ++i)
+    const auto exact = [&] {
+        for (int j = 0; j < 16; ++j)
+        {
+            const auto v = b.data()[j];
+            // Sparse permutation channels have only four live columns.
+            if (v == 0.)
+            {
+                for (int i = 0; i < 16; ++i)
+                    if (at(i, j) != 0.)
+                        return false;
+                continue;
+            }
+            for (int i = 0; i < 16; ++i)
+            {
+                const auto u = a.data()[i];
+                if (u * v != at(i, j) || (at(i, j) == 0. && u != 0.))
+                    return false;
+            }
+        }
+        return true;
+    };
+    // Only one orientation may round-trip the pivot division exactly.
+    const auto pivot = at(x, y);
+    for (bool reverse : {false, true})
     {
-        a.data()[i] = at(i, y);
-        b.data()[i] = at(x, i) / at(x, y);
-    }
-    for (int j = 0; j < 16; ++j)
         for (int i = 0; i < 16; ++i)
         {
-            const auto u = a.data()[i], v = b.data()[j];
-            if (u * v != at(i, j) || (at(i, j) == 0. && u != 0. && v != 0.))
-                return false;
+            a.data()[i] = reverse && pivot != 1. ? at(i, y) / pivot : at(i, y);
+            b.data()[i] = reverse || pivot == 1. ? at(x, i) : at(x, i) / pivot;
         }
-    return true;
+        if (exact())
+            return true;
+        if (pivot == 1.)
+            break;
+    }
+    // For independent channels, trace out the other output on |0><0|.
+    // This also recovers dyadic factors when neither ratio is representable.
+    const auto total = (at(0, 0) + at(3, 0)) + (at(0, 3) + at(3, 3));
+    if (total == 0. || !std::isfinite(total.real()) || !std::isfinite(total.imag()))
+        return false;
+    for (int i = 0; i < 16; ++i)
+    {
+        a.data()[i] = at(i, 0) + at(i, 3);
+        b.data()[i] = (at(0, i) + at(3, i)) / total;
+    }
+    return exact();
 }
 } // namespace QC::TensorNetworks::detail

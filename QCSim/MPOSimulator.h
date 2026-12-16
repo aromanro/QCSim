@@ -394,17 +394,8 @@ class MPOSimulator : public MPOSimulatorInterface,
         {
             ThreeSite::Validate(gate.getRawOperatorMatrix(), static_cast<IndexType>(impl.getNrQubits()), qubit,
                                 controllingQubit1, controllingQubit2);
-            const IndexType sites[] = {qubit, controllingQubit1, controllingQubit2};
-            if (gate.isControlled() && InactiveControlledTriple(gate.getRawOperatorMatrix(), [&](int j) {
-                    const int slice = impl.ProjectedSlice(impl.gammas[qubitsMap[sites[j]]]);
-                    return slice < 0 ? -1 : slice / 3;
-                }))
-            {
-                if (bondDimensionCallback || bondDimensionSummaryCallback)
-                    NotifyBondDimensions();
-                return;
-            }
-            if (TryFactoredOperator(gate, qubit, controllingQubit1, false, controllingQubit2))
+            if (TryFactoredOperator(gate, qubit, controllingQubit1, false, controllingQubit2) ||
+                TryRestrictedGate(gate.getRawOperatorMatrix(), qubit, controllingQubit1, controllingQubit2))
                 return;
             BringThreeQubitsTogether(qubit, controllingQubit1, controllingQubit2);
             impl.ApplyGate(gate, qubitsMap[qubit], qubitsMap[controllingQubit1], qubitsMap[controllingQubit2]);
@@ -1347,26 +1338,31 @@ class MPOSimulator : public MPOSimulatorInterface,
         return {qubit1, qubit2};
     }
 
-    // Only skip routing for an isolated, exact basis projector and a certified
-    // controlled unitary. A small population or coherence is not a known bit.
-    bool TryIsolatedControl(const MatrixClass &matrix, IndexType target, IndexType control)
+    // Both density indices must select one basis value. A small
+    // population or coherence on the other bit still matters.
+    bool TryRestrictedGate(const MatrixClass &matrix, IndexType first, IndexType second, IndexType third = 0)
     {
-        const auto &site = impl.gammas[control];
-        if (site.dimension(0) != 1 || site.dimension(3) != 1)
+        const IndexType sites[] = {first, second, third};
+        MatrixClass reduced;
+        int active[2];
+        const int count = RestrictedGate(
+            matrix,
+            [&](int j) {
+                const int slice = impl.ProjectedSlice(impl.gammas[qubitsMap[sites[j]]]);
+                return slice < 0 ? -1 : slice / 3;
+            },
+            active, reduced);
+        if (count < 0)
             return false;
-        const int slice = MPOSimulatorImpl::ProjectedSlice(site.data(), 1, 1);
-        if (slice < 0)
-            return false;
-        for (IndexType i = 0; i < 2; ++i)
-            for (IndexType j = 0; j < 4; ++j)
-                if (matrix(i, j) != double(i == j) || matrix(j, i) != double(i == j))
-                    return false;
-        const Eigen::Matrix2cd u = matrix.bottomRightCorner(2, 2);
-        constexpr double tolerance = 32. * std::numeric_limits<double>::epsilon();
-        if (MPOSimulatorImpl::MaxAbs(u) > 1. + tolerance || !(u.adjoint() * u).isIdentity(tolerance))
-            return false;
-        if (slice == 3)
-            impl.ApplyValidatedOperator(u, 1, target, 0);
+        if (count == 2)
+            ApplyGate(Gates::TwoQubitsGate<MatrixClass>(reduced), sites[active[0]], sites[active[1]]);
+        else
+        {
+            if (count == 1)
+                MPOSimulator::ApplyGate(Gates::SingleQubitGate<MatrixClass>(reduced), sites[active[0]]);
+            if (bondDimensionCallback || bondDimensionSummaryCallback)
+                NotifyBondDimensions();
+        }
         return true;
     }
 
@@ -1408,9 +1404,9 @@ class MPOSimulator : public MPOSimulatorInterface,
         return peak <= impl.chi / 2 && peak > impl.chi / 4;
     }
 
-    // Two Pauli products with different flip masks can share a single
-    // classical label across the interval. Keep the two paths separate,
-    // including on coherences, so there are no cross terms.
+    // Two Pauli products can share a single label across the interval.
+    // Distinct flips use a classical branch. Equal flips use the first
+    // site's diagonal/off-diagonal index to avoid cancellation.
     bool TryCorrelatedPaulis(const MatrixClass &map, IndexType a, IndexType b)
     {
         if (!PreferTwoPaths(a, b))
@@ -1424,23 +1420,41 @@ class MPOSimulator : public MPOSimulatorInterface,
             const double p = map(row, 0).real();
             if (!p)
                 continue;
-            if (count == 2 || p < 0x1p-32 || p > 1.)
+            if (count == 2 || p < 0x1p-32 || p > 1. + 32 * std::numeric_limits<double>::epsilon())
                 return false;
             weight[count] = p;
             flip[count] = mask;
             phase[count++] = int(map(row ^ 1, 1).real() < 0.) + 2 * int(map(row ^ 2, 2).real() < 0.);
         }
-        if (count != 2 || std::abs(weight[0] + weight[1] - 1.) > 32 * std::numeric_limits<double>::epsilon())
+        const bool sharedFlip = count == 1;
+        if (sharedFlip)
+        {
+            // After a common sign on the high wire the coefficients are
+            // [sum, difference, difference, sum]. The two probabilities
+            // are nonnegative iff |difference| <= sum.
+            const int row = 5 * flip[0];
+            weight[1] = map(row ^ 1, 1).real();
+            if (!(std::abs(weight[1]) < weight[0]))
+                return false;
+            flip[1] = flip[0];
+            phase[0] = phase[1] = map(row ^ 3, 3).real() < 0. ? 2 : 0;
+        }
+        else if (count != 2)
+            return false;
+        if (std::abs((sharedFlip ? weight[0] : weight[0] + weight[1]) - 1.) >
+            32 * std::numeric_limits<double>::epsilon())
             return false;
         for (int col = 0; col < 16; ++col)
             for (int row = 0; row < 16; ++row)
             {
                 double expected = 0.;
-                for (int k = 0; k < 2; ++k)
+                for (int k = 0; k < (sharedFlip ? 1 : 2); ++k)
                     if ((row ^ col) == 5 * flip[k])
                     {
-                        const int odd = (col ^ (col >> 2)) & phase[k];
-                        expected = odd == 1 || odd == 2 ? -weight[k] : weight[k];
+                        const int bits = (col ^ (col >> 2)) & 3;
+                        const int odd = bits & phase[k];
+                        const double value = weight[sharedFlip ? int(bits == 1 || bits == 2) : k];
+                        expected = odd == 1 || odd == 2 ? -value : value;
                     }
                 if (map(row, col) != expected)
                     return false;
@@ -1466,7 +1480,13 @@ class MPOSimulator : public MPOSimulatorInterface,
                     for (int bra = 0; bra < 2; ++bra)
                     {
                         const double sign = ket != bra && (phase[k] & mask) ? -1. : 1.;
-                        const double scale = q == first ? sign * weight[k] : sign;
+                        double scale = sign;
+                        if (sharedFlip && q == first && k != int(ket != bra))
+                            continue;
+                        if (sharedFlip && q == last)
+                            scale *= weight[k ^ int(ket != bra)];
+                        else if (!sharedFlip && q == first)
+                            scale *= weight[k];
                         for (IndexType r = 0; r < R; ++r)
                             for (IndexType l = 0; l < L; ++l)
                                 dst(l + (q == first ? 0 : k * L), ket ^ x, bra ^ x, r + (q == last ? 0 : k * R)) =
@@ -1585,7 +1605,7 @@ class MPOSimulator : public MPOSimulatorInterface,
             ValidateOperatorQubits(qubitsNumber, qubit, controllingQubit1);
             const auto target = qubitsMap[qubit], control = qubitsMap[controllingQubit1];
             if (std::abs(target - control) > 1 && op.isUnitary() &&
-                TryIsolatedControl(op.getRawOperatorMatrix(), target, control))
+                TryRestrictedGate(op.getRawOperatorMatrix(), qubit, controllingQubit1))
                 return;
         }
 

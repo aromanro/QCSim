@@ -1234,6 +1234,29 @@ inline void SharedBasisMixtures()
     for (const auto &[bits, weight] : states)
         Close(wide.getBasisStateProbability(bits), weight / 2080., "High bits collided in a shared mixture");
     Close(wide.Trace(), 1., "Shared mixture was not normalized");
+
+    // Six independent bits, each repeated three times. Fixed padding
+    // cannot change the optimal eight paths on either side of the center.
+    for (int offset : {0, 24, 48})
+    {
+        Simulator padded(66);
+        states.clear();
+        for (int i = 0; i < 64; ++i)
+        {
+            std::vector<bool> bits(66);
+            for (int j = 0; j < 18; ++j)
+                bits[offset + j] = ((i >> (j / 3)) & 1) != 0;
+            states.emplace_back(std::move(bits), i + 1.);
+        }
+        padded.setToMixtureOfBasisStates(states);
+        Require(padded.getMaxBondDimension() == 8, "Fixed padding changed the mixture width");
+        padded.ApplyGate(Gates::CNOTGate<>(), offset + 9, offset + 8);
+        for (auto &[bits, weight] : states)
+        {
+            bits[offset + 9] = bits[offset + 9] != bits[offset + 8];
+            Close(padded.getBasisStateProbability(bits), weight / 2080., "Padded mixture lost a path after CX");
+        }
+    }
 }
 
 inline void BalancedSuperoperators()
@@ -1486,32 +1509,87 @@ inline void SeparatedNoiseChannels()
         Close(sim.getBasisStateMatrixElement(33, 33), .5, "Independent flip was lost");
     }
 
-    for (bool correlated : {false, true})
+    enum class Channel
+    {
+        Product,
+        SharedFlip,
+        UnequalProduct,
+        ScaledProduct,
+        SharedPhase,
+        OppositePhase
+    };
+    for (auto channel : {Channel::Product, Channel::SharedFlip, Channel::UnequalProduct, Channel::ScaledProduct,
+                         Channel::SharedPhase, Channel::OppositePhase})
         for (bool direct : {false, true})
             for (int first : {0, 5})
             {
-                Simulator sim(6), reference(6);
+                if (!direct && channel == Channel::ScaledProduct)
+                    continue;
+                const bool correlated = channel == Channel::SharedFlip || channel == Channel::SharedPhase ||
+                                        channel == Channel::OppositePhase;
+                Simulator sim(6);
                 sim.setLimitBondDimension(correlated ? 8 : 4);
-                for (auto *s : {&sim, &reference})
-                    for (int q : {0, 2, 4})
-                    {
-                        s->ApplyGate(Gates::HadamardGate<>(), q);
-                        s->ApplyGate(Gates::CNOTGate<>(), q + 1, q);
-                    }
-                // Independent I/Y and I/X choices or a single shared I/ YX draw.
-                // The imaginary factor checks conjugation and the signs of coherences.
-                std::vector<Matrix> ops;
-                Matrix map = Matrix::Zero(16, 16);
-                for (int mask : {0, 1, 2, 3})
+                for (int q : {0, 2, 4})
                 {
-                    if (correlated && mask != 0 && mask != 3)
-                        continue;
-                    const double c = correlated ? (mask ? .8 : .6) : .5;
+                    sim.ApplyGate(Gates::HadamardGate<>(), q);
+                    sim.ApplyGate(Gates::CNOTGate<>(), q + 1, q);
+                }
+                std::vector<Matrix> ops;
+                Matrix map = Matrix::Zero(16, 16), expected = Matrix::Zero(64, 64);
+                const auto add = [&](int mask, int phase, double c) {
                     auto &k = ops.emplace_back(Matrix::Zero(4, 4));
+                    Eigen::VectorXcd v = Eigen::VectorXcd::Zero(64);
+                    const int flip = ((mask & 1) << first) | ((mask >> 1) << (5 - first));
                     for (int i = 0; i < 4; ++i)
-                        k(i ^ mask, i) = (mask & 1) ? std::complex<double>(0., (i & 1) ? -c : c) : c;
+                    {
+                        const int odd = phase & i;
+                        const double sign = odd == 1 || odd == 2 ? -1. : 1.;
+                        k(i ^ mask, i) = (mask & 1) ? std::complex<double>(0., sign * c) : sign * c;
+                    }
                     for (int i = 0; i < 16; ++i)
                         map(i ^ (5 * mask), i) += k((i & 3) ^ mask, i & 3) * std::conj(k((i >> 2) ^ mask, i >> 2));
+                    for (int x : {0, 3, 12, 15, 48, 51, 60, 63})
+                    {
+                        const int i = ((x >> first) & 1) | (((x >> (5 - first)) & 1) << 1);
+                        v[x ^ flip] = k(i ^ mask, i);
+                    }
+                    expected += v * v.adjoint() / 8.;
+                };
+                if (channel == Channel::Product)
+                    for (int mask : {0, 1, 2, 3})
+                        add(mask, mask & 1, .5);
+                else if (channel == Channel::SharedFlip)
+                {
+                    add(0, 0, .6);
+                    add(3, 1, .8);
+                }
+                else if (channel == Channel::UnequalProduct || channel == Channel::ScaledProduct)
+                {
+                    // Independent flips with probabilities 1/8 and 7/32.
+                    // Squared amplitudes sum exactly to (175,25,49,7)/256.
+                    const int low = first ? 2 : 1;
+                    const int flip = channel == Channel::ScaledProduct ? (3 ^ low) : 0;
+                    for (int i : {13, 2, 1, 1})
+                        add(flip, 0, i / 16.);
+                    add(flip ^ low, 0, 5. / 16.);
+                    add(flip ^ (3 ^ low), 0, 7. / 16.);
+                    for (int i : {2, 1, 1, 1})
+                        add(flip ^ 3, 0, i / 16.);
+                }
+                else if (channel == Channel::SharedPhase)
+                {
+                    for (int phase : {0, 0, 3, 3})
+                        add(0, phase, .5);
+                }
+                else
+                {
+                    add(1, 1, .6);
+                    add(1, 2, .8);
+                }
+                if (channel == Channel::ScaledProduct)
+                {
+                    map *= 8.;
+                    expected *= 8.;
                 }
                 int cuts = 0;
                 sim.setCutObserver([&](const auto &) { ++cuts; });
@@ -1520,14 +1598,11 @@ inline void SeparatedNoiseChannels()
                     sim.ApplySuperoperator(map, first, 5 - first);
                 else
                     sim.ApplyKrausOperators(ops, first, 5 - first);
-                reference.ApplySuperoperator(map, first, 5 - first);
                 Require(!cuts && initial == sim.getQubitsMap(), "Unexpected routing of a separable or shared draw");
-                Close(sim.getUnnormalizedDensityMatrix(), reference.getUnnormalizedDensityMatrix(),
-                      "Wrong independent or correlated channel");
-                for (auto *s : {&sim, &reference})
-                    s->ApplyGate(Gates::CNOTGate<>(), 1, 0);
-                Close(sim.getUnnormalizedDensityMatrix(), reference.getUnnormalizedDensityMatrix(),
-                      "Incorrect gauge after channel");
+                Close(sim.getUnnormalizedDensityMatrix(), expected, "Wrong independent or correlated channel");
+                sim.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+                expected = DenseApply(expected, Gates::CNOTGate<>().getRawOperatorMatrix(), 1, 0);
+                Close(sim.getUnnormalizedDensityMatrix(), expected, "Incorrect gauge after channel");
             }
 }
 
@@ -2611,6 +2686,77 @@ inline void WeakFilterDirections()
             }
 }
 
+inline void WeakCoherences()
+{
+    // A trace check alone misses errors between two distinct weak
+    // components. Amplify the first returned density independently.
+    const double t = std::ldexp(1.1, -100);
+    for (int n : {2, 3})
+        for (int cap : {2, 4, 128})
+            for (bool keep : {false, true})
+            {
+                Simulator sim(n);
+                sim.setLimitBondDimension(cap);
+                sim.setKeepNonzeroSingularValues(keep);
+                sim.setThreeQubitCutOrder(keep ? 2 : 1);
+                int cuts = 0;
+                sim.setCutObserver([&](const auto &) { ++cuts; });
+                const int d = 1 << n;
+                Eigen::VectorXcd v = Eigen::VectorXcd::Zero(d);
+                v[0] = v[d - 1] = 1.;
+                v[1] = .5;
+                v[d - 2] = std::complex<double>(0., .75);
+                Matrix k = Matrix::Identity(d, d), gain = k;
+                for (int i = 1; i < d; ++i)
+                    if (v[i] != std::complex<double>{})
+                    {
+                        k(i, 0) = t * v[i];
+                        gain(i, i) = 1. / t;
+                    }
+                sim.ApplyOperator(Gates::AppliedGate<>(k, 0, 1, 2));
+                Require(cuts == n - 1 && sim.getMaxBondDimension() == std::min(cap, 4),
+                        "Weak coherence update did not respect cuts and cap");
+                if (cap < 4)
+                    continue;
+                Matrix expected = v * v.adjoint();
+                Close(Matrix(gain * sim.getUnnormalizedDensityMatrix() * gain), expected,
+                      "Mixed coherences lost at first split");
+                const Gates::AppliedGate<> inverse(gain, 0, 1, 2);
+                if (cap == 128)
+                {
+                    sim.ApplyOperatorAndNormalize(inverse);
+                    expected /= 2.8125;
+                }
+                else
+                    sim.ApplyOperator(inverse);
+                Close(sim.getUnnormalizedDensityMatrix(), expected, "Mixed coherences lost after inverse gain");
+                sim.ReCanonicalize();
+                Close(sim.getUnnormalizedDensityMatrix(), expected, "Mixed coherences lost after transport");
+            }
+
+    // The last target shares a Bell pair with a spectator. Exactly
+    // nine coordinates are independent across the second updated bond.
+    Simulator spectator(4);
+    spectator.setLimitBondDimension(16);
+    spectator.ApplyGate(Gates::HadamardGate<>(), 2);
+    spectator.ApplyGate(Gates::CNOTGate<>(), 3, 2);
+    Matrix k = Matrix::Identity(8, 8), gain = k;
+    k(1, 0) = .5 * t;
+    k(6, 0) = std::complex<double>(0., .75 * t);
+    k(7, 0) = t;
+    gain(1, 1) = gain(6, 6) = gain(7, 7) = 1. / t;
+    spectator.ApplyOperator(Gates::AppliedGate<>(k, 0, 1, 2));
+    Require(spectator.getMaxBondDimension() >= 9 && spectator.getMaxBondDimension() <= 16,
+            "Lost independent coordinates on a nontrivial exterior");
+    spectator.ApplyOperator(Gates::AppliedGate<>(gain, 0, 1, 2));
+    Eigen::VectorXcd v = Eigen::VectorXcd::Zero(16);
+    v[0] = v[7] = v[12] = 1.;
+    v[1] = .5;
+    v[6] = std::complex<double>(0., .75);
+    Close(spectator.getUnnormalizedDensityMatrix(), Matrix(.5 * v * v.adjoint()),
+          "Weak coherence with an exterior Bell pair");
+}
+
 inline void ScaledOperatorRange()
 {
     // Do not materialize the intermediate trace: its exponent can lie outside
@@ -2847,6 +2993,7 @@ inline bool Run()
         {"direct wide diagonal on fixed input bits", WideDiagonalSupport<Implementation>},
         {"balanced filter products", BalancedFilterProducts<Simulator>},
         {"weak filter directions", WeakFilterDirections},
+        {"mixed weak coherences", WeakCoherences},
         {"direct balanced filter products", BalancedFilterProducts<Implementation>},
         {"scaled operator range", ScaledOperatorRange},
         {"repeated raw filters", RepeatedRawFilters},

@@ -38,14 +38,31 @@ template <class BitOf> bool InactiveControl(const Gates::StructuredGate &gate, c
     return false;
 }
 
-// Named three-site gates (including Toffoli and Fredkin) expose a dense
-// matrix. Check all supported input columns rather than assuming an
-// ordering or a particular number of controls from the gate's name.
-template <class Matrix, class BitOf> bool InactiveControlledTriple(const Matrix &matrix, const BitOf &bitOf)
+// A fixed wire may be removed only if it cannot change on output. Verify
+// the off-block entries exactly. The remaining matrix is in the original
+// little-endian order and can be an identity, local gate or logical SWAP.
+template <class Matrix, class BitOf>
+int RestrictedGate(const Matrix &matrix, const BitOf &bitOf, int active[2], Matrix &reduced)
 {
-    int fixed = 0, ones = 0;
-    for (int j = 0; j < 3; ++j)
+    const int d = static_cast<int>(matrix.rows()), n = d == 4 ? 2 : 3;
+    // The mask for a column includes every bit that can change on
+    // output. A dense gate changing all bits on every input needs no
+    // support query.
+    int changes[8]{}, alwaysChanged = d - 1;
+    for (int c = 0; c < d; ++c)
     {
+        for (int r = 0; r < d; ++r)
+            if (matrix(r, c) != 0.)
+                changes[c] |= r ^ c;
+        alwaysChanged &= changes[c];
+    }
+    if (alwaysChanged == d - 1)
+        return -1;
+    int fixed = 0, ones = 0;
+    for (int j = 0; j < n; ++j)
+    {
+        if (alwaysChanged & (1 << j))
+            continue;
         const int bit = bitOf(j);
         if (bit >= 0)
         {
@@ -53,14 +70,47 @@ template <class Matrix, class BitOf> bool InactiveControlledTriple(const Matrix 
             ones |= bit << j;
         }
     }
+    // A Fredkin with equal fixed targets is inactive even when the
+    // control is unknown. Test the fixed bits together. Releasing any
+    // bit enlarges the block, so also check all newly admitted columns.
+    while (fixed)
+    {
+        int keep = fixed;
+        for (int c = 0; c < d; ++c)
+            if ((c & fixed) == ones)
+                keep &= ~changes[c];
+        if (keep == fixed)
+            break;
+        fixed = keep;
+        ones &= fixed;
+    }
     if (!fixed)
-        return false;
-    for (int col = 0; col < 8; ++col)
-        if ((col & fixed) == ones)
-            for (int row = 0; row < 8; ++row)
-                if (matrix(row, col) != double(row == col))
-                    return false;
-    return true;
+        return -1;
+    if (fixed == d - 1)
+    {
+        const auto z = matrix(ones, ones);
+        if (z == 1.)
+            return 0;
+        active[0] = 0;
+        reduced = z * Matrix::Identity(2, 2);
+        return 1;
+    }
+    int index[4], dimension = 0, count = 0;
+    for (int j = 0; j < n; ++j)
+        if (!(fixed & (1 << j)))
+            active[count++] = j;
+    for (int j = 0; j < d; ++j)
+        if ((j & fixed) == ones)
+            index[dimension++] = j;
+    reduced.resize(dimension, dimension);
+    bool identity = true;
+    for (int c = 0; c < dimension; ++c)
+        for (int r = 0; r < dimension; ++r)
+        {
+            reduced(r, c) = matrix(index[r], index[c]);
+            identity &= reduced(r, c) == double(r == c);
+        }
+    return identity ? 0 : count;
 }
 
 // The operator of a diagonal or multiplexed gate on many qubits, as a chain of site matrices.

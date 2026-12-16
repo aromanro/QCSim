@@ -1074,28 +1074,41 @@ class MPOSimulatorBase : public MPOSimulatorInterface
         if (terms > std::numeric_limits<size_t>::max() / (sites.size() + 1))
             throw std::length_error("MPO mixture path table is too large");
         std::vector<IndexType> paths(terms * (sites.size() + 1)), edge(2 * terms);
+        // Each frontier grows monotonically. Compare the next widths so
+        // that long runs of fixed or repeated bits cannot bias a tie. Moving
+        // the center one site changes storage by the width difference times
+        // the sum of the two outer widths. Cache the unchosen frontier.
         size_t first = 0, last = sites.size() - 1;
-        IndexType left = 1, right = 1;
-        while (first < last)
-        {
-            // Grow the narrower end. When only a cluster of sites varies,
-            // the weight tensor then lies inside that cluster.
-            const bool forward = left < right || (left == right && first < sites.size() - last);
-            const size_t q = forward ? first++ : last--;
-            const auto *source = paths.data() + terms * (forward ? q : q + 1);
-            auto *labels = paths.data() + terms * (forward ? q + 1 : q);
-            auto &width = forward ? left : right;
+        std::vector<IndexType> prefix(terms), suffix(terms);
+        const auto extend = [&](size_t q, size_t sourceBond, IndexType width, auto &labels) {
+            const auto *source = paths.data() + terms * sourceBond;
             std::fill_n(edge.begin(), 2 * width, IndexType{-1});
             IndexType count = 0;
-            for (size_t k = 0; k < states.size(); ++k)
+            for (size_t k = 0; k < terms; ++k)
             {
                 auto &id = edge[2 * source[k] + states[k][q]];
                 if (id < 0)
                     id = count++;
                 labels[k] = id;
             }
-            bonds[forward ? q : q - 1] = LambdaType::Ones(count);
-            width = count;
+            return count;
+        };
+        IndexType left = extend(first, first, 1, prefix);
+        IndexType right = extend(last, last + 1, 1, suffix);
+        while (first < last)
+        {
+            const bool forward = left < right || (left == right && first < sites.size() - last);
+            const size_t cut = forward ? ++first : last--;
+            const auto &labels = forward ? prefix : suffix;
+            std::copy_n(labels.data(), terms, paths.data() + terms * cut);
+            bonds[cut - 1] = LambdaType::Ones(forward ? left : right);
+            if (first < last)
+            {
+                if (forward)
+                    left = extend(first, first, left, prefix);
+                else
+                    right = extend(last, last + 1, right, suffix);
+            }
         }
 
         // Allocate every changed shape before touching the old state.

@@ -1366,21 +1366,21 @@ template <bool MPO, class Simulator> void CheckRoutedCutRollback()
     Close(Storage<MPO>(sim), before, "Committing a normalized scalar changed the state");
 }
 
-template <bool MPO, class Simulator> void CheckDisabledControls()
+template <bool MPO, class Simulator> void CheckSupportedControls()
 {
     for (int order : {0, 2})
     {
-        Simulator sim(7);
+        Simulator sim(8);
         sim.setLimitBondDimension(MPO ? 4 : 2);
         sim.setThreeQubitCutOrder(order);
-        sim.SetInitialQubitsMap({6, 5, 4, 3, 2, 1, 0});
+        sim.SetInitialQubitsMap({7, 6, 5, 4, 3, 2, 1, 0});
         for (int q : {0, 2, 4})
         {
             sim.ApplyGate(Gates::HadamardGate<>(), q);
             sim.ApplyGate(Gates::CNOTGate<>(), q + 1, q);
         }
         const Matrix before = Storage<MPO>(sim);
-        const auto map = sim.getQubitsMap();
+        auto map = sim.getQubitsMap();
         int cuts = 0;
         sim.setCutObserver([&](const auto &) { ++cuts; });
         sim.ApplyMCX(5, {0, 6});
@@ -1389,6 +1389,10 @@ template <bool MPO, class Simulator> void CheckDisabledControls()
         sim.ApplyMCZ(6, {0});
         sim.ApplyGate(Gates::ToffoliGate<>(), 5, 6, 0);
         sim.ApplyGate(Gates::CCZGate<>(), 0, 1, 6);
+        sim.ApplyGate(Gate(Gates::ToffoliGate<>().getRawOperatorMatrix(), 5, 0, 6));
+        sim.ApplyGate(Gates::FredkinGate<>(), 5, 0, 6);
+        sim.ApplyGate(Gates::FredkinGate<>(), 6, 7, 0);
+        sim.ApplyMultiplexedRY({0., .61, .39, .33}, 0, {6, 7});
         Matrix filter = Matrix::Identity(2, 2);
         filter(1, 1) = .5;
         sim.ApplyMultiControlledGate(filter, 6, {1, 0}, 0);
@@ -1411,6 +1415,30 @@ template <bool MPO, class Simulator> void CheckDisabledControls()
                 Close(Storage<true>(sim), before, "Product postselection lost the initial weight or coherence");
                 Require(!cuts && map == sim.getQubitsMap(), "A scaled local product triggered routing");
             }
+
+        sim.ApplyMCX(0, {6, 7}, 0);
+        Matrix product = Matrix::Zero(8, 8);
+        for (int j = 0; j < 8; ++j)
+            product(7 - j, j) = Complex(.3, .4);
+        sim.ApplyGate(Gate(product, 0, 5, 3));
+        Require(!cuts && map == sim.getQubitsMap(), "A restricted X or complex product triggered routing");
+        sim.ApplyGate(Gates::PauliXGate<>(), 6);
+        sim.ApplyGate(Gates::FredkinGate<>(), 5, 0, 6);
+        std::swap(map[0], map[5]);
+        Require(!cuts && map == sim.getQubitsMap(), "An enabled Fredkin did not reduce to a logical SWAP");
+        Eigen::VectorXcd expected = Eigen::VectorXcd::Zero(256);
+        for (int i : {0, 3, 12, 15, 48, 51, 60, 63})
+        {
+            // The two flips on 0 cancel. Flip 3, 5 and 6, then exchange 0 and 5.
+            int j = i ^ (1 << 3) ^ (1 << 5) ^ (1 << 6);
+            if ((j & 1) != ((j >> 5) & 1))
+                j ^= 1 | (1 << 5);
+            expected[j] = std::sqrt(.125) * (MPO ? Complex(.3, .4) : Complex(.6, .8));
+        }
+        if constexpr (MPO)
+            Close(Storage<true>(sim), Matrix(expected * expected.adjoint()), "Restricted density or trace");
+        else
+            Close(Storage<false>(sim), Matrix(expected), "Restricted state or complex phase");
     }
     Simulator weak(3);
     weak.ApplyGate(Gates::RyGate<>(2E-8), 0);
@@ -1454,7 +1482,7 @@ inline bool Run(bool mpo)
             CheckWideTables<true, TensorNetworks::MPOSimulatorImpl>();
             CheckWeakTable<TensorNetworks::MPOSimulator>();
             CheckIsolatedControls<TensorNetworks::MPOSimulator>();
-            CheckDisabledControls<true, TensorNetworks::MPOSimulator>();
+            CheckSupportedControls<true, TensorNetworks::MPOSimulator>();
             CheckRoutedCutRollback<true, TensorNetworks::MPOSimulator>();
         }
         else
@@ -1468,7 +1496,7 @@ inline bool Run(bool mpo)
             CheckWideTables<false, TensorNetworks::MPSSimulatorImpl>();
             CheckWeakTable<TensorNetworks::MPSSimulator>();
             CheckIsolatedControls<TensorNetworks::MPSSimulator>();
-            CheckDisabledControls<false, TensorNetworks::MPSSimulator>();
+            CheckSupportedControls<false, TensorNetworks::MPSSimulator>();
             CheckRoutedCutRollback<false, TensorNetworks::MPSSimulator>();
         }
         std::cout << "Three-qubit tensor routing, contractions, splits and lifecycle: passed\n";

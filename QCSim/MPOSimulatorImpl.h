@@ -2402,6 +2402,76 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         return result;
     }
 
+    // A normwise accurate SVD can still mix a strong coherence into an
+    // entry smaller by many orders of magnitude. Below sqrt(epsilon)
+    // the smallest sector risks losing at least half the significand.
+    static bool HasWeakSector(const LambdaType &spectrum)
+    {
+        return spectrum.size() > 1 &&
+               spectrum[spectrum.size() - 1] < std::sqrt(std::numeric_limits<double>::epsilon()) * spectrum[0];
+    }
+
+    // The operator enters twice. Inspect the coefficients as well when
+    // even the smallest nonzero singular value could have been lost.
+    static bool HasWeakCoefficient(const MatrixClass &gate)
+    {
+        double smallest = std::numeric_limits<double>::max(), largest = 0.;
+        for (IndexType i = 0; i < gate.size(); ++i)
+        {
+            const auto z = gate.data()[i];
+            const double x = std::max(std::abs(z.real()), std::abs(z.imag()));
+            if (x != 0.)
+                smallest = std::min(smallest, x);
+            largest = std::max(largest, x);
+        }
+        return smallest < largest * std::sqrt(std::sqrt(std::numeric_limits<double>::epsilon()));
+    }
+
+    // On a sparse block the occupied exterior indices can fit even when
+    // the complete index does not. A singleton in the opposite unfolding
+    // certifies an independent pivot. Peel these pivots before restoring
+    // any directions the numerical solver rounded to zero.
+    static std::vector<IndexType> PhysicalIndices(const MatrixClass &theta, IndexType extent, bool first,
+                                                  IndexType kept, IndexType limit)
+    {
+        std::vector<IndexType> indices;
+        std::vector<uint32_t> lines(theta.size() / extent);
+        uint32_t occupied = 0;
+        for (IndexType i = 0; i < theta.size(); ++i)
+            if (theta.data()[i] != std::complex<double>{})
+            {
+                const IndexType line = first ? i / extent : i % lines.size();
+                const IndexType index = first ? i % extent : i / lines.size();
+                const auto bit = uint32_t{1} << index;
+                lines[line] |= bit;
+                if (!(occupied & bit))
+                    indices.push_back(index);
+                occupied |= bit;
+            }
+        if (indices.empty() || IndexType(indices.size()) > limit)
+            return {};
+        if (IndexType(indices.size()) > kept)
+        {
+            uint32_t remaining = occupied;
+            while (remaining)
+            {
+                const auto before = remaining;
+                for (auto line : lines)
+                {
+                    line &= remaining;
+                    if ((line & (line - 1)) == 0)
+                        remaining &= ~line;
+                }
+                if (before == remaining)
+                    return {};
+            }
+        }
+        for (IndexType i = 0; IndexType(indices.size()) < kept; ++i)
+            if (!(occupied & (uint32_t{1} << i)))
+                indices.push_back(i);
+        return indices;
+    }
+
     void ApplyThreeQubitGate(const MatrixClass &gate, IndexType target, IndexType control1, IndexType control2,
                              std::array<TensorCut, 2> *deferredCuts = nullptr)
     {
@@ -2479,11 +2549,74 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
                 cuts = chosen.cuts;
             auto &left = chosen.left;
             auto &last = chosen.last;
-            const IndexType firstBond = left.lambda.size(), lastBond = last.lambda.size();
+            IndexType firstBond = left.lambda.size(), lastBond = last.lambda.size();
+            // If both complete exterior indices fit in the selected
+            // bonds, carry them unchanged. The center has precisely the
+            // layout of the original block, including its weak entries.
+            // A weak spectrum alone can occur on ordinary unitaries.
+            // Preserve their usual gauge for any later capped cuts.
+            const bool weak = !chosen.Truncated() && HasWeakCoefficient(gate);
+            bool physicalBasis = weak && firstBond == 4 * L && lastBond == 4 * R;
+            std::vector<IndexType> rows, cols;
+            if (!physicalBasis && weak && (L > 1 || R > 1) && L <= 8 && R <= 8)
+            {
+                const auto limit = [&](IndexType kept, IndexType dim) {
+                    if (limitEntanglement && singularValueThreshold > 0.)
+                        return kept;
+                    return limitSize ? chi : dim;
+                };
+                rows = PhysicalIndices(theta, 4 * L, true, firstBond, limit(firstBond, 4 * L));
+                cols = PhysicalIndices(theta, 4 * R, false, lastBond, limit(lastBond, 4 * R));
+                if (!rows.empty() && !cols.empty())
+                {
+                    physicalBasis = true;
+                    firstBond = static_cast<IndexType>(rows.size());
+                    lastBond = static_cast<IndexType>(cols.size());
+                    // The basis is no longer Schmidt. Only the extents
+                    // are used before the next canonicalization.
+                    if (firstBond != left.lambda.size())
+                        left.lambda.conservativeResizeLike(LambdaType::Zero(firstBond));
+                    if (lastBond != last.lambda.size())
+                        last.lambda.conservativeResizeLike(LambdaType::Zero(lastBond));
+                    if (cutObserver)
+                        for (auto &cut : cuts)
+                        {
+                            const auto extent = cut.bond == first ? firstBond : lastBond;
+                            if (extent > cut.retainedRank)
+                            {
+                                cut.numericalRank = cut.retainedRank = extent;
+                                cut.discardedWeight = cut.firstOmitted = cut.gap = 0.;
+                            }
+                        }
+                }
+            }
             TensorType a(L, 2, 2, firstBond), b(firstBond, 2, 2, lastBond), c(lastBond, 2, 2, R);
-            std::copy(left.left.data(), left.left.data() + left.left.size(), a.data());
-            std::copy(left.right.data(), left.right.data() + left.right.size(), b.data());
-            std::copy(last.right.data(), last.right.data() + last.right.size(), c.data());
+            if (physicalBasis && !rows.empty())
+            {
+                a.setZero();
+                c.setZero();
+                for (IndexType i = 0; i < firstBond; ++i)
+                    a.data()[rows[i] + 4 * L * i] = 1.;
+                for (IndexType j = 0; j < lastBond; ++j)
+                {
+                    c.data()[j + lastBond * cols[j]] = 1.;
+                    for (IndexType p = 0; p < 4; ++p)
+                        for (IndexType i = 0; i < firstBond; ++i)
+                            b.data()[i + firstBond * (p + 4 * j)] = theta.data()[rows[i] + 4 * L * (p + 4 * cols[j])];
+                }
+            }
+            else if (physicalBasis)
+            {
+                Eigen::Map<MatrixClass>(a.data(), firstBond, firstBond).setIdentity();
+                std::copy_n(theta.data(), theta.size(), b.data());
+                Eigen::Map<MatrixClass>(c.data(), lastBond, lastBond).setIdentity();
+            }
+            else
+            {
+                std::copy_n(left.left.data(), left.left.size(), a.data());
+                std::copy_n(left.right.data(), left.right.size(), b.data());
+                std::copy_n(last.right.data(), last.right.size(), c.data());
+            }
             gammas[first] = std::move(a);
             gammas[first + 1] = std::move(b);
             gammas[first + 2] = std::move(c);
@@ -2491,18 +2624,18 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             lambdas[first + 1] = std::move(last.lambda);
             bondDimensions.Update(first, firstBond);
             bondDimensions.Update(first + 1, lastBond);
-            scaleExponent += chosen.removed;
+            scaleExponent += physicalBasis ? removed : chosen.removed;
             truncated = chosen.Truncated();
             // The final projection of a left-first sweep can disturb the
             // middle tensor's right isometry. Include it in center transport.
-            const IndexType lastDirty = first + (chosen.leftFirst && last.truncated ? 1 : 0);
+            const IndexType lastDirty = first + (physicalBasis || (chosen.leftFirst && last.truncated) ? 1 : 0);
             if (!canonicalWeights)
             {
                 canonicalFormValid = false;
                 centerFirst = first;
                 centerLast = lastDirty;
             }
-            else if (truncated)
+            else if (truncated || physicalBasis)
                 InvalidateCanonicalForm(first, lastDirty);
             else if (extremeGate || !ThreeSite::IsBoundedUnitary(gate))
                 InvalidateCanonicalForm(first, first);
@@ -2569,7 +2702,8 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             }
         }
 
-        const bool truncated = DecomposeAndSetGammas(thetaMatrix, qubit1, qubit2, true, canonicalWeights);
+        const bool truncated = DecomposeAndSetGammas(thetaMatrix, qubit1, qubit2, true, canonicalWeights,
+                                                     std::numeric_limits<IndexType>::max(), &gate);
         scaleExponent += removed;
         ApplyPostTruncationPatches(truncated);
     }
@@ -2684,20 +2818,22 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
     // Nothing is rescaled, so B1 B2 = theta exactly if nothing is cut, and Tr(rho) is preserved.
     bool DecomposeAndSetGammas(const MatrixClass &thetaMatrix, IndexType qubit1, IndexType qubit2,
                                bool applyUserCompression = true, bool canonicalWeights = true,
-                               IndexType rankBound = std::numeric_limits<IndexType>::max())
+                               IndexType rankBound = std::numeric_limits<IndexType>::max(),
+                               const MatrixClass *gate = nullptr)
     {
         // the SVD and the matrix product for the new left B are the parts Eigen parallelizes
         bool truncated = false;
         RunMaybeSingleThreaded(enableMultithreading, [&]() {
             truncated = DecomposeAndSetGammasImpl(thetaMatrix, qubit1, qubit2, applyUserCompression, canonicalWeights,
-                                                  rankBound);
+                                                  rankBound, gate);
         });
 
         return truncated;
     }
 
     bool DecomposeAndSetGammasImpl(const MatrixClass &thetaMatrix, IndexType qubit1, IndexType qubit2,
-                                   bool applyUserCompression, bool canonicalWeights, IndexType rankBound)
+                                   bool applyUserCompression, bool canonicalWeights, IndexType rankBound,
+                                   const MatrixClass *gate)
     {
         InvalidateTraceBoundaries();
         const IndexType L = qubit1 == 0 ? 1 : lambdas[qubit1 - 1].size();
@@ -2776,20 +2912,25 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
                 expanded = thetaMatrix.row(row).adjoint() / thetaMatrix.row(row).stableNorm();
         }
         const auto &V = expanded.size() ? expanded : VmatrixFull;
+        const bool physicalBasis = applyUserCompression && rankBound == std::numeric_limits<IndexType>::max() &&
+                                   !truncated && sz == 4 * std::min(L, R) && HasWeakSector(newLambda) &&
+                                   (!gate || HasWeakCoefficient(*gate) || !ThreeSite::IsUnitary(*gate));
         const int64_t removed =
-            SetNewGammas(thetaMatrix, V, L, sz, R, newLeft, newRight, limitSize || limitEntanglement);
+            SetNewGammas(thetaMatrix, V, L, sz, R, newLeft, newRight, limitSize || limitEntanglement, physicalBasis);
         lambdas[qubit1] = std::move(newLambda);
         bondDimensions.Update(qubit1, lambdas[qubit1].size());
         gammas[qubit1] = std::move(newLeft);
         gammas[qubit2] = std::move(newRight);
         scaleExponent += removed;
+        const IndexType lastDirty = physicalBasis && sz != 4 * R ? qubit2 : qubit1;
         if (!canonicalWeights)
         {
             canonicalFormValid = false;
-            centerFirst = centerLast = qubit1;
+            centerFirst = qubit1;
+            centerLast = lastDirty;
         }
-        else if (truncated)
-            InvalidateCanonicalForm(qubit1, qubit1);
+        else if (truncated || physicalBasis)
+            InvalidateCanonicalForm(qubit1, lastDirty);
         if (cutObserver && applyUserCompression)
             ReportTensorCut(cutObserver, qubit1, svdMatrix.rows(), svdMatrix.cols(), Svalues, numericalRank, sz);
         return truncated;
@@ -3057,10 +3198,33 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
     // V is the full V from the SVD (4R x rank), only the first sz columns are used
     // Returns the power of two removed from the left B when it is out of range (see scaleExponent).
     static int64_t SetNewGammas(const MatrixClass &thetaMatrix, const MatrixClass &Vmatrix, IndexType L, IndexType sz,
-                                IndexType R, TensorType &Btensor1, TensorType &Btensor2, bool conservative)
+                                IndexType R, TensorType &Btensor1, TensorType &Btensor2, bool conservative,
+                                bool physicalBasis)
     {
         // (4L x sz), the rows are (physical index, left bond index) = p * L + l, with p = ket * 2 + bra
         int64_t removed = 0;
+        if (physicalBasis)
+        {
+            // The narrower side fits without projection. Preserve the
+            // operator entries exactly while unpacking the physical bits.
+            const bool rightIdentity = sz == 4 * R;
+            Btensor1.resize(L, 2, 2, sz);
+            Btensor2.resize(sz, 2, 2, R);
+            for (IndexType p = 0; p < 4; ++p)
+                for (IndexType m = 0; m < sz; ++m)
+                {
+                    for (IndexType l = 0; l < L; ++l)
+                        Btensor1(l, p / 2, p % 2, m) =
+                            rightIdentity ? thetaMatrix(p * L + l, m) : double(m == p * L + l);
+                    for (IndexType r = 0; r < R; ++r)
+                        Btensor2(m, p / 2, p % 2, r) =
+                            rightIdentity ? double(m == p * R + r) : thetaMatrix(m, p * R + r);
+                }
+            auto &center = rightIdentity ? Btensor1 : Btensor2;
+            Eigen::Map<MatrixClass> block(center.data(), center.size(), 1);
+            RescaleIfOutOfRange(block, removed);
+            return removed;
+        }
         if (conservative)
         {
             MatrixClass leftB = thetaMatrix * Vmatrix.leftCols(sz);
