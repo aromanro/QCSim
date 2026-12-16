@@ -34,6 +34,38 @@ namespace QC
 {
 namespace TensorNetworks
 {
+// Numerical rank limits which directions may survive. Their budget still
+// includes every singular value within the structural extent, including
+// the tail already filtered out. Match MakeTensorCut's normalization and
+// summation order so a reported loss at the threshold keeps the direction.
+inline Eigen::Index RankWithinDiscardedWeight(const Eigen::VectorXd &values, Eigen::Index supported, double cutoff,
+                                              Eigen::Index extent)
+{
+    extent = std::min(extent, values.size());
+    Eigen::Index kept = std::min(supported, extent);
+    if (kept <= 1 || cutoff == 0. || !(values[0] > 0.))
+        return kept;
+    const auto weight = [&](Eigen::Index i) {
+        const double ratio = values[i] / values[0];
+        return ratio * ratio;
+    };
+    double discarded = 0.;
+    for (Eigen::Index i = extent; i > kept;)
+        discarded += weight(--i);
+    double total = discarded;
+    for (Eigen::Index i = kept; i > 0;)
+        total += weight(--i);
+    while (kept > 1)
+    {
+        const double candidate = discarded + weight(kept - 1);
+        if (candidate / total >= cutoff)
+            break;
+        discarded = candidate;
+        --kept;
+    }
+    return kept;
+}
+
 // A global cutoff can erase a weak physical row even when all its entries are
 // accurate. Verify independence at the local scale before raising the rank.
 // Balance a scratch copy only. The original singular vectors, spectrum and

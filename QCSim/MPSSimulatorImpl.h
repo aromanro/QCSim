@@ -4519,25 +4519,24 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         canonicalBond = qubit1;
     }
 
-    // DiscardedWeight sums the entire supported tail before KeptBondDimension
-    // imposes either cap. Observers also need the rank before those limits.
+    // The budget counts the full physical tail independently of supported
+    // rank. Only observers need the precise rank beyond the cap.
     IndexType SupportBound(bool applyUserCompression,
                            IndexType maxBondDimension = std::numeric_limits<IndexType>::max()) const
     {
-        if (applyUserCompression && (cutObserver || (limitEntanglement && singularValueThreshold > 0. &&
-                                                     truncationMode == TruncationMode::DiscardedWeight)))
+        if (applyUserCompression && cutObserver)
             return std::numeric_limits<IndexType>::max();
         return applyUserCompression && limitSize ? std::min(maxBondDimension, chi) : maxBondDimension;
     }
 
-    // Apply the threshold to the entire numerical spectrum before imposing a cap.
+    // Apply the threshold to the entire physical spectrum before imposing a cap.
     // A gauge-only sweep disables user cuts but can still bound the dimension by
     // the incoming bond to prevent growth through roundoff.
     IndexType KeptBondDimension(const LambdaType &values, IndexType rank, bool applyUserCompression,
                                 IndexType maxBondDimension = std::numeric_limits<IndexType>::max()) const
     {
         if (applyUserCompression && limitEntanglement)
-            rank = ComputeCompressedRank(values, rank, truncationMode, singularValueThreshold);
+            rank = ComputeCompressedRank(values, rank, truncationMode, singularValueThreshold, maxBondDimension);
         if (applyUserCompression && limitSize)
             maxBondDimension = std::min(maxBondDimension, chi);
         return std::min(maxBondDimension, std::max<IndexType>(1, rank));
@@ -4545,7 +4544,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
 
     // Both thresholds keep ties. The singular values are sorted in descending order.
     static IndexType ComputeCompressedRank(const LambdaType &sortedDescendingSVs, IndexType rank, TruncationMode mode,
-                                           double threshold)
+                                           double threshold, IndexType extent)
     {
         if (rank <= 1 || threshold == 0.)
             return rank;
@@ -4560,25 +4559,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             return i + 1;
         }
 
-        // DiscardedWeight: discard the smallest singular values while the cumulative sum of
-        // their squares, normalized by the sum of squares at this bond, stays strictly below the threshold.
-        const double total = sortedDescendingSVs.head(rank).squaredNorm();
-        if (total <= 0.)
-            return rank;
-
-        double discarded = 0.;
-        IndexType keep = rank;
-        for (IndexType i = rank - 1; i > 0; --i)
-        {
-            const double sq = sortedDescendingSVs[i] * sortedDescendingSVs[i];
-            if ((discarded + sq) / total >= threshold)
-                break;
-
-            discarded += sq;
-            keep = i;
-        }
-
-        return keep;
+        return RankWithinDiscardedWeight(sortedDescendingSVs, rank, threshold, extent);
     }
 
     // the left B is (theta * V) * scale, the right B is V^dagger

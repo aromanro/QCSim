@@ -730,6 +730,49 @@ inline void CheckCappedWeakTail()
         }
 }
 
+inline void CheckNumericalTailBudget()
+{
+    // On the inner halves of two Bell pairs this filter gives a Schmidt
+    // matrix with blocks 1, a and [[a+b,a-b],[a-b,a+b]]/2. The b mode
+    // has no weak row or column by which to detect independent support.
+    constexpr double a = 0x1p-44, b = 0x1p-52;
+    constexpr double budget = 2 * a * a + .5 * b * b;
+    Matrix filter = Matrix::Zero(4, 4);
+    filter(0, 0) = 1.;
+    filter(2, 1) = a;
+    filter(1, 2) = filter(3, 3) = (a + b) * .5;
+    filter(1, 3) = filter(3, 2) = (a - b) * .5;
+    Matrix tie = Matrix::Zero(4, 4);
+    tie(0, 0) = 1.;
+    tie(2, 1) = .5;
+    for (bool positive : {false, true})
+        for (int cap : {2, 3, 4})
+        {
+            const auto check = [&](const Matrix &op, double cutoff, int rank, int retained) {
+                MPSSimulator sim(4);
+                for (int q : {0, 2})
+                {
+                    sim.ApplyGate(Gates::HadamardGate<>(), q);
+                    sim.ApplyGate(Gates::CNOTGate<>(), q + 1, q);
+                }
+                sim.setKeepNonzeroSingularValues(positive);
+                sim.setLimitBondDimension(cap);
+                sim.setLimitEntanglement(cutoff);
+                std::vector<TensorNetworks::TensorCut> cuts;
+                sim.setCutObserver([&](const auto &cut) { cuts.push_back(cut); });
+                sim.ApplyKrausOperator({op}, .25, 1, 2);
+                Require(cuts.size() == 1 && cuts[0].numericalRank == rank && cuts[0].retainedRank == retained &&
+                            sim.getBondDimensions()[1] == retained,
+                        "MPS numerical tail changed the discarded-weight decision");
+            };
+            const int rank = positive ? 4 : 3;
+            check(filter, budget, rank, 2);
+            check(filter, .5 * b * b, rank, std::min(rank, cap));
+            check(tie, .2, 2, 2);
+            check(tie, std::nextafter(.2, 1.), 2, 1);
+        }
+}
+
 inline void CheckCutObserver()
 {
     MPSSimulator sim(2);
@@ -859,6 +902,7 @@ inline bool Run()
         CheckGaugeSupport();
         CheckRectangularFilter();
         CheckCappedWeakTail();
+        CheckNumericalTailBudget();
         CheckCutObserver();
         CheckRoutedObserverAssignment();
         CheckLogicalPermutations();

@@ -2856,6 +2856,46 @@ inline void CappedWeakTail()
             }
 }
 
+inline void NumericalTailBudget()
+{
+    // Prepare a density matrix whose coherence block in the operator
+    // Schmidt matrix has singular values a and b. Every row is resolved,
+    // so only positive retention keeps b as a candidate direction.
+    constexpr double a = 0x1p-44, b = 0x1p-52;
+    constexpr double budget = 2 * a * a + .5 * b * b;
+    Matrix rho = a * Matrix::Identity(4, 4);
+    rho(0, 0) = 1.;
+    rho(0, 3) = rho(3, 0) = (a + b) * .5;
+    rho(1, 2) = rho(2, 1) = (a - b) * .5;
+    Matrix tie = Matrix::Zero(4, 4);
+    tie(0, 0) = 1.;
+    tie(3, 3) = .5;
+    for (bool positive : {false, true})
+        for (int cap : {2, 3, 4})
+        {
+            const auto check = [&](const Matrix &state, double cutoff, int rank, int retained) {
+                Simulator sim(2);
+                sim.setKeepNonzeroSingularValues(positive);
+                sim.setLimitBondDimension(cap);
+                sim.setLimitEntanglement(cutoff);
+                std::vector<TensorNetworks::TensorCut> cuts;
+                sim.setCutObserver([&](const auto &cut) { cuts.push_back(cut); });
+                Matrix reset = Matrix::Zero(16, 16);
+                for (int i = 0; i < 4; ++i)
+                    reset.col(5 * i) = Eigen::Map<const Eigen::VectorXcd>(state.data(), 16) / state.trace();
+                sim.ApplySuperoperator(reset, 0, 1);
+                Require(cuts.size() == 1 && cuts[0].numericalRank == rank && cuts[0].retainedRank == retained &&
+                            sim.getBondDimensions()[0] == retained,
+                        "MPO numerical tail changed the discarded-weight decision");
+            };
+            const int rank = positive ? 4 : 3;
+            check(rho, budget, rank, 2);
+            check(rho, .5 * b * b, rank, std::min(rank, cap));
+            check(tie, .2, 2, 2);
+            check(tie, std::nextafter(.2, 1.), 2, 1);
+        }
+}
+
 inline void WeakCoherences()
 {
     // A trace check alone misses errors between two distinct weak
@@ -3172,6 +3212,7 @@ inline bool Run()
         {"correlated triple phases", CorrelatedTriplePhases},
         {"weak filter directions", WeakFilterDirections},
         {"capped weak tail", CappedWeakTail},
+        {"numerical tail budget", NumericalTailBudget},
         {"mixed weak coherences", WeakCoherences},
         {"direct balanced filter products", BalancedFilterProducts<Implementation>},
         {"scaled operator range", ScaledOperatorRange},

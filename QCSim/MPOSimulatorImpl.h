@@ -2964,9 +2964,10 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
 
         // If user-requested compression is enabled, further reduce the rank according to
         // the configured truncation mode, applied on the (still descending-sorted) singular values.
-        IndexType szm = (applyUserCompression && limitEntanglement)
-                            ? ComputeCompressedRank(Svalues, numericalRank, truncationMode, singularValueThreshold)
-                            : numericalRank;
+        IndexType szm =
+            (applyUserCompression && limitEntanglement)
+                ? ComputeCompressedRank(Svalues, numericalRank, truncationMode, singularValueThreshold, rankBound)
+                : numericalRank;
 
         if (szm == 0)
             szm = 1;
@@ -3020,12 +3021,11 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         return truncated;
     }
 
-    // The structural bound precedes both reporting and threshold selection.
-    // The user cap follows them, so it cannot hide supported weight from either.
+    // A cap can skip support checks only beyond its retained directions.
+    // The budget still counts the full spectrum up to the structural bound.
     IndexType SupportBound(bool applyUserCompression, IndexType rankBound = std::numeric_limits<IndexType>::max()) const
     {
-        if (!applyUserCompression || !limitSize || cutObserver ||
-            (limitEntanglement && singularValueThreshold > 0. && truncationMode == TruncationMode::DiscardedWeight))
+        if (!applyUserCompression || !limitSize || cutObserver)
             return rankBound;
         return std::min<IndexType>(chi, rankBound);
     }
@@ -3038,10 +3038,6 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         return count;
     }
 
-    // See MPSSimulatorImpl::ComputeCompressedRank for the full explanation of both modes -
-    // identical logic, duplicated here per this codebase's per-file convention (no shared
-    // header between the MPS and MPO impls today). Always keeps at least the largest
-    // singular value.
     // Eigen's SVDBase::rank() on the given (possibly rescaled) singular values.
     IndexType NumericalRank(const LambdaType &sortedDescendingSVs, IndexType nonzero, double threshold) const
     {
@@ -3058,7 +3054,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
     }
 
     static IndexType ComputeCompressedRank(const LambdaType &sortedDescendingSVs, IndexType rank, TruncationMode mode,
-                                           double threshold)
+                                           double threshold, IndexType extent = std::numeric_limits<IndexType>::max())
     {
         if (rank <= 1 || threshold == 0.)
             return rank;
@@ -3073,23 +3069,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             return i + 1;
         }
 
-        const double total = sortedDescendingSVs.head(rank).squaredNorm();
-        if (total <= 0.)
-            return rank;
-
-        double discarded = 0.;
-        IndexType keep = rank;
-        for (IndexType i = rank - 1; i > 0; --i)
-        {
-            const double sq = sortedDescendingSVs[i] * sortedDescendingSVs[i];
-            if ((discarded + sq) / total >= threshold)
-                break;
-
-            discarded += sq;
-            keep = i;
-        }
-
-        return keep;
+        return RankWithinDiscardedWeight(sortedDescendingSVs, rank, threshold, extent);
     }
 
     static bool IsExactSwapMatrix(const MatrixClass &gate)

@@ -284,6 +284,11 @@ limits. This can grow the bond when roundoff precedes the weak direction.
 The singular vectors and compression weights still come from the original split.
 Neither policy can recover information already discarded.
 
+In discarded-weight mode, the budget includes the squared weight removed
+by the bond cap and the numerical rank policy. Both remain hard limits.
+An additional direction is discarded only if the resulting fraction of
+the total squared weight is strictly below the cutoff. A tie keeps it.
+
 Both concrete simulators support `setThreeQubitCutOrder(order)`. Order 0
 preserves the original right-first split. Orders 1 and 2 start at the left
 and right internal bond, respectively, in physical chain order. Order 3
