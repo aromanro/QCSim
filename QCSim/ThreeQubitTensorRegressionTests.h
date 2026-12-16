@@ -1368,6 +1368,27 @@ template <bool MPO, class Simulator> void CheckRoutedCutRollback()
 
 template <bool MPO, class Simulator> void CheckTriplePlacement()
 {
+    // Neither a logical exchange nor independent local gates need a join.
+    // Looking ahead to (0,4) would route (0,5) to the wrong end of the chain.
+    for (const Gate &next : {Gate(Gates::SwapGate<>(), 0, 4), Gate::Diagonal({1., -1., -1., 1.}, {0, 4}),
+                             Gate(Matrix(Gates::SwapGate<>().getRawOperatorMatrix() * .5), 0, 4)})
+    {
+        Simulator sim(6);
+        sim.SetPairRoutingMode(2);
+        sim.setLimitBondDimension(128);
+        for (int q = 0; q < 6; ++q)
+            sim.ApplyGate(Gates::RyGate<>(.75 + .119 * q), q);
+        for (int q = 0; q < 5; ++q)
+            sim.ApplyGate(Gates::CNOTGate<>(), q + 1, q);
+        auto reference = sim.Clone();
+        const std::vector<Gate> batch{Gate(Gates::CNOTGate<>(), 0, 5), Gate(Gates::RyGate<>(.037), 2), next};
+        for (const auto &step : batch)
+            reference->ApplyGate(step);
+        sim.ApplyGates(batch);
+        Require(sim.getQubitsMap() == reference->getQubitsMap(), "A local or map-only gate biased placement");
+        Close(Storage<MPO>(sim), Storage<MPO>(*reference), "Batch placement changed the logical result");
+    }
+
     std::vector<Complex> phases(8);
     for (int j = 0; j < 8; ++j)
         phases[j] = std::polar(1., .18 * j * j);

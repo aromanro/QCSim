@@ -351,6 +351,8 @@ class MPOSimulatorInterface
     // Hilbert-Schmidt overlap Tr(rho_1^dagger rho_2) / (conj(Tr rho_1) Tr rho_2).
     // Logical qubit ordering is respected; different mappings may require routing a copy.
     // Exact reordering can increase bond dimensions; no user compression is applied to queries.
+    // Built-in simulators throw std::invalid_argument for unsupported operands.
+    // They never request a full density matrix to compute the overlap.
     virtual std::complex<double> HilbertSchmidtOverlap(const MPOSimulatorInterface &other) const = 0;
 
     // Fidelity <psi|rho|psi> / Tr(rho) with a pure statevector psi
@@ -374,10 +376,10 @@ class MPOSimulatorInterface
     friend class MPOSimulatorBase;
 
     // Double dispatch lets a mapping-aware decorator align against a physical chain.
-    // External implementations retain a dense fallback without recursive delegation.
-    virtual std::complex<double> OverlapWithPhysicalChain(const MPOSimulatorInterface &physical) const
+    // External implementations must explicitly support this contraction.
+    virtual std::complex<double> OverlapWithPhysicalChain(const MPOSimulatorInterface &) const
     {
-        return getDensityMatrix().conjugate().cwiseProduct(physical.getDensityMatrix()).sum();
+        throw std::invalid_argument("MPO overlap requires compatible tensor chains");
     }
 
     static size_t CheckedStatevectorDimension(size_t qubits)

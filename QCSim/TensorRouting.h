@@ -1,5 +1,7 @@
 #pragma once
 
+#include "TensorFactors.h"
+
 #include <algorithm>
 #include <array>
 #include <cstdlib>
@@ -9,12 +11,34 @@
 
 namespace QC::TensorNetworks::detail
 {
+// A label exchange or a product of local gates never joins two sites.
+// Check the same exact factorizations used at execution. The only dense
+// matrix needed for a compact pair is the 4-by-4 gate itself.
+inline bool NeedsPairJoin(const Eigen::MatrixXcd &matrix)
+{
+    if (matrix.rows() != 4 || matrix.cols() != 4)
+        return false;
+    // Controlled flips violate a necessary product identity.
+    if (matrix(0, 0) != 0. && matrix(2, 2) == 0. && matrix(3, 2) != 0.)
+        return true;
+    int from[2];
+    if (ClassifyWirePermutation(matrix, from) || DropSpectator(matrix, 0, nullptr) || DropSpectator(matrix, 1, nullptr))
+        return false;
+    Eigen::MatrixXcd local[3];
+    double gain;
+    return !ScaledLocalProduct(matrix, local, gain);
+}
+
 // In cap-aware mode a batch can supply its own one-interaction lookahead.
 // Single-site gates leave the placement alone. Stop at any other interaction.
-template <class Gates, class Index, class Apply>
-void ApplyBatchGate(const Gates &gates, size_t i, size_t sites, bool infer, Index &a, Index &b, Apply apply)
+template <class Gates, class Map, class Index, class Apply>
+void ApplyBatchGate(const Gates &gates, size_t i, const Map &map, bool infer, Index &a, Index &b, Apply apply)
 {
     const auto &gate = gates[i];
+    const auto sites = map.size();
+    if (infer && gate.getQubitsNumber() == 2 && gate.getQubit1() < sites && gate.getQubit2() < sites &&
+        std::abs(map[gate.getQubit1()] - map[gate.getQubit2()]) == 1)
+        infer = false;
     if (infer && a == -1 && b == -1 && gate.getQubitsNumber() >= 2)
     {
         for (size_t j = i + 1; j < gates.size(); ++j)
@@ -26,7 +50,10 @@ void ApplyBatchGate(const Gates &gates, size_t i, size_t sites, bool infer, Inde
             if (arity != 2 || next.getQubit1() >= sites || next.getQubit2() >= sites ||
                 next.getQubit1() == next.getQubit2())
                 break;
-            // Both compact and dense gates keep their first two indices here.
+            const auto *compact = next.getStructuredGate();
+            if (!(compact ? NeedsPairJoin(compact->template DenseMatrix<Eigen::MatrixXcd>(2))
+                          : NeedsPairJoin(next.getRawOperatorMatrix())))
+                break;
             a = static_cast<Index>(next.getQubit1());
             b = static_cast<Index>(next.getQubit2());
 

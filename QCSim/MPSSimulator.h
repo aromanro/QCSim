@@ -817,7 +817,7 @@ class MPSSimulator : public MPSSimulatorInterface,
             if (count)
                 i += count;
             else
-                detail::ApplyBatchGate(gates, i++, qubitsMap.size(),
+                detail::ApplyBatchGate(gates, i++, qubitsMap,
                                        pairRoutingMode == 2 && useOptimalMeetingPosition && !meetingPositionCallback &&
                                            !bondDimensionCallback && !bondDimensionSummaryCallback,
                                        nextPairA, nextPairB, [this](const auto &gate) { ApplyGate(gate); });

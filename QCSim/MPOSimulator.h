@@ -410,7 +410,7 @@ class MPOSimulator : public MPOSimulatorInterface,
     void ApplyGates(const std::vector<Gates::AppliedGate<MatrixClass>> &gates) override
     {
         for (size_t i = 0; i < gates.size(); ++i)
-            detail::ApplyBatchGate(gates, i, qubitsMap.size(),
+            detail::ApplyBatchGate(gates, i, qubitsMap,
                                    pairRoutingMode == 2 && useOptimalMeetingPosition && !meetingPositionCallback &&
                                        !bondDimensionCallback && !bondDimensionSummaryCallback,
                                    nextPairA, nextPairB, [this](const auto &gate) { ApplyGate(gate); });
@@ -607,6 +607,11 @@ class MPOSimulator : public MPOSimulatorInterface,
     SamplingMode getSamplingMode() const
     {
         return impl.getSamplingMode();
+    }
+
+    double getLastSamplingExcursion() const
+    {
+        return impl.getLastSamplingExcursion();
     }
 
     // True forces one draw per distinct requested physical site, false
@@ -845,8 +850,7 @@ class MPOSimulator : public MPOSimulatorInterface,
             const auto aligned = CopyWithQubitsMap(identity);
             return aligned->impl.HilbertSchmidtOverlap(*physical);
         }
-        // An external implementation may expose only the public dense interface.
-        return getDensityMatrix().conjugate().cwiseProduct(other.getDensityMatrix()).sum();
+        throw std::invalid_argument("MPO overlap requires compatible tensor chains");
     }
 
     double FidelityWithStatevector(const VectorClass &psi) const override

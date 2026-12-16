@@ -844,6 +844,14 @@ class MPOSimulatorBase : public MPOSimulatorInterface
         return samplingMode;
     }
 
+    // Greatest distance of a visited conditional probability from [0,1]
+    // before clipping in the last successful nonempty sample or measurement.
+    // Zero does not certify positivity. This diagnostic is not part of the state.
+    double getLastSamplingExcursion() const
+    {
+        return lastSamplingExcursion;
+    }
+
     // Both values explicitly select a draw order. The boolean getter
     // reports a forced sparse mode, not the result of an automatic choice.
     void setSparseSampling(bool enable)
@@ -1430,10 +1438,14 @@ class MPOSimulatorBase : public MPOSimulatorInterface
 
     // Brings a measurement probability into [0, 1]. One that is outside by more than rounding is reported on cerr,
     // with its value and what the settings say of the cause, and the simulation goes on with the clamped value.
-    double ValidMeasurementProbability(double probability) const
+    double ValidMeasurementProbability(double probability, double &excursion) const
     {
         if (!std::isfinite(probability))
             throw std::runtime_error("Cannot measure an MPO with a non-finite probability");
+        if (probability < 0.)
+            excursion = std::max(excursion, -probability);
+        else if (probability > 1.)
+            excursion = std::max(excursion, probability - 1.);
         constexpr double toleranceLow = 1E-9;
         constexpr double toleranceHigh = 1E-5;
         if (probability < -toleranceLow || probability > 1. + toleranceHigh)
@@ -1442,8 +1454,7 @@ class MPOSimulatorBase : public MPOSimulatorInterface
         return ClampProbability(std::clamp(probability, 0., 1.));
     }
 
-    // Only what is already known goes into the message: the probability, the truncation settings and the bond
-    // dimensions. A truncated operator need not be positive, which is what a probability out of range shows.
+    // The current bonds cannot tell us whether an earlier cut discarded weight.
     void ReportInvalidProbability(double probability) const
     {
         std::ostringstream message;
@@ -1454,26 +1465,15 @@ class MPOSimulatorBase : public MPOSimulatorInterface
         else
             message << " (below 0 by " << -probability << "). ";
         const IndexType largest = getMaxBondDimension();
-        if (limitSize && largest >= chi)
-            message << "The largest bond is at its limit of " << chi
-                    << ": the operator is being truncated and is no longer positive; the truncation may be too "
-                       "aggressive for it.";
-        else if (limitEntanglement)
-            message << "Singular values are cut at a threshold of " << singularValueThreshold << " ("
+        message << "Largest bond " << largest;
+        if (limitSize)
+            message << ", limit " << chi;
+        if (limitEntanglement)
+            message << ", threshold " << singularValueThreshold << " ("
                     << (truncationMode == TruncationMode::RelativeToMax ? "relative to the largest"
                                                                         : "discarded weight")
-                    << ", largest bond " << largest
-                    << "): the truncated operator is no longer positive; the truncation may be too aggressive for it.";
-        else if (limitSize)
-            message
-                << "The bond limit of " << chi << " is not reached (largest bond " << largest
-                << "), so truncation is not the cause: the operator is not a normalized positive one, as after a map "
-                   "that is not trace preserving.";
-        else
-            message
-                << "No truncation is set (largest bond " << largest
-                << "): the operator is not a normalized positive one, as after a map that is not trace preserving or "
-                   "through accumulated rounding.";
+                    << ")";
+        message << ". Sampling clips this probability. Check earlier truncations, applied maps and rounding.";
         std::cerr << message.str() << std::endl;
     }
 
@@ -1493,6 +1493,7 @@ class MPOSimulatorBase : public MPOSimulatorInterface
     // two scratch rows. No dense transfer matrix or reduced state is needed.
     template <class Emit> void ForEachSample(size_t sites, size_t shots, const size_t *selected, Emit emit)
     {
+        double excursion = 0.;
         const auto physical = [&](size_t i) { return selected ? selected[i] : i; };
         const size_t first = physical(0);
         const auto guard = PrepareBoundaries(first, first + 1);
@@ -1535,13 +1536,15 @@ class MPOSimulatorBase : public MPOSimulatorInterface
             const double probability = (weight0 / total).real();
             if (!std::isfinite(probability))
                 throw std::runtime_error("Cannot sample an MPO with a non-finite probability");
-            return ValidMeasurementProbability(probability);
+            return ValidMeasurementProbability(probability, excursion);
         };
         ForEachTensorSample<MatrixClass>(
             sites, shots, [&](size_t i) { return size_t(gammas[physical(i)].dimension(3)); }, branches,
             [](size_t, bool, double, const MatrixClass &, MatrixClass &next) { RescaleSamplingEnvironment(next); }, rng,
             [&](auto &engine) { return uniformZeroOne(engine); },
             [](double sample, double prob0) { return !(sample < prob0); }, emit);
+        if (shots && sites)
+            lastSamplingExcursion = excursion;
     }
 
     // samples qubits [0, limit] one after the other, each conditioned on the previous outcomes,
@@ -1992,6 +1995,7 @@ class MPOSimulatorBase : public MPOSimulatorInterface
     // comment above and DecomposeAndSetGammas in MPOSimulatorImpl.h).
     TruncationMode truncationMode = TruncationMode::DiscardedWeight;
     SamplingMode samplingMode = SamplingMode::Automatic;
+    double lastSamplingExcursion = 0.;
     KrausCompletenessCheck krausCompletenessCheck = KrausCompletenessCheck::Ignore;
     // if false, the SVDs and the matrix products are done single threaded, see SetMultithreading
     bool enableMultithreading = true;

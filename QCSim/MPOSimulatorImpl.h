@@ -668,7 +668,8 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         const auto weights = LocalWeights(qubit, exponent);
         const auto total = MeasurementTotal(weights);
         RequireMeasurementTrace(total, exponent);
-        const double prob0 = ResolvedProbability(ValidMeasurementProbability((weights[0] / total).real()));
+        double excursion = 0.;
+        const double prob0 = ResolvedProbability(ValidMeasurementProbability((weights[0] / total).real(), excursion));
         // Check before consuming a draw. All remaining operations are local
         // and allocation-free, including for a deterministic outcome.
         if ((prob0 > 0. && weights[0] == 0.) || (prob0 < 1. && weights[1] == 0.))
@@ -676,6 +677,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         const bool bit = uniformZeroOne(rng) >= prob0 && prob0 < 1.;
         ProjectSite(gammas[qubit], bit, CollapseFactor(weights[bit], exponent));
         InvalidateCanonicalForm(qubit, qubit);
+        lastSamplingExcursion = excursion;
         return bit;
     }
 
@@ -709,6 +711,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         int64_t exponent = boundaries.prefix[first].exponent;
         IndexType current = first;
         ScaledScalar joint{};
+        double excursion = 0.;
         for (const auto q : qubits)
         {
             for (; current < q; ++current)
@@ -729,7 +732,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             const auto total = MeasurementTotal(weights);
             if (q == first)
                 RequireMeasurementTrace(total, exponent + right.exponent);
-            const double p0 = ResolvedProbability(ValidMeasurementProbability((weights[0] / total).real()));
+            const double p0 = ResolvedProbability(ValidMeasurementProbability((weights[0] / total).real(), excursion));
             const bool bit = uniformZeroOne(nextRng) >= p0 && p0 < 1.;
             result.emplace(q, bit);
             if (full)
@@ -758,6 +761,7 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             InvalidateCanonicalForm(first, last);
         }
         rng = nextRng;
+        lastSamplingExcursion = excursion;
         return result;
     }
 

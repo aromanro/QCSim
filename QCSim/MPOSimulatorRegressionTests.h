@@ -130,8 +130,75 @@ inline void WideSampling()
     Throws<std::runtime_error>([&] { scaled.MeasureNoCollapse(); }, "Zero operator was sampled without an error");
 }
 
+inline void SamplingExcursion()
+{
+    Simulator sim(2);
+    Require(sim.getLastSamplingExcursion() == 0., "Unexpected initial sampling diagnostic");
+    // At bond three ZZ drops out of this Bell mixture. Sampling in Z
+    // alone misses the negative eigenvalue, exposed by undoing the Bell gates.
+    sim.ApplyGate(Gates::HadamardGate<>(), 0);
+    sim.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+    const std::vector<Matrix> noise{
+        std::sqrt(.86) * Matrix::Identity(2, 2), .3 * Gates::PauliXGate<>().getRawOperatorMatrix(),
+        .2 * Gates::PauliYGate<>().getRawOperatorMatrix(), .1 * Gates::PauliZGate<>().getRawOperatorMatrix()};
+    sim.ApplyKrausOperators(noise, 0);
+    sim.setLimitBondDimension(3);
+    sim.Trim();
+    sim.dontLimitBondDimension();
+    sim.SampleCounts({0, 1}, 32);
+    Close(sim.getLastSamplingExcursion(), 0., "Valid conditional flagged as invalid");
+    sim.ApplyGate(Gates::CNOTGate<>(), 1, 0);
+    sim.ApplyGate(Gates::HadamardGate<>(), 0);
+    sim.SetSeed(3451);
+    const auto sample = sim.SampleCounts({0, 1}, 512);
+    Require(!sample.count(1) && sample.count(3), "Expected a clipped negative conditional");
+    Close(sim.getLastSamplingExcursion(), 3.5, "Lost the conditional before clipping");
+    sim.SampleCounts({0, 1}, 0);
+    Throws<std::invalid_argument>([&] { sim.MeasureQubit(2); }, "Invalid measurement succeeded");
+    Close(sim.getLastSamplingExcursion(), 3.5, "Empty or failed measurement overwrote the diagnostic");
+    sim.MeasureNoCollapse({0});
+    Close(sim.getLastSamplingExcursion(), 0., "A valid marginal retained an earlier excursion");
+
+    Simulator projected(2);
+    Matrix map = Matrix::Zero(4, 4);
+    map(0, 0) = -.25;
+    map(3, 0) = 1.25;
+    projected.ApplySuperoperator(map, 0);
+    map(0, 0) = 1.5;
+    map(3, 0) = -.5;
+    projected.ApplySuperoperator(map, 1);
+    auto single = projected.Clone();
+    Require(single->MeasureQubit(0), "Negative conditional selected an impossible outcome");
+    Close(single->getLastSamplingExcursion(), .25, "Single-site measurement lost the excursion");
+    const auto bits = projected.MeasureQubits({0, 1});
+    Require(bits.at(0) && !bits.at(1), "Incorrect projection after clipping");
+    Close(projected.getLastSamplingExcursion(), .5, "Joint measurement lost the maximum excursion");
+}
+
 inline void LogicalOverlaps()
 {
+    // Exercise the default external dispatch with a getter that must
+    // never run, even on a register small enough to allow dense export.
+    struct Unsupported : Simulator
+    {
+        using Simulator::Simulator;
+
+        Matrix getDensityMatrix() const override
+        {
+            throw std::logic_error("Overlap requested a dense matrix");
+        }
+
+        std::complex<double> OverlapWithPhysicalChain(const Interface &chain) const override
+        {
+            return Interface::OverlapWithPhysicalChain(chain);
+        }
+    };
+
+    Unsupported external(2);
+    Implementation direct(2);
+    Throws<std::invalid_argument>([&] { direct.HilbertSchmidtOverlap(external); },
+                                  "An unsupported overlap silently used dense storage");
+
     Simulator a(3), b(3);
     a.setToBasisState(size_t{1});
     b.setToBasisState(size_t{1});
@@ -3009,6 +3076,7 @@ inline bool Run()
         {"disjoint compression order", DisjointCuts},
         {"stale canonical environments", StaleEnvironments},
         {"wide and scaled sampling", WideSampling},
+        {"conditional probability excursions", SamplingExcursion},
         {"logical and large-register overlaps", LogicalOverlaps},
         {"atomic routed failures", AtomicRoutingFailures},
         {"invalid basis initialization", InvalidBasisState},
