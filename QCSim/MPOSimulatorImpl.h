@@ -8,6 +8,7 @@
 #include "ThreeSiteTensor.h"
 
 #include <iostream>
+#include <optional>
 
 #define USE_FAST_SVD 1
 
@@ -1584,6 +1585,11 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         auto originalGammas = gammas;
         const auto originalMetadata = GetCanonicalMetadata();
         const int64_t originalExponent = scaleExponent;
+        // A split can precede a failed weight check or repair. Publish its
+        // cuts only when the corresponding state changes commit.
+        std::optional<detail::RoutedCuts> cuts;
+        if (cutObserver)
+            cuts.emplace(cutObserver);
 
         try
         {
@@ -1597,15 +1603,21 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
             RestoreCanonicalMetadata(originalMetadata);
             throw;
         }
+        if (cuts)
+            cuts->Commit();
     }
 
     void ApplySingleQubitOperatorAndNormalize(const MatrixClass &op, IndexType qubit)
+    {
+        ApplySingleQubitOperatorAndNormalize(op, qubit, LocalTrace(qubit, gammas[qubit]));
+    }
+
+    void ApplySingleQubitOperatorAndNormalize(const MatrixClass &op, IndexType qubit, const ScaledScalar &traceBefore)
     {
         // Only the target tensor needs staging. Keep the chain and its metadata
         // untouched until the prospective trace has passed normalization checks.
         TensorType updatedGamma = gammas[qubit];
         const auto update = ApplyLocalOperator(updatedGamma, op);
-        const auto traceBefore = LocalTrace(qubit, gammas[qubit]);
         const auto trace = LocalTrace(qubit, updatedGamma, update.removed);
         RequireResolvedWeight(trace, traceBefore);
         const int64_t normalizedExponent = scaleExponent + update.removed - trace.exponent;

@@ -3187,6 +3187,61 @@ inline void CheckMeetingPolicy()
           "Changing the MPO route altered the exact logical state");
 }
 
+inline void ScaledProductPostselection()
+{
+    for (int dim : {4, 8})
+    {
+        // X on every operand has no identity spectator. Both sizes take the
+        // local-product shortcut, including the separated pair on sites 0 and 2.
+        const Matrix flips = Matrix::Identity(dim, dim).rowwise().reverse();
+        for (int exponent : {0, -550, 550})
+        {
+            Simulator sim(3);
+            const auto select = [&](double gain) {
+                sim.ApplyOperatorAndNormalize(Gates::AppliedGate<>(Matrix(gain * flips), 0, 2, 1));
+            };
+            const auto scale = [&](int e) {
+                sim.ApplyOperator(Gates::SingleQubitGate<>(std::ldexp(1., e) * Matrix::Identity(2, 2)), 1);
+            };
+            const auto before = sim.getUnnormalizedDensityMatrix();
+            const auto placement = sim.getQubitsMap();
+            int cuts = 0;
+            sim.setCutObserver([&](const auto &) { ++cuts; });
+            scale(exponent);
+            Throws<std::runtime_error>([&] { select(std::ldexp(1., -24)); },
+                                       "Scaled product ignored the original trace");
+            scale(-exponent);
+            Close(sim.getUnnormalizedDensityMatrix(), before, "Refused product changed the state or its scale");
+
+            scale(exponent);
+            select(std::ldexp(1., -19));
+            Close(sim.Trace(), 1., "Resolved product did not normalize");
+            Close(sim.getBasisStateMatrixElement(dim == 4 ? 5 : 7, dim == 4 ? 5 : 7), 1.,
+                  "Resolved product applied the wrong local factors");
+            Require(cuts == 0 && sim.getQubitsMap() == placement, "Scaled product routed or split the chain");
+        }
+    }
+}
+
+template <class Sim> void PostselectionCutRollback()
+{
+    Sim sim(2);
+    sim.ApplyGate(Gates::HadamardGate<>(), 0);
+    const Matrix before = sim.getUnnormalizedDensityMatrix();
+    const Matrix cnot = Gates::CNOTGate<>().getRawOperatorMatrix();
+    std::vector<Index> bonds;
+    sim.setCutObserver([&](const auto &cut) { bonds.push_back(cut.bond); });
+    const Gates::TwoQubitsGate<> weak(std::ldexp(1., -24) * cnot);
+    Throws<std::runtime_error>([&] { sim.ApplyOperatorAndNormalize(weak, 1, 0); },
+                               "Accepted an unresolved adjacent pair");
+    Close(sim.getUnnormalizedDensityMatrix(), before, "Rejected pair changed the operator");
+    Require(bonds.empty(), "Rejected adjacent pair published a tentative cut");
+
+    sim.ApplyOperatorAndNormalize(Gates::CNOTGate<>(), 1, 0);
+    Require(bonds == std::vector<Index>{0}, "Committed adjacent pair lost or duplicated its cut");
+    Close(sim.getBasisStateMatrixElement(0, 3), .5, "Rollback damaged subsequent postselection");
+}
+
 inline bool Run()
 {
     std::cout << "\nMPO regression tests (sampling seeds 0x4D504F01 to 0x4D504F04)" << std::endl;
@@ -3221,6 +3276,9 @@ inline bool Run()
         {"repeated raw filters", RepeatedRawFilters},
         {"scaled normalized filters", ScaledPostselection<Simulator>},
         {"direct scaled normalized filters", ScaledPostselection<Implementation>},
+        {"scaled product postselection", ScaledProductPostselection},
+        {"adjacent postselection cut rollback", PostselectionCutRollback<Simulator>},
+        {"direct adjacent postselection cut rollback", PostselectionCutRollback<Implementation>},
         {"disjoint compression order", DisjointCuts},
         {"stale canonical environments", StaleEnvironments},
         {"wide and scaled sampling", WideSampling},
