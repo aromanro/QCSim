@@ -1581,24 +1581,23 @@ class MPOSimulator : public MPOSimulatorInterface,
             double gain;
             if (!detail::ScaledLocalProduct(matrix, local, gain))
                 return false;
-            const auto apply = [&] {
-                // Keep the common squared gain outside the local unitaries.
-                // Postselection must also include it in the rollback scope.
+            const auto applyPrefix = [&](int count) {
                 if (gain != 1.)
                     impl.ApplyScalarChannel(gain, qubitsMap[first]);
-                for (int i = 0; i < n; ++i)
-                {
-                    const IndexType q = qubitsMap[sites[i]];
-                    if (normalize && i + 1 == n)
-                        impl.ApplySingleQubitOperatorAndNormalize(local[i], q);
-                    else
-                        impl.ApplyValidatedOperator(local[i], 1, q, 0);
-                }
+                for (int i = 0; i < count; ++i)
+                    impl.ApplyValidatedOperator(local[i], 1, qubitsMap[sites[i]], 0);
             };
             if (normalize)
-                impl.WithStateRollback(apply);
+                impl.WithStateRollback([&] {
+                    // The success weight includes the common gain. Capture the reference
+                    // before applying any factor, using the final site's trace boundaries.
+                    const IndexType last = qubitsMap[sites[n - 1]];
+                    const auto traceBefore = impl.LocalTrace(last, impl.gammas[last]);
+                    applyPrefix(n - 1);
+                    impl.ApplySingleQubitOperatorAndNormalize(local[n - 1], last, traceBefore);
+                });
             else
-                apply();
+                applyPrefix(n);
         }
         // Named raw SWAPs historically only exchange labels.
         if ((bondDimensionCallback || bondDimensionSummaryCallback) && (normalize || !op.isSwapGate()))
