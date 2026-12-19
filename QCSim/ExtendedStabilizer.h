@@ -558,7 +558,7 @@ class ExtendedStabilizer
     {
         const unsigned arity = static_cast<unsigned>(source.getQubitsNumber());
         const auto &matrix = source.getRawOperatorMatrix();
-        if (!arity || arity > 3 || matrix.rows() != (1U << arity))
+        if (!arity || arity > 3 || matrix.rows() != (Eigen::Index{1} << arity))
             throw std::invalid_argument("Gate requires a finite square matrix on one to three qubits");
         const size_t qubits[] = {q0, q1, q2};
         ApplyMatrixGate(matrix, arity, qubits, [&source] { return Gates::GetUnitaryGateDescriptor(source); });
@@ -2034,7 +2034,7 @@ class ExtendedStabilizer
             const double realPart = amplitudes[index].real(), imaginaryPart = amplitudes[index].imag();
             real += realPart * realPart;
             imaginary += imaginaryPart * imaginaryPart;
-            zero |= (realPart == 0.0) & (imaginaryPart == 0.0);
+            zero = zero || (realPart == 0.0 && imaginaryPart == 0.0);
         }
         hasZero = zero;
         return real + imaginary;
@@ -2065,7 +2065,7 @@ class ExtendedStabilizer
             const double real = values[2 * index] / length, imaginary = values[2 * index + 1] / length;
             values[2 * index] = real;
             values[2 * index + 1] = imaginary;
-            zero |= (real == 0.0) & (imaginary == 0.0);
+            zero = zero || (real == 0.0 && imaginary == 0.0);
         }
         return zero;
     }
@@ -2115,7 +2115,7 @@ class ExtendedStabilizer
         void Add(const std::complex<double> &result) noexcept
         {
             const double real = std::abs(result.real()), imaginary = std::abs(result.imag());
-            found |= ((real != 0.0) & (real <= limit)) | ((imaginary != 0.0) & (imaginary <= limit));
+            found = found || (real != 0.0 && real <= limit) || (imaginary != 0.0 && imaginary <= limit);
         }
 
         bool Found() const noexcept

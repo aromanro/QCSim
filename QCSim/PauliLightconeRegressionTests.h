@@ -106,7 +106,7 @@ inline void Check(const PauliPropagator &sim, const PauliStringXZWithCoefficient
 class RemoteX : public OperatorX
 {
   public:
-    explicit RemoteX(int remote) : OperatorX(0), remote(remote)
+    explicit RemoteX(int remoteQubit) : OperatorX(0), remote(remoteQubit)
     {
     }
 

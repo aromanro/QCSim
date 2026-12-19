@@ -453,11 +453,11 @@ const std::shared_ptr<const LocalGate> &CachedCanonicalClifford(const Matrix &ma
     std::shared_ptr<const LocalGate> found;
     // Eigen's isIdentity(0) compares squared magnitudes, which can underflow
     // for genuine tiny entries. Recognition requires exact scalar equality.
-    bool identity = true;
-    for (Eigen::Index row = 0; row < matrix.rows() && identity; ++row)
-        for (Eigen::Index col = 0; col < matrix.cols() && identity; ++col)
-            identity = matrix(row, col) == std::complex<double>(row == col ? 1. : 0.);
-    if (identity)
+    bool isIdentity = true;
+    for (Eigen::Index row = 0; row < matrix.rows() && isIdentity; ++row)
+        for (Eigen::Index col = 0; col < matrix.cols() && isIdentity; ++col)
+            isIdentity = matrix(row, col) == std::complex<double>(row == col ? 1. : 0.);
+    if (isIdentity)
     {
         if (matrix.rows() == 2)
         {

@@ -161,7 +161,7 @@ inline void ProbabilitiesMatch(PauliPropagator &source)
 class NestedScale : public OperatorX
 {
   public:
-    explicit NestedScale(const PauliPropagator &nested) : OperatorX(0), nested(&nested)
+    explicit NestedScale(const PauliPropagator &propagator) : OperatorX(0), nested(&propagator)
     {
     }
 
@@ -204,7 +204,7 @@ class ThrowOnce : public OperatorX
 class MutableEstimate : public OperatorX
 {
   public:
-    explicit MutableEstimate(const double &value) : OperatorX(0), value(&value)
+    explicit MutableEstimate(const double &estimate) : OperatorX(0), value(&estimate)
     {
     }
 

@@ -1062,10 +1062,10 @@ class QubitRegister : public QubitRegisterCalculator<VectorClass, MatrixClass>,
         const int high = largestExponent + precision + std::numeric_limits<size_t>::digits;
         using Digits = std::vector<std::uint16_t>;
         Digits threshold((high - low) / 16 + 2), cumulative(threshold.size());
-        const auto addProduct = [&](Digits &sum, const Weight &w, std::uint64_t multiplier, int shift) {
-            for (std::uint64_t x = w.significand; x; x >>= 16, shift += 16)
+        const auto addProduct = [&](Digits &sum, const Weight &w, std::uint64_t multiplier, int bitOffset) {
+            for (std::uint64_t x = w.significand; x; x >>= 16, bitOffset += 16)
             {
-                int bit = w.exponent + shift - low;
+                int bit = w.exponent + bitOffset - low;
                 for (std::uint64_t y = multiplier; y; y >>= 16, bit += 16)
                 {
                     std::uint64_t carry = ((x & 0xffffu) * (y & 0xffffu)) << (bit % 16);

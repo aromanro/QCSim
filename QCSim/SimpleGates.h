@@ -792,9 +792,9 @@ struct StructuredPayload : Payload
         return state == std::numeric_limits<size_t>::max() ? (size_t{1} << qubits.size()) - 1 : state;
     }
 
-    std::complex<double> Diagonal(size_t selector) const
+    std::complex<double> Diagonal(size_t selectorValue) const
     {
-        const std::complex<double> value = core->operation.diagonal[selector];
+        const std::complex<double> value = core->operation.diagonal[selectorValue];
         return conjugated ? std::conj(value) : value;
     }
 
@@ -806,28 +806,28 @@ struct StructuredPayload : Payload
 
     // Half-angle cosine and sine of the rotation for one selector, from the
     // coefficient table when the caller has it.
-    void Rotation(size_t selector, const StructuredRotationCoefficients *coefficients, double &c, double &s) const
+    void Rotation(size_t selectorValue, const StructuredRotationCoefficients *coefficients, double &c, double &s) const
     {
         if (coefficients)
         {
-            c = (*coefficients)[selector][0];
-            s = (*coefficients)[selector][1];
+            c = (*coefficients)[selectorValue][0];
+            s = (*coefficients)[selectorValue][1];
         }
         else
-            detail::RotationHalfAngleCosSin(core->operation.angles[selector], c, s);
+            detail::RotationHalfAngleCosSin(core->operation.angles[selectorValue], c, s);
         if (conjugated)
             s = -s;
     }
 
     // The row-major 2x2 matrix applied to the target for one selector.
-    std::array<std::complex<double>, 4> Block(size_t selector,
+    std::array<std::complex<double>, 4> Block(size_t selectorValue,
                                               const StructuredRotationCoefficients *coefficients = nullptr) const
     {
         using Complex = std::complex<double>;
         if (OperationKind() == StructuredGate::Kind::Controlled)
-            return selector == ControlValue() ? matrix : std::array<Complex, 4>{{1., 0., 0., 1.}};
+            return selectorValue == ControlValue() ? matrix : std::array<Complex, 4>{{1., 0., 0., 1.}};
         double c, s;
-        Rotation(selector, coefficients, c, s);
+        Rotation(selectorValue, coefficients, c, s);
         if (Axis() == RotationAxis::X)
             return {{c, Complex(0., -s), Complex(0., -s), c}};
         if (Axis() == RotationAxis::Y)
@@ -911,8 +911,7 @@ struct StructuredPayload : Payload
 #elif defined(__GNUC__) || defined(__clang__)
     __attribute__((noinline))
 #endif
-    const StructuredGate &
-    Materialized() const
+    const StructuredGate &Materialized() const
     {
         const StructuredGate *current = materialized.load(std::memory_order_acquire);
         if (!current)
@@ -1010,14 +1009,14 @@ template <class MatrixClass = Eigen::MatrixXcd> class AppliedGate : public Gates
         BaseClass::unitarity.value.store(other.CurrentUnitarity(), std::memory_order_relaxed);
     }
 
-    AppliedGate(const MatrixClass &op, size_t q1 = 0, size_t q2 = 0, size_t q3 = 0)
-        : Gates::QuantumGateWithOp<MatrixClass>(op), q1(q1), q2(q2), q3(q3)
+    AppliedGate(const MatrixClass &op, size_t qubit1 = 0, size_t qubit2 = 0, size_t qubit3 = 0)
+        : Gates::QuantumGateWithOp<MatrixClass>(op), q1(qubit1), q2(qubit2), q3(qubit3)
     {
         OperatorChanged();
     }
 
-    AppliedGate(MatrixClass &&op, size_t q1 = 0, size_t q2 = 0, size_t q3 = 0) noexcept
-        : Gates::QuantumGateWithOp<MatrixClass>(std::move(op)), q1(q1), q2(q2), q3(q3)
+    AppliedGate(MatrixClass &&op, size_t qubit1 = 0, size_t qubit2 = 0, size_t qubit3 = 0) noexcept
+        : Gates::QuantumGateWithOp<MatrixClass>(std::move(op)), q1(qubit1), q2(qubit2), q3(qubit3)
     {
         OperatorChanged();
     }
@@ -1027,8 +1026,9 @@ template <class MatrixClass = Eigen::MatrixXcd> class AppliedGate : public Gates
     // before using this candidate, including mutations in derived classes.
     template <class Gate, class = decltype(std::declval<const Gate &>().getRawOperatorMatrix()),
               std::enable_if_t<!std::is_base_of_v<AppliedGate, std::decay_t<Gate>>, int> = 0>
-    explicit AppliedGate(const Gate &gate, size_t q1 = 0, size_t q2 = 0, size_t q3 = 0)
-        : Gates::QuantumGateWithOp<MatrixClass>(MatrixClass(gate.getRawOperatorMatrix())), q1(q1), q2(q2), q3(q3)
+    explicit AppliedGate(const Gate &gate, size_t qubit1 = 0, size_t qubit2 = 0, size_t qubit3 = 0)
+        : Gates::QuantumGateWithOp<MatrixClass>(MatrixClass(gate.getRawOperatorMatrix())), q1(qubit1), q2(qubit2),
+          q3(qubit3)
     {
         OperatorChanged();
         const auto candidate = GetUnitaryGateDescriptor(gate);

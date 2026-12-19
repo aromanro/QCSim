@@ -19,7 +19,8 @@ class Operator
     {
     }
 
-    Operator(OperationType type, int q1 = 0, int q2 = 0, int q3 = 0) : type(type), qubits(PauliOperationArity(type))
+    Operator(OperationType opType, int q1 = 0, int q2 = 0, int q3 = 0)
+        : type(opType), qubits(PauliOperationArity(opType))
     {
         qubits[0] = q1;
         if (GetNrQubits() > 1)
@@ -64,10 +65,11 @@ class Operator
 class OperatorLocal : public Operator
 {
   public:
-    OperatorLocal(OperationType type, int q0, int q1, int q2, std::shared_ptr<const PauliDetail::LocalTransfer> table)
-        : Operator(type, q0, q1, q2), table(std::move(table))
+    OperatorLocal(OperationType opType, int q0, int q1, int q2,
+                  std::shared_ptr<const PauliDetail::LocalTransfer> transfer)
+        : Operator(opType, q0, q1, q2), table(std::move(transfer))
     {
-        if (!IsPauliLocalGate(type) || !this->table || this->table->qubits != PauliOperationArity(type))
+        if (!IsPauliLocalGate(opType) || !table || table->qubits != PauliOperationArity(opType))
             throw std::invalid_argument("Invalid local Pauli operation");
     }
 
@@ -121,8 +123,8 @@ class OperatorLocal : public Operator
 class Projector : public Operator
 {
   public:
-    Projector(int qubit, bool projectOne, double coefficient)
-        : Operator(OperationType::PROJ, qubit), projectOne(projectOne), coefficient(coefficient)
+    Projector(int qubit, bool projectOntoOne, double scale)
+        : Operator(OperationType::PROJ, qubit), projectOne(projectOntoOne), coefficient(scale)
     {
     }
 
@@ -176,13 +178,13 @@ class Projector : public Operator
 class OperatorPauliChannel : public Operator
 {
   public:
-    OperatorPauliChannel(int qubit, const PauliDetail::Eigenvalues &eigenvalues)
-        : Operator(OperationType::PAULI_CHANNEL_1Q, qubit), eigenvalues(eigenvalues)
+    OperatorPauliChannel(int qubit, const PauliDetail::Eigenvalues &channelEigenvalues)
+        : Operator(OperationType::PAULI_CHANNEL_1Q, qubit), eigenvalues(channelEigenvalues)
     {
     }
 
-    OperatorPauliChannel(int qubit0, int qubit1, const PauliDetail::Eigenvalues &eigenvalues)
-        : Operator(OperationType::PAULI_CHANNEL_2Q, qubit0, qubit1), eigenvalues(eigenvalues)
+    OperatorPauliChannel(int qubit0, int qubit1, const PauliDetail::Eigenvalues &channelEigenvalues)
+        : Operator(OperationType::PAULI_CHANNEL_2Q, qubit0, qubit1), eigenvalues(channelEigenvalues)
     {
     }
 
@@ -213,7 +215,7 @@ class OperatorPauliChannel : public Operator
 class OperatorReset : public Operator
 {
   public:
-    OperatorReset(int qubit, bool toOne) : Operator(OperationType::RESET, qubit), toOne(toOne)
+    OperatorReset(int qubit, bool resetToOne) : Operator(OperationType::RESET, qubit), toOne(resetToOne)
     {
     }
 
@@ -541,8 +543,8 @@ class OperatorISWAPDG : public Operator
 class OperatorRotation : public Operator
 {
   public:
-    OperatorRotation(OperationType type, int q1 = 0, double angle = 0.0)
-        : Operator(type, q1), angle(angle), sine(std::sin(angle)), cosine(std::cos(angle))
+    OperatorRotation(OperationType opType, int q1 = 0, double radians = 0.0)
+        : Operator(opType, q1), angle(radians), sine(std::sin(radians)), cosine(std::cos(radians))
     {
     }
 
@@ -569,7 +571,7 @@ class OperatorRotation : public Operator
 class OperatorRZ : public OperatorRotation
 {
   public:
-    OperatorRZ(int q1 = 0, double angle = 0.0) : OperatorRotation(OperationType::RZ, q1, angle)
+    OperatorRZ(int q1 = 0, double radians = 0.0) : OperatorRotation(OperationType::RZ, q1, radians)
     {
     }
 
@@ -613,7 +615,7 @@ class OperatorRZ : public OperatorRotation
 class OperatorRX : public OperatorRotation
 {
   public:
-    OperatorRX(int q1 = 0, double angle = 0.0) : OperatorRotation(OperationType::RX, q1, angle)
+    OperatorRX(int q1 = 0, double radians = 0.0) : OperatorRotation(OperationType::RX, q1, radians)
     {
     }
 
@@ -658,7 +660,7 @@ class OperatorRX : public OperatorRotation
 class OperatorRY : public OperatorRotation
 {
   public:
-    OperatorRY(int q1 = 0, double angle = 0.0) : OperatorRotation(OperationType::RY, q1, angle)
+    OperatorRY(int q1 = 0, double radians = 0.0) : OperatorRotation(OperationType::RY, q1, radians)
     {
     }
 

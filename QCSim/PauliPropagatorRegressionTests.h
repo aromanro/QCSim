@@ -426,7 +426,7 @@ inline void RegressionAndLifetime()
 class CustomScale : public OperatorX
 {
   public:
-    explicit CustomScale(std::shared_ptr<int> clones) : OperatorX(0), clones(std::move(clones))
+    explicit CustomScale(std::shared_ptr<int> cloneCount) : OperatorX(0), clones(std::move(cloneCount))
     {
     }
 
@@ -514,7 +514,8 @@ class ReviveZero : public OperatorX
 class ProbabilityEstimate : public OperatorX
 {
   public:
-    explicit ProbabilityEstimate(double scale, int failQubit = -1) : OperatorX(0), scale(scale), failQubit(failQubit)
+    explicit ProbabilityEstimate(double factor, int failureQubit = -1)
+        : OperatorX(0), scale(factor), failQubit(failureQubit)
     {
     }
 

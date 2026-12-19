@@ -34,15 +34,15 @@ template <class MatrixClass> class DenseGateBatch
 
         void Apply(View &state, bool parallel) const
         {
-            const size_t count = static_cast<size_t>(state.size());
+            const size_t stateSize = static_cast<size_t>(state.size());
             if (diagonal)
-                Calculator::ApplyStructuredGateInPlace(state, *diagonal, count, parallel);
+                Calculator::ApplyStructuredGateInPlace(state, *diagonal, stateSize, parallel);
             else if (map.empty())
-                Calculator::ApplyGateInPlace(state, matrix, structure, gateBits, arity, count, parallel);
+                Calculator::ApplyGateInPlace(state, matrix, structure, gateBits, arity, stateSize, parallel);
             else if (arity == 1)
-                Calculator::template ApplyLocalMap<2>(state, map.data(), {mapBits[0], mapBits[1]}, count, parallel);
+                Calculator::template ApplyLocalMap<2>(state, map.data(), {mapBits[0], mapBits[1]}, stateSize, parallel);
             else
-                Calculator::template ApplyLocalMap<4>(state, map.data(), mapBits, count, parallel);
+                Calculator::template ApplyLocalMap<4>(state, map.data(), mapBits, stateSize, parallel);
         }
     };
 
@@ -53,8 +53,8 @@ template <class MatrixClass> class DenseGateBatch
         return operations >= 4 && count >= (size_t{1} << 22) && parallel && ParallelTeamSize(count) > 1;
     }
 
-    DenseGateBatch(Scalar *data, size_t count)
-        : data(data), count(count), threads(ParallelTeamSize(count)), workspace(TileSize * threads)
+    DenseGateBatch(Scalar *stateData, size_t stateSize)
+        : data(stateData), count(stateSize), threads(ParallelTeamSize(stateSize)), workspace(TileSize * threads)
     {
         operations.reserve(MaxOperations);
     }

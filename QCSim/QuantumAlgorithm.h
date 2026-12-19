@@ -16,7 +16,7 @@ template <class VectorClass = Eigen::VectorXcd, class MatrixClass = Eigen::Matri
         assert(N > 0);
     }
 
-    virtual ~QuantumAlgorithm(){};
+    virtual ~QuantumAlgorithm() {};
 
     virtual size_t Execute() = 0;
 
@@ -220,7 +220,7 @@ template <class VectorClass = Eigen::VectorXcd, class MatrixClass = Eigen::Matri
     {
     }
 
-    virtual ~QuantumSubAlgorithm(){};
+    virtual ~QuantumSubAlgorithm() {};
 
     virtual size_t Execute(RegisterClass &reg) = 0;
 };

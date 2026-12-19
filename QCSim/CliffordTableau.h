@@ -107,7 +107,8 @@ struct RowStorage
 
     void SetOrdered(unsigned ordered, size_t words) noexcept
     {
-        *phase = Writable() ? uint8_t(WritablePhaseFlag + (((ordered - Ys(words)) & 2U) >> 1)) : uint8_t(OrderedPhaseFlag + (ordered & 3U));
+        *phase = Writable() ? uint8_t(WritablePhaseFlag + (((ordered - Ys(words)) & 2U) >> 1))
+                            : uint8_t(OrderedPhaseFlag + (ordered & 3U));
     }
 };
 
@@ -247,11 +248,11 @@ class PackedTableau
   public:
     PackedTableau() = default;
 
-    explicit PackedTableau(size_t rows) : PackedTableau(rows, rows)
+    explicit PackedTableau(size_t nrRows) : PackedTableau(nrRows, nrRows)
     {
     }
 
-    PackedTableau(size_t rows, size_t qubits) : PackedTableau(rows, qubits, true)
+    PackedTableau(size_t nrRows, size_t nrQubits) : PackedTableau(nrRows, nrQubits, true)
     {
     }
 
@@ -448,21 +449,21 @@ class PackedTableau
   private:
     friend class InverseMap;
 
-    PackedTableau(size_t rows, size_t qubits, bool zero)
-        : rows(rows), qubits(qubits), words(qubits / 64 + (qubits % 64 != 0))
+    PackedTableau(size_t nrRows, size_t nrQubits, bool zero)
+        : rows(nrRows), qubits(nrQubits), words(nrQubits / 64 + (nrQubits % 64 != 0))
     {
         const auto maxWords = std::vector<Word>().max_size();
-        if (rows > std::vector<uint8_t>().max_size() || (stride && rows > maxWords / stride))
+        if (nrRows > std::vector<uint8_t>().max_size() || (stride && nrRows > maxWords / stride))
             throw std::length_error("Clifford tableau exceeds container capacity");
-        if (!rows)
+        if (!nrRows)
             return;
         // A zero-width scratch row still has a sign; give empty word ranges a valid base.
-        bits.reset(new Word[std::max(size_t(1), WordOffset(rows))]);
-        phases.reset(new uint8_t[rows]);
+        bits.reset(new Word[std::max(size_t(1), WordOffset(nrRows))]);
+        phases.reset(new uint8_t[nrRows]);
         if (zero)
         {
-            std::fill_n(bits.get(), WordOffset(rows), Word(0));
-            std::fill_n(phases.get(), rows, uint8_t(0));
+            std::fill_n(bits.get(), WordOffset(nrRows), Word(0));
+            std::fill_n(phases.get(), nrRows, uint8_t(0));
         }
     }
 
@@ -559,7 +560,8 @@ class PackedTableau
 
     // Short rows have two adjacent, unpadded planes. Compute the phase before
     // XORing both planes as one fixed-size block.
-    template <size_t Words> void MultiplyShortRow(size_t a, const PackedTableau &other, size_t b, unsigned phase) noexcept
+    template <size_t Words>
+    void MultiplyShortRow(size_t a, const PackedTableau &other, size_t b, unsigned phase) noexcept
     {
         Word *left = &bits[2 * Words * a];
         const Word *right = &other.bits[2 * Words * b];
@@ -581,9 +583,12 @@ class PackedTableau
             const unsigned phase = phases[a] + other.phases[b] + extraPhase;
             switch (words)
             {
-            case 1: return MultiplyShortRow<1>(a, other, b, phase);
-            case 2: return MultiplyShortRow<2>(a, other, b, phase);
-            case 3: return MultiplyShortRow<3>(a, other, b, phase);
+            case 1:
+                return MultiplyShortRow<1>(a, other, b, phase);
+            case 2:
+                return MultiplyShortRow<2>(a, other, b, phase);
+            case 3:
+                return MultiplyShortRow<3>(a, other, b, phase);
             }
         }
         auto left = Storage(a);
@@ -816,13 +821,20 @@ class InverseMap
         // Fixed-width kernels reuse the measured image across unpadded rows.
         switch (z.words)
         {
-        case 1: return CollapseShort<1>(qubit, pivot, outcome);
-        case 2: return CollapseShort<2>(qubit, pivot, outcome);
-        case 3: return CollapseShort<3>(qubit, pivot, outcome);
-        case 4: return CollapseShort<4>(qubit, pivot, outcome);
-        case 5: return CollapseShort<5>(qubit, pivot, outcome);
-        case 6: return CollapseShort<6>(qubit, pivot, outcome);
-        case 7: return CollapseShort<7>(qubit, pivot, outcome);
+        case 1:
+            return CollapseShort<1>(qubit, pivot, outcome);
+        case 2:
+            return CollapseShort<2>(qubit, pivot, outcome);
+        case 3:
+            return CollapseShort<3>(qubit, pivot, outcome);
+        case 4:
+            return CollapseShort<4>(qubit, pivot, outcome);
+        case 5:
+            return CollapseShort<5>(qubit, pivot, outcome);
+        case 6:
+            return CollapseShort<6>(qubit, pivot, outcome);
+        case 7:
+            return CollapseShort<7>(qubit, pivot, outcome);
         case 8:
             // At 512 qubits CollapseWorkers can already select a parallel scan.
             if (workers <= 1)

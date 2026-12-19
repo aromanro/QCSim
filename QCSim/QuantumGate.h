@@ -100,7 +100,7 @@ template <class MatrixClass = Eigen::MatrixXcd> class TwoQubitsControlledGate : 
     using BaseClass = TwoQubitsGate<MatrixClass>;
     using OpClass = typename BaseClass::BaseClass;
 
-    TwoQubitsControlledGate(){};
+    TwoQubitsControlledGate() {};
 
     bool isControlled() const override
     {
@@ -480,7 +480,7 @@ template <class MatrixClass = Eigen::MatrixXcd> class ThreeQubitsControlledGate 
     using BaseClass = ThreeQubitsGate<MatrixClass>;
     using OpClass = typename BaseClass::BaseClass;
 
-    ThreeQubitsControlledGate(){};
+    ThreeQubitsControlledGate() {};
 
     bool isControlled() const override
     {

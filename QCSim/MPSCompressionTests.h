@@ -377,7 +377,7 @@ inline void CheckRectangularFilter()
                 attenuate(0, 0) = eta;
                 sim.ApplyKrausOperator({attenuate}, .2, witness);
                 const Vector before = sim.getRegisterStorage();
-                const double weight = std::norm(before[0]) + std::norm(before[1 << other]);
+                const double weight = std::norm(before[0]) + std::norm(before[Eigen::Index{1} << other]);
                 Close(weight / draw, 1., "Rectangular filter lost the weak input");
                 Close(sim.GetProbability(target) / weight, 1., "Rectangular marginal disagrees with the stored state");
 

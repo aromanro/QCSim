@@ -129,8 +129,8 @@ template <class Simulator, class MatrixClass> class StructuredGateOperations
     // A simulator that can apply borrowed tables takes the view; any other
     // one is handed an owning copy, as before.
     template <class S>
-    static auto ApplyViewTo(S &simulator, const Gates::StructuredGateView &gate,
-                            int) -> decltype(simulator.ApplyStructuredGateView(gate))
+    static auto ApplyViewTo(S &simulator, const Gates::StructuredGateView &gate, int)
+        -> decltype(simulator.ApplyStructuredGateView(gate))
     {
         return simulator.ApplyStructuredGateView(gate);
     }

@@ -147,16 +147,16 @@ class BasisDistribution
                 }
             ++rank;
         }
-        PackedTableau constraints(n - rank, n);
-        for (size_t row = 0; row < constraints.size(); ++row)
+        PackedTableau nextConstraints(n - rank, n);
+        for (size_t row = 0; row < nextConstraints.size(); ++row)
         {
             if (labels.empty())
-                constraints[row].Z[rank + row] = true;
+                nextConstraints[row].Z[rank + row] = true;
             else
-                constraints[row].CopyFrom(labels[rank + row]);
-            constraints[row].PhaseSign = bool(work[rank + row].PhaseSign);
+                nextConstraints[row].CopyFrom(labels[rank + row]);
+            nextConstraints[row].PhaseSign = bool(work[rank + row].PhaseSign);
         }
-        Finish(std::move(constraints), rank);
+        Finish(std::move(nextConstraints), rank);
     }
 
   public:

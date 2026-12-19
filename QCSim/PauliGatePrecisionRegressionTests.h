@@ -85,7 +85,8 @@ inline void ControlledBlocks()
                     continue;
                 for (const auto &v : targets)
                 {
-                    Eigen::MatrixXcd matrix = Eigen::MatrixXcd::Identity(1U << qubits, 1U << qubits);
+                    const Eigen::Index dimension = Eigen::Index{1} << qubits;
+                    Eigen::MatrixXcd matrix = Eigen::MatrixXcd::Identity(dimension, dimension);
                     for (unsigned row = 0; row < 2; ++row)
                         for (unsigned col = 0; col < 2; ++col)
                             matrix(selected | (row << target), selected | (col << target)) = v(row, col);
@@ -1037,8 +1038,8 @@ inline void RawMatrixResidue()
     shear(3, 0) = 1e-200;
     const auto sheared = PauliDetail::MatrixTransfer(shear, 2);
     unsigned nonzero = 0;
-    for (unsigned output = 1; output < 16; ++output)
-        nonzero += Coefficient(*sheared, 0, output) != 0.;
+    for (unsigned outputIndex = 1; outputIndex < 16; ++outputIndex)
+        nonzero += Coefficient(*sheared, 0, outputIndex) != 0.;
     // 1e-200 (|0><3| + |3><0|) is 1e-200 (XX - YY) / 2.
     Require(nonzero == 2 && Coefficient(*sheared, 0, 5) != 0. && Coefficient(*sheared, 0, 15) != 0.,
             "A tiny entry of a raw two-qubit matrix was dropped");

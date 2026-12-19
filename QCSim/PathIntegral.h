@@ -240,9 +240,9 @@ class PathIntegralSimulator
         return theClone;
     }
 
-    void SetCircuit(const std::vector<QC::Gates::AppliedGate<>> &circuit)
+    void SetCircuit(const std::vector<QC::Gates::AppliedGate<>> &source)
     {
-        PrepareCircuit(circuit, doublingsLimit, true, useGrowthAwareSplit);
+        PrepareCircuit(source, doublingsLimit, true, useGrowthAwareSplit);
     }
 
     // the start state is |0>
@@ -294,10 +294,10 @@ class PathIntegralSimulator
 
     // the following methods are for the case one needs all non-zero amplitudes
     // of course, except the trimmed out ones
-    void PropagateAll(const std::vector<QC::Gates::AppliedGate<>> &circuit)
+    void PropagateAll(const std::vector<QC::Gates::AppliedGate<>> &source)
     {
         size_t nQubits = 0;
-        for (const auto &gate : circuit)
+        for (const auto &gate : source)
         {
             // A dense gate has three stored indices; a wrong matrix size is
             // reported when the circuit is prepared.
@@ -313,14 +313,14 @@ class PathIntegralSimulator
 
         const std::vector<bool> startState(std::max<size_t>(1, nQubits), false);
 
-        PropagateAll(circuit, startState);
+        PropagateAll(source, startState);
     }
 
-    void PropagateAll(const std::vector<QC::Gates::AppliedGate<>> &circuit, const std::vector<bool> &startState)
+    void PropagateAll(const std::vector<QC::Gates::AppliedGate<>> &source, const std::vector<bool> &startState)
     {
         assert(startState.size() > 0);
         const FastVectorBool startBits(startState);
-        PrepareCircuit(circuit, 0);
+        PrepareCircuit(source, 0);
         recordedQueryCount = 1;
 
         intermediateAmplitudes = PropagateAll(startBits);
@@ -367,8 +367,7 @@ class PathIntegralSimulator
 #elif defined(__GNUC__) || defined(__clang__)
     __attribute__((noinline))
 #endif
-    const CompiledTables *
-    BuildCompiled()
+    const CompiledTables *BuildCompiled()
     {
         const size_t count = circuit.size() + circuitBack.size();
         if (!count || count > compiledGateCacheMaxBytes / sizeof(Detail::SparseGate))

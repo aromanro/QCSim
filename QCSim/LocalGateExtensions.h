@@ -179,7 +179,8 @@ inline LocalPauli PairPauli(char first, char second)
 // The generic bridge is deliberately limited to the local algebra's three bits.
 template <class Matrix> LocalPauliSum MatrixPauliSum(const Matrix &matrix, unsigned qubits)
 {
-    if (!qubits || qubits > 3 || matrix.rows() != (1U << qubits) || matrix.cols() != matrix.rows() ||
+    using Index = decltype(matrix.rows());
+    if (!qubits || qubits > 3 || matrix.rows() != (Index{1} << qubits) || matrix.cols() != matrix.rows() ||
         !matrix.allFinite())
         throw std::invalid_argument("Gate requires a finite square matrix on one to three qubits");
     const unsigned dimension = 1U << qubits;

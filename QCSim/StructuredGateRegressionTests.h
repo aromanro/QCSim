@@ -644,7 +644,7 @@ inline bool AppliedRecording()
             return false;
         auto repeated = Applied::MultiControlled(Gates::PauliXGate<>(), 0, {1, 2});
         repeated.setQubit1(2);
-        const auto before = compactRegister.getRegisterStorage();
+        const auto snapshot = compactRegister.getRegisterStorage();
         try
         {
             compactRegister.ApplyGate(repeated);
@@ -661,12 +661,12 @@ inline bool AppliedRecording()
         catch (const std::invalid_argument &)
         {
         }
-        if ((compactRegister.getRegisterStorage() - before).norm() != 0. || repeated.getQubit1() != 2)
+        if ((compactRegister.getRegisterStorage() - snapshot).norm() != 0. || repeated.getQubit1() != 2)
             return false;
         repeated.setQubit3(0);
         compactRegister.ApplyGate(repeated);
         if (repeated.getQubits() != std::vector<size_t>({2, 1, 0}) ||
-            (compactRegister.getRegisterStorage() - Dense(*repeated.getStructuredGate(), 3) * before).norm() > 4E-12)
+            (compactRegister.getRegisterStorage() - Dense(*repeated.getStructuredGate(), 3) * snapshot).norm() > 4E-12)
             return false;
     }
 
@@ -1248,7 +1248,8 @@ inline bool DensityMatrixStructuredGateTests()
     QC::StructuredGateTests::RestoreParallelSettings restore;
     using RowMatrix = Eigen::Matrix<std::complex<double>, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
     std::cout << "Structured density gates, mixed states and storage orders..." << std::endl;
-    return QC::StructuredGateTests::DenseDensityBatch<Eigen::MatrixXcd>() && QC::StructuredGateTests::DenseDensityBatch<RowMatrix>() &&
+    return QC::StructuredGateTests::DenseDensityBatch<Eigen::MatrixXcd>() &&
+           QC::StructuredGateTests::DenseDensityBatch<RowMatrix>() &&
            QC::StructuredGateTests::AppliedDensity<Eigen::MatrixXcd>() &&
            QC::StructuredGateTests::AppliedDensity<RowMatrix>() &&
            QC::StructuredGateTests::Density<Eigen::MatrixXcd>(false) &&

@@ -287,8 +287,7 @@ struct SparseGate
 #elif defined(__GNUC__) || defined(__clang__)
     __attribute__((noinline))
 #endif
-    void
-    BuildCompact(const CompactGate &gate, double epsilon)
+    void BuildCompact(const CompactGate &gate, double epsilon)
     {
         arity = static_cast<unsigned>(gate.Arity());
         if (arity == 0 || arity > 3)

@@ -111,9 +111,9 @@ class RoutedCuts
     std::vector<TensorCut> events;
 
   public:
-    explicit RoutedCuts(CutObserver &observer) noexcept : observer(observer), previous(observer.pending)
+    explicit RoutedCuts(CutObserver &cutObserver) noexcept : observer(cutObserver), previous(cutObserver.pending)
     {
-        observer.pending = &events;
+        cutObserver.pending = &events;
     }
 
     RoutedCuts(const RoutedCuts &) = delete;

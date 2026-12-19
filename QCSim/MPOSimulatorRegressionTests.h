@@ -684,7 +684,8 @@ inline void SparseSampling()
     for (int shot = 0; shot < 2048; ++shot)
     {
         const auto bits = copy->MeasureNoCollapse({0, 2, 5});
-        ++scalar[bits.at(0) | (bits.at(2) << 1) | (bits.at(5) << 2) | (bits.at(2) << 3)];
+        const size_t bit0 = bits.at(0), bit2 = bits.at(2), bit5 = bits.at(5);
+        ++scalar[bit0 | (bit2 << 1) | (bit5 << 2) | (bit2 << 3)];
     }
     Require(scalar == counts && sim.MeasureNoCollapse() == copy->MeasureNoCollapse(),
             "Shared sparse prefixes changed the scalar draw stream");
@@ -1435,7 +1436,8 @@ template <class Sim> void BalancedKrausChannels()
                 mixed.ApplyOperator(Gates::SingleQubitGate<>(std::ldexp(1., -e) * Matrix::Identity(2, 2)), q);
                 Matrix expected = Matrix::Zero(4, 4);
                 expected(0, 0) = .36;
-                expected(1 << q, 1 << q) = .64;
+                const Index excited = Index{1} << q;
+                expected(excited, excited) = .64;
                 Close(mixed.getUnnormalizedDensityMatrix(), expected, "Kraus scaling lost the raw branch weights");
             }
             sim.setKrausCompletenessCheck(Interface::KrausCompletenessCheck::Strict);

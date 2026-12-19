@@ -62,6 +62,7 @@ class DensityMatrix : public StructuredGateOperations<DensityMatrix<VectorClass,
         size_t qubit;
         size_t secondQubit = 0;
     };
+
     using Operation = std::variant<Gates::AppliedGate<MatrixClass>, AppliedSuperoperator>;
 
     // An immutable probability snapshot. It stays valid after the simulator changes;

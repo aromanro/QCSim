@@ -441,14 +441,15 @@ bool CliffordPackedRegression()
             std::vector<bool> expectedX(n), expectedZ(n);
             for (size_t q = 0; q < n; ++q)
             {
-                const int x = rng() & 1, z = rng() & 1, rx = rng() & 1, rz = rng() & 1;
-                left.X[q] = x;
-                left.Z[q] = z;
+                const bool lx = (rng() & 1) != 0, lz = (rng() & 1) != 0;
+                const bool rx = (rng() & 1) != 0, rz = (rng() & 1) != 0;
+                left.X[q] = lx;
+                left.Z[q] = lz;
                 right.X[q] = rx;
                 right.Z[q] = rz;
-                expectedX[q] = x != rx;
-                expectedZ[q] = z != rz;
-                phase += QC::PauliStringXZWithSign::g(x, z, rx, rz);
+                expectedX[q] = lx != rx;
+                expectedZ[q] = lz != rz;
+                phase += QC::PauliStringXZWithSign::g(lx, lz, rx, rz);
             }
             left.PhaseSign = bool(rng() & 1);
             right.PhaseSign = bool(rng() & 1);
@@ -1288,13 +1289,15 @@ bool CliffordBoundaryRegression()
         bell.ApplyCX(65, last);
         std::string observable(width, 'i');
         observable[65] = 'x';
-        if (!CliffordCheck(bell.ExpectationValue(observable) == 0., "A logical X beyond the first word has zero expectation"))
+        if (!CliffordCheck(bell.ExpectationValue(observable) == 0.,
+                           "A logical X beyond the first word has zero expectation"))
             return false;
         observable[last] = 'x';
         if (!CliffordCheck(bell.ExpectationValue(observable) == 1., "Two off-diagonal images can give a stabilizer"))
             return false;
         observable[65] = observable[last] = 'y';
-        if (!CliffordCheck(bell.ExpectationValue(observable) == -1., "The product of two physical Y factors has its sign"))
+        if (!CliffordCheck(bell.ExpectationValue(observable) == -1.,
+                           "The product of two physical Y factors has its sign"))
             return false;
         observable[0] = 'x';
         observable.back() = '?';

@@ -470,5 +470,11 @@
     <ClInclude Include="QCSim\MPOSimulatorInterface.h">
       <Filter>Header Files\Simulators\MPO</Filter>
     </ClInclude>
+    <ClInclude Include="QCSim\TensorCut.h">
+      <Filter>Header Files\Simulators\MPSMPOCommon</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\TensorFactors.h">
+      <Filter>Header Files\Simulators\MPSMPOCommon</Filter>
+    </ClInclude>
   </ItemGroup>
 </Project>

@@ -26,9 +26,9 @@ class PackedComponentLabels
 
     PackedComponentLabels() = default;
 
-    PackedComponentLabels(size_t bitsPerLabel, size_t nrLabels)
-        : nrBits(bitsPerLabel), wordsPerLabel(WordsFor(bitsPerLabel)), nrLabels(nrLabels),
-          words(nrLabels * wordsPerLabel, Word(0))
+    PackedComponentLabels(size_t bitsPerLabel, size_t labels)
+        : nrBits(bitsPerLabel), wordsPerLabel(WordsFor(bitsPerLabel)), nrLabels(labels),
+          words(labels * wordsPerLabel, Word(0))
     {
     }
 

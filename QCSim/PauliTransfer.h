@@ -1425,7 +1425,8 @@ template <class Matrix> std::shared_ptr<const LocalTransfer> CompilePauliPair(co
     unsigned z = 0;
     for (unsigned q = 0; q < qubits; ++q)
     {
-        const Complex entry = matrix((1U << q) ^ x, 1U << q);
+        const Eigen::Index bit = Eigen::Index{1} << q;
+        const Complex entry = matrix(bit ^ x, bit);
         if (entry == -reference && entry != reference)
             z |= 1U << q;
         else if (entry != reference)
@@ -1544,7 +1545,7 @@ template <class Matrix>
 CachedTransfer &CachedMatrixTransfer(const Matrix &matrix, unsigned qubits,
                                      const Gates::UnitaryGateDescriptor &descriptor = {})
 {
-    if (!qubits || qubits > 3 || matrix.rows() != (1U << qubits) || matrix.cols() != matrix.rows())
+    if (!qubits || qubits > 3 || matrix.rows() != (Eigen::Index{1} << qubits) || matrix.cols() != matrix.rows())
         throw std::invalid_argument("Gate requires a finite square matrix on one to three qubits");
 
     // The kind of the candidate is hashed with the entries: a typed gate and
@@ -1829,7 +1830,7 @@ struct ParameterizedKey
     bool HasNegativeZero() const
     {
         constexpr uint64_t negativeZero = UINT64_C(0x8000000000000000);
-        return (a == negativeZero) | (b == negativeZero) | (c == negativeZero) | (d == negativeZero);
+        return a == negativeZero || b == negativeZero || c == negativeZero || d == negativeZero;
     }
 };
 

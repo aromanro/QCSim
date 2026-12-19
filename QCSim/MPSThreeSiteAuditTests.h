@@ -162,7 +162,7 @@ inline void CheckLeftFirstCenter()
         {
             double p = 0.;
             for (Eigen::Index i = 0; i < ref.size(); ++i)
-                if (!(i & (1 << site)))
+                if (!(i & (Eigen::Index{1} << site)))
                     p += std::norm(ref(i));
             Close(sim.GetProbability(site), p, "Left-first projection left a stale MPS environment");
         }
