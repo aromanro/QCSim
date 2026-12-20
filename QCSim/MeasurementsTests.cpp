@@ -232,9 +232,53 @@ bool checkSingleQubitMeasurements()
     return true;
 }
 
+static bool checkSubregisterSampling()
+{
+    QC::QubitRegister<> reg(4);
+    for (size_t state = 0; state < reg.getNrBasisStates(); ++state)
+    {
+        reg.setToBasisState(state);
+        for (size_t first = 0; first < reg.getNrQubits(); ++first)
+            for (size_t last = first; last < reg.getNrQubits(); ++last)
+            {
+                const size_t expected = (state >> first) & ((size_t{1} << (last - first + 1)) - 1);
+                for (size_t shots : {0, 1, 2})
+                {
+                    const auto ordered = reg.RepeatedMeasure(first, last, shots);
+                    const auto unordered = reg.RepeatedMeasureUnordered(first, last, shots);
+                    const auto correct = [expected, shots](const auto &counts) {
+                        if (shots == 0)
+                            return counts.empty();
+                        const auto it = counts.find(expected);
+                        return counts.size() == 1 && it != counts.end() && it->second == shots;
+                    };
+                    if (!correct(ordered) || !correct(unordered))
+                    {
+                        std::cout << "Wrong " << (correct(ordered) ? "unordered" : "ordered")
+                                  << " subregister histogram for state " << state << ", qubits " << first << ".."
+                                  << last << ", shots " << shots << std::endl;
+                        return false;
+                    }
+                }
+            }
+    }
+
+    // A basis state alone cannot reveal an accidental collapse.
+    reg.setToCatState();
+    const Eigen::VectorXcd before = reg.getRegisterStorage();
+    reg.RepeatedMeasure(1, 3, 1);
+    reg.RepeatedMeasureUnordered(1, 3, 1);
+    if (reg.getRegisterStorage() != before)
+    {
+        std::cout << "One-shot subregister sampling changed the state" << std::endl;
+        return false;
+    }
+    return true;
+}
+
 bool registerMeasurementsTests()
 {
     std::cout << "\nTesting measurements..." << std::endl;
 
-    return checkAmplitudesAfterSingleQubitMeasurement() && checkSingleQubitMeasurements();
+    return checkSubregisterSampling() && checkAmplitudesAfterSingleQubitMeasurement() && checkSingleQubitMeasurements();
 }

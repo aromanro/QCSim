@@ -345,16 +345,16 @@ class QubitRegister : public QubitRegisterCalculator<VectorClass, MatrixClass>,
 
         std::map<size_t, size_t> measurements;
 
+        if (nrTimes == 1)
+        {
+            // The range overload already packs firstQubit into bit zero.
+            ++measurements[MeasureNoCollapse(firstQubit, secondQubit)];
+            return measurements;
+        }
+
         const size_t secondQubitp1 = secondQubit + 1;
         const size_t firstPartMask = (1ULL << firstQubit) - 1;
         const size_t measuredPartMask = (1ULL << secondQubitp1) - 1 - firstPartMask;
-
-        if (nrTimes == 1) // shortcut for a single measurement
-        {
-            const size_t meas = MeasureNoCollapse(firstQubit, secondQubit);
-            ++measurements[(meas & measuredPartMask) >> firstQubit];
-            return measurements;
-        }
 
         // a faster sampling way (O(n) where n is the number of qubits, except the preprocessing phase which is O(N),
         // where N is the number of states), there is an even O(1) method (see
@@ -402,16 +402,16 @@ class QubitRegister : public QubitRegisterCalculator<VectorClass, MatrixClass>,
 
         std::unordered_map<size_t, size_t> measurements;
 
+        if (nrTimes == 1)
+        {
+            // The range overload already packs firstQubit into bit zero.
+            ++measurements[MeasureNoCollapse(firstQubit, secondQubit)];
+            return measurements;
+        }
+
         const size_t secondQubitp1 = secondQubit + 1;
         const size_t firstPartMask = (1ULL << firstQubit) - 1;
         const size_t measuredPartMask = (1ULL << secondQubitp1) - 1 - firstPartMask;
-
-        if (nrTimes == 1) // shortcut for a single measurement
-        {
-            const size_t meas = MeasureNoCollapse(firstQubit, secondQubit);
-            ++measurements[(meas & measuredPartMask) >> firstQubit];
-            return measurements;
-        }
 
         // a faster sampling way (O(n) where n is the number of qubits, except the preprocessing phase which is O(N),
         // where N is the number of states), there is an even O(1) method (see
@@ -420,7 +420,7 @@ class QubitRegister : public QubitRegisterCalculator<VectorClass, MatrixClass>,
         std::vector<double> probabilities(registerStorage.size());
 
         double accum = 0;
-        for (size_t i = 0; i < registerStorage.size(); ++i)
+        for (size_t i = 0; i < static_cast<size_t>(registerStorage.size()); ++i)
         {
             accum += std::norm(registerStorage[i]);
             probabilities[i] = accum;
