@@ -1664,7 +1664,7 @@ class PauliPropagator
                 while (built < depth)
                 {
                     makeBranch(qubits[built]);
-                    if (pauliWeightThreshold < static_cast<size_t>(nrQubits) && built % stepsBetweenTrims == 0)
+                    if (pauliWeightThreshold < static_cast<size_t>(nrQubits) && settings.Trim(built))
                         PauliDetail::Trim(branch, settings);
                     start.reserve(start.size() + branch.size());
                     for (auto &t : branch)

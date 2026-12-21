@@ -311,6 +311,21 @@ inline void StatevectorChecks()
 
 inline void Sampling()
 {
+    for (size_t limit : {size_t(0), size_t(8192)})
+    {
+        PauliPropagator bell;
+        bell.SetNrQubits(2);
+        bell.ApplyH(0);
+        bell.ApplyCX(0, 1);
+        bell.SetSamplingCacheMaxNodes(limit);
+        bell.SetPauliWeightThreshold(0);
+        bell.SetSeed(42);
+        Close(bell.ExpectationValue("ZZ"), 1., "Bell expectation with trimming disabled");
+        const auto counts = bell.SampleCounts({0, 1}, 128);
+        Require(counts.size() == 2 && counts.count({false, false}) && counts.count({true, true}),
+                "weight threshold broke Bell sampling with trimming disabled");
+    }
+
     for (int width : {6, 65, 129, 257})
         for (int workers : {0, 4})
             for (size_t limit : {size_t(0), size_t(1), size_t(8), size_t(8192)})
