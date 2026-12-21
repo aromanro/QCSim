@@ -269,6 +269,12 @@
     <ClInclude Include="QCSim\Frame.h">
       <Filter>Header Files\Simulators</Filter>
     </ClInclude>
+    <ClInclude Include="QCSim\FrameKraus.h">
+      <Filter>Header Files\Simulators</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\KrausDraw.h">
+      <Filter>Header Files\Simulators</Filter>
+    </ClInclude>
     <ClInclude Include="QCSim\GateStructure.h">
       <Filter>Header Files\Simulators</Filter>
     </ClInclude>
