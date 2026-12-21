@@ -1370,7 +1370,7 @@ The two simulators share a tableau but differ in what a copy or reset means.
 | Reset | `Reset()` keeps the saved slot | `Reset(n)` clears it |
 | Clone | New seed | Copy the current random stream |
 | Restore | Continue the stream | Continue the stream |
-| Z measurement | `MeasureQubit(q)` | `Measure(q)` or `MeasureConditioned(q,m)` |
+| Z readout | `MeasureQubit(q)` | `Measure(q)` or `MeasureConditioned(q,m)` |
 
 In the ordinary simulator, reset keeps the width. The extended simulator
 can resize on reset. It retains the policy and clears statistics.
