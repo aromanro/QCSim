@@ -3,6 +3,8 @@
 #include "QubitRegister.h"
 #include "Tests.h"
 
+#include <algorithm>
+#include <array>
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -2995,6 +2997,177 @@ static bool TestKrausAgainstStatevector()
     return check(3) && check(3, 0) && check(2, 0, 3);
 }
 
+static bool TestRandomKrausTrajectories()
+{
+    std::mt19937_64 rng(0x67C21A9ULL);
+    std::uniform_real_distribution<double> uniform(0., 1.);
+    for (unsigned trial = 0; trial < 12; ++trial)
+    {
+        QC::QubitRegister<> reg(4);
+        QC::ExtendedStabilizer sim(4);
+        std::array<size_t, 4> q{0, 1, 2, 3};
+        // Start with a sparse or a full frame, then rotate its basis.
+        const size_t active = 1 + trial % q.size();
+        for (size_t wire = 0; wire < active; ++wire)
+        {
+            ApplyExtStabilizerTestGate(reg, sim, 16, wire, 0, 2. * uniform(rng));
+            ApplyExtStabilizerTestGate(reg, sim, 17, wire, 0, 3. * uniform(rng));
+        }
+        for (int step = 0; step < 16; ++step)
+        {
+            std::shuffle(q.begin(), q.end(), rng);
+            constexpr std::array gates{0, 1, 9, 10, 11, 13}; // H, S, CX, CY, CZ, iSWAP
+            ApplyExtStabilizerTestGate(reg, sim, gates[rng() % gates.size()], q[0], q[1]);
+        }
+
+        // Continue the same trajectory after each draw. These incomplete families
+        // have three dense complex branches, so target coherences affect the weights.
+        const auto step = [&](auto... wires) {
+            constexpr unsigned d = 1U << sizeof...(wires);
+            std::vector<Eigen::MatrixXcd> ops(3);
+            for (auto &op : ops)
+            {
+                op.resize(d, d);
+                for (Eigen::Index i = 0; i < op.size(); ++i)
+                    op(i) = std::complex<double>{uniform(rng) - .5, uniform(rng) - .5} / (2. * d);
+            }
+            const double draw = uniform(rng);
+            const auto expected = reg.ApplyKrausOperator(ops, draw, wires...);
+            const auto actual = sim.ApplyKrausOperator(ops, draw, wires...);
+            const auto context =
+                "Random Kraus trial " + std::to_string(trial) + ", arity " + std::to_string(sizeof...(wires));
+            if (actual != expected)
+            {
+                std::cout << context << " chose " << actual << ", statevector chose " << expected << std::endl;
+                return false;
+            }
+            return CheckExtStabilizerState(reg, sim, context);
+        };
+        if (!step(q[0]) || !step(q[3], q[0]) || !step(q[1], q[3], q[0]))
+            return false;
+    }
+    return true;
+}
+
+static bool TestKrausNoiseChannels()
+{
+    using Matrix = Eigen::MatrixXcd;
+    const Matrix id = Matrix::Identity(2, 2);
+    const Matrix x = QC::Gates::PauliXGate<>().getRawOperatorMatrix();
+    const Matrix y = QC::Gates::PauliYGate<>().getRawOperatorMatrix();
+    const Matrix z = QC::Gates::PauliZGate<>().getRawOperatorMatrix();
+    const Matrix p0 = (id + z) / 2., p1 = (id - z) / 2., jump = x * p1;
+    const std::vector<Matrix> damping{p0 + .8 * p1, .6 * jump}, reset{p0, jump};
+    const std::vector<Matrix> depolarizing{std::sqrt(.7) * id, std::sqrt(.1) * x, std::sqrt(.1) * y, std::sqrt(.1) * z};
+
+    // Both occupied labels are entangled GHZ states. A jump on one wire
+    // combines the pair exactly as a forced Z measurement followed by X.
+    QC::QubitRegister<> reg(3);
+    QC::ExtendedStabilizer sim(3);
+    ApplyExtStabilizerTestGate(reg, sim, 0, 0);
+    ApplyExtStabilizerTestGate(reg, sim, 9, 1, 0);
+    ApplyExtStabilizerTestGate(reg, sim, 9, 2, 0);
+    ApplyExtStabilizerTestGate(reg, sim, 17, 0, 0, .37);
+    sim.SaveState();
+    reg.SaveState();
+    const auto check = [&](const std::vector<Matrix> &ops, const char *name, double draw, size_t expected,
+                           size_t labels) {
+        sim.RestoreState();
+        reg.RestoreState();
+        if (sim.ApplyKrausOperator(ops, draw, 0) != expected || reg.ApplyKrausOperator(ops, draw, 0) != expected ||
+            sim.GetFrames().front().GetFrameSize() != labels || !CheckExtStabilizerState(reg, sim, name))
+        {
+            std::cout << name << " failed at draw " << draw << " with " << sim.GetFrames().front().GetFrameSize()
+                      << " labels, expected " << labels << std::endl;
+            return false;
+        }
+        return true;
+    };
+    for (size_t i = 0; i < 4; ++i)
+        if (!check(depolarizing, "Depolarizing", i == 0 ? .35 : .65 + .1 * double(i), i, 2))
+            return false;
+
+    // The jump weight is .36 * .5. The reset branches have equal weights.
+    if (!check(damping, "Amplitude damping", .819999, 0, 2) || !check(damping, "Amplitude damping", .820001, 1, 1))
+        return false;
+    sim.RestoreState();
+    if (!sim.MeasureConditioned(0, true))
+        return false;
+    sim.ApplyX(0);
+    if (!CheckExtStabilizerState(reg, sim, "Damping jump by projection") || !check(reset, "Reset to zero", .25, 0, 1) ||
+        !check(reset, "Reset to zero", .75, 1, 1))
+        return false;
+
+    // Each jump removes one independent label bit in this moving basis.
+    sim.Reset(12);
+    for (size_t q = 0; q < 12; ++q)
+    {
+        sim.ApplyRy(q, .41 + .017 * double(q));
+        sim.ApplyH(q);
+    }
+    for (size_t q = 0; q < 12; ++q)
+        if (sim.ApplyKrausOperator(damping, .999, q) != 1 ||
+            sim.GetFrames().front().GetFrameSize() != (size_t{1} << (11 - q)))
+        {
+            std::cout << "Damping jump did not compact the frame at wire " << q << std::endl;
+            return false;
+        }
+    return true;
+}
+
+static bool TestKrausConditioning()
+{
+    using Matrix = Eigen::MatrixXcd;
+    using Policy = QC::ExtendedStabilizerApproximationPolicy;
+    QC::ExtendedStabilizer sim(2);
+    sim.ApplyRy(0, .2);
+    sim.SetApproximationPolicy(Policy::Approximate(0., 1));
+    sim.SetApproximationPolicy(Policy::Exact()); // Keep the prior error, allow T to grow the frame.
+    sim.ApplyH(1);
+    sim.SaveState();
+    const auto stats = sim.GetApproximationStatistics();
+    const Matrix t = QC::Gates::TGate<>().getRawOperatorMatrix();
+    Matrix filter = Matrix::Identity(2, 2);
+    filter(1, 1) = .8;
+    for (double scale : {.5, 1E-200, 1E200})
+    {
+        sim.RestoreState();
+        sim.ApplyKrausOperator({scale * t}, .5, 1);
+        if (!(stats.traceDistanceErrorBound > 0. && stats.traceDistanceErrorBound < 1.) ||
+            !SameApproximationStatistics(stats, sim.GetApproximationStatistics()) ||
+            !approxEqual(sim.ExpectationValue("IY"), std::sqrt(.5), 1E-12))
+        {
+            std::cout << "A scaled T changed the prior error bound or missed the relative phase" << std::endl;
+            return false;
+        }
+        sim.ApplyKrausOperator({scale * filter}, .5, 1);
+        if (sim.GetApproximationErrorBound() != 1.)
+        {
+            std::cout << "A state-dependent filter did not account for prior pruning" << std::endl;
+            return false;
+        }
+    }
+
+    // The q1=1 terms nearly cancel after conditioning on q0=0. Pruning at
+    // that point would erase them before q1=1 is selected by the full map.
+    QC::ExtendedStabilizer projected(3, Policy::Approximate(.05));
+    projected.ApplyRy(0, 1.55);
+    projected.ApplyRy(1, .9);
+    projected.ApplyCZ(0, 1);
+    projected.ApplyH(0);
+    projected.ApplyH(2);
+    Matrix jump = Matrix::Zero(8, 8);
+    jump(5, 2) = 1.;
+    projected.ApplyKrausOperator({jump}, .5, 0, 1, 2);
+    if (projected.GetApproximationStatistics().pruningEvents != 0 ||
+        projected.GetFrames().front().GetFrameSize() != 1 || projected.getBasisStateProbability(5) != 1.)
+    {
+        std::cout << "Three-wire Kraus projection pruned an intermediate state" << std::endl;
+        return false;
+    }
+    return true;
+}
+
 static bool TestKrausBoundaries()
 {
     using Matrix = Eigen::MatrixXcd;
@@ -3060,12 +3233,111 @@ static bool TestKrausBoundaries()
         return false;
     }
 
+    // The same transition on four labels. Its weight underflows in double,
+    // but draw zero picks it and leaves the entangled spectator on wire 70 set.
+    wide.Reset(130);
+    wide.ApplyRy(129, 2E-200);
+    wide.ApplyCX(65, 129);
+    wide.ApplyCX(70, 129);
+    wide.ApplyH(2);
+    wide.ApplyRz(2, .37);
+    if (wide.GetFrames().front().GetFrameSize() != 4 ||
+        wide.ApplyKrausOperator({jump, Matrix::Identity(8, 8)}, 0., 65, 2, 129) != 0 ||
+        wide.GetFrames().front().GetFrameSize() != 1 || !approxEqual(wide.GetQubitProbability(70), 1., 1E-12) ||
+        !approxEqual(wide.GetQubitProbability(65), 0., 1E-12) ||
+        !approxEqual(wide.GetQubitProbability(129), 0., 1E-12) || !approxEqual(wide.GetQubitProbability(2), 1., 1E-12))
+    {
+        std::cout << "Lost a tiny three-wire jump or its entangled spectator" << std::endl;
+        return false;
+    }
+
+    return true;
+}
+
+// Maestro supplies its own draws. Explicit trajectories must leave the native
+// measurement stream exactly where it was, even for measurement-based jumps.
+static bool TestExplicitKrausRandomStream()
+{
+    using Matrix = Eigen::MatrixXcd;
+    QC::ExtendedStabilizer sim(1), control(1);
+    // No configured seed: a clone gives us a control at the exact same
+    // random position. A deterministic native step still draws once, and
+    // an explicit step must neither draw nor replace the backend's seed.
+    auto peer = sim.Clone();
+    const Matrix identity = Matrix::Identity(2, 2);
+    const std::vector<Matrix> bitFlip{identity, QC::Gates::PauliXGate<>().getRawOperatorMatrix()};
+    sim.ApplyKrausOperator(bitFlip, .9, 0);
+    sim.ApplyKrausOperatorSeeded({identity}, 0);
+    peer->ApplyH(0);
+    peer->Measure(0);
+    for (unsigned i = 0; i < 16; ++i)
+        if (sim.ApplyKrausOperatorSeeded(bitFlip, 0) != peer->ApplyKrausOperatorSeeded(bitFlip, 0))
+        {
+            std::cout << "Unseeded Kraus steps shifted the native random stream" << std::endl;
+            return false;
+        }
+
+    for (uint64_t seed : {uint64_t(0), uint64_t(1) << 63})
+    {
+        sim.SetSeed(seed);
+        control.SetSeed(seed);
+        std::mt19937_64 expected(seed);
+        std::uniform_real_distribution<double> uniform(0., 1.);
+        const auto compareStream = [&] {
+            sim.Reset(1);
+            control.Reset(1);
+            sim.ApplyH(0);
+            control.ApplyH(0);
+            sim.SaveState();
+            control.SaveState();
+            auto clone = sim.Clone();
+            for (int shot = 0; shot < 16; ++shot)
+            {
+                sim.RestoreState();
+                control.RestoreState();
+                clone->RestoreState();
+                const bool bit = uniform(expected) < .5;
+                if (control.Measure(0) != bit || sim.Measure(0) != bit || clone->Measure(0) != bit)
+                {
+                    std::cout << "Native measurement stream diverged at seed " << seed << ", shot " << shot
+                              << std::endl;
+                    return false;
+                }
+            }
+            return true;
+        };
+        const auto check = [&](auto... wires) {
+            constexpr unsigned d = 1U << sizeof...(wires);
+            const Matrix id = Matrix::Identity(d, d);
+            Matrix jump = Matrix::Zero(d, d), projection = jump, x = jump, filter = id;
+            jump(0, d - 1) = 1.;
+            projection(0, 0) = 1.;
+            for (unsigned col = 0; col < d; ++col)
+                x(col ^ 1U, col) = 1.;
+            filter(0, 0) = .6;
+            sim.Reset(3);
+            (sim.ApplyH(wires), ...);
+            if (sim.ApplyKrausOperator({jump, id}, .05, wires...) != 0)
+                return false;
+            (sim.ApplyH(wires), ...);
+            if (sim.ApplyKrausOperator({projection, id}, .05, wires...) != 0 ||
+                sim.ApplyKrausOperator({id, x}, .8, wires...) != 1)
+                return false;
+            (sim.ApplyH(wires), ...);
+            sim.ApplyKrausOperator({filter}, .25, wires...);
+            return compareStream();
+        };
+        // Consume a known prefix before checking that each reset continues it.
+        if (!compareStream() || !check(2) || !check(2, 0) || !check(2, 0, 1))
+            return false;
+    }
     return true;
 }
 
 static bool TestExtStabilizerKraus()
 {
-    if (!TestKrausAgainstStatevector() || !TestKrausBoundaries())
+    if (!TestKrausAgainstStatevector() || !TestRandomKrausTrajectories() || !TestKrausNoiseChannels() ||
+        !TestKrausConditioning() || !TestKrausBoundaries() || !TestExplicitKrausRandomStream())
         return false;
     using Matrix = Eigen::MatrixXcd;
     const Matrix id = Matrix::Identity(2, 2), zero = Matrix::Zero(2, 2);

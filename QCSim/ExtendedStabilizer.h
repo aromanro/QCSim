@@ -822,6 +822,13 @@ class ExtendedStabilizer
             if (op.rows() != dimension || op.cols() != dimension || !op.allFinite())
                 throw std::invalid_argument("Kraus operators must be finite square matrices matching their targets");
 
+        if (arity == 1)
+        {
+            const size_t selected = TrySimpleKraus(kraus, random, *qubits);
+            if (selected < kraus.size())
+                return selected;
+        }
+
         auto &frame = frames.front();
         detail::FrameKraus blocks(frame, arity);
         const auto [chosen, exponent, clifford] = blocks.Draw(kraus, random, qubits);
@@ -832,33 +839,155 @@ class ExtendedStabilizer
             clifford->ReplayCliffords(frame.cliffordBasis, qubits);
             return chosen;
         }
-        // A single matrix entry |r><c| projects a stabilizer onto known
-        // bits, then flips them to r. Rebase to retain just one label.
-        if (frame.GetFrameSize() == 1 && (op.array() != std::complex<double>{}).count() == 1)
-        {
-            Eigen::Index row, column;
-            (op.array() != std::complex<double>{}).maxCoeff(&row, &column);
-            for (unsigned q = 0; q < arity; ++q)
-            {
-                MeasureConditioned(qubits[q], ((column >> q) & 1U) != 0);
-                if (((row ^ column) >> q) & 1U)
-                    ApplyX(qubits[q]);
-            }
-            return chosen;
-        }
         // Do not use the frame's next buffers: they can hold the input to
         // the unitary history. Publish only after a successful projection.
         detail::FrameComponents branch(GetNrQubits());
         blocks.Apply(op, exponent, branch);
-        const bool conditioned = approximationStatistics.traceDistanceErrorBound > 0. && !Gates::IsUnitaryMatrix(op);
+        // A single output row fixes every target bit. Compact the already
+        // normalized image before pruning, even for a many-label input.
+        // Sequential postselection could underflow or prune midway through
+        // a multi-target projection.
+        std::vector<size_t> pivots;
+        const auto occupied = (op.array() != std::complex<double>{}).rowwise().any().eval();
+        if (occupied.count() == 1)
+        {
+            Eigen::Index row;
+            occupied.maxCoeff(&row);
+            Clifford::detail::PackedTableau images(frame.cliffordBasis.ZImages(),
+                                                   std::vector<size_t>(qubits, qubits + arity));
+            pivots = PrepareMeasurementImages(images);
+            CompactProjectedBits(branch, pivots, size_t(row));
+        }
+        const bool conditioned =
+            approximationStatistics.traceDistanceErrorBound > 0. && !detail::FrameKraus::PreservesBound(op);
         PruneComponents(branch);
         if (conditioned)
             AccountForMeasurementConditioning();
         ClearUnitaryHistory();
+        for (size_t q = 0; q < pivots.size(); ++q)
+            if (pivots[q] != NoPivot)
+                frame.cliffordBasis.RebaseZ(qubits[q], pivots[q], enableMultithreading);
         frame.amplitudes.swap(branch.amplitudes);
         frame.signs.swap(branch.signs);
         frame.InvalidateComponentIndex();
         return chosen;
+    }
+
+    // Pauli noise, damping and reset have diagonal or antidiagonal
+    // operators. Their weights depend on at most one population. Decline
+    // the shortcut without changing the state when a boundary is close,
+    // a scale is extreme or applying the selected filter needs raw columns.
+    size_t TrySimpleKraus(const std::vector<Eigen::MatrixXcd> &kraus, double random, size_t qubit)
+    {
+        using Complex = std::complex<double>;
+        constexpr size_t capacity = 4;
+        const size_t n = kraus.size();
+        if (n > capacity)
+            return n;
+        std::array<double, capacity> weights;
+        auto &frame = frames.front();
+        double p = 0., reach = 0., total = 0.;
+        bool havePopulation = false;
+        for (size_t i = 0; i < n; ++i)
+        {
+            const auto &op = kraus[i];
+            const bool flip = op(0, 0) == Complex{} && op(1, 1) == Complex{};
+            if (!flip && (op(0, 1) != Complex{} || op(1, 0) != Complex{}))
+                return n;
+            const Complex a = op(flip, 0), b = op(!flip, 1);
+            const double wa = std::norm(a), wb = std::norm(b);
+            const double largest = std::max(wa, wb);
+            if (largest > std::numeric_limits<double>::max() / capacity ||
+                (a != Complex{} && wa < std::numeric_limits<double>::min()) ||
+                (b != Complex{} && wb < std::numeric_limits<double>::min()))
+                return n;
+            if (wa != wb && !havePopulation)
+            {
+                p = GetQubitProbability(qubit);
+                havePopulation = true;
+            }
+            weights[i] = wa == wb ? wa : wa * (1. - p) + wb * p;
+            total += weights[i];
+            reach += largest;
+        }
+
+        // The probability from <Z> can have absolute error even at zero.
+        // Bound its effect using the largest possible column weights, not
+        // the estimated branch weights. Resolve ambiguous draws using the
+        // scaled block calculation and exact cumulative comparison.
+        const double steps = havePopulation ? double(frame.GetFrameSize()) + 1. : 1.;
+        const double margin = (64. * std::numeric_limits<double>::epsilon() * steps) * reach;
+        const double threshold = random * total;
+        double cumulative = 0.;
+        size_t chosen = 0;
+        for (; chosen < n; ++chosen)
+        {
+            cumulative += weights[chosen];
+            if (std::abs(cumulative - threshold) <= margin)
+                return n;
+            if (cumulative > threshold)
+                break;
+        }
+        if (chosen == n)
+            return n;
+
+        const auto &op = kraus[chosen];
+        const bool flip = op(0, 0) == Complex{} && op(1, 1) == Complex{};
+        const Complex a = op(flip, 0), b = op(!flip, 1);
+        if (a == b || a == -b)
+        {
+            ClearUnitaryHistory();
+            if (a != b)
+                frame.cliffordBasis.ApplyZ(qubit);
+            if (flip)
+                frame.cliffordBasis.ApplyX(qubit);
+        }
+        else if (a == Complex{} || b == Complex{})
+        {
+            // The chosen sector has resolved positive weight. A forced
+            // measurement rebases the frame without another random draw.
+            MeasureConditioned(qubit, a == Complex{});
+            if (flip)
+                ApplyX(qubit);
+        }
+        else
+        {
+            // Reuse the gate kernel only for well-conditioned filters.
+            // Leave scaled phase gates to the Clifford/normalized paths.
+            if (std::norm(a) == std::norm(b))
+                return n;
+            const auto &action = CompileMatrixAction(op, 1, {});
+            if (!action->cannotAnnihilate || (approximationStatistics.traceDistanceErrorBound > 0. &&
+                                              action->preservesBound != detail::FrameKraus::PreservesBound(op)))
+                return n;
+            ClearUnitaryHistory();
+            ApplyMatrixSum(*action, &qubit, 1);
+        }
+        return chosen;
+    }
+
+    static void CompactProjectedBits(detail::FrameComponents &branch, const std::vector<size_t> &pivots, size_t row)
+    {
+        // In a known Z eigenstate the two members of each off-diagonal
+        // measurement pair have equal magnitude and a fixed relative phase.
+        // Its new coefficient is sqrt(2) times the pivot-zero coefficient.
+        for (size_t q = 0; q < pivots.size(); ++q)
+        {
+            const auto pivot = pivots[q];
+            if (pivot == NoPivot)
+                continue;
+            size_t write = 0;
+            for (size_t i = 0; i < branch.GetFrameSize(); ++i)
+                if (!branch.signs.Get(i, pivot))
+                {
+                    if (write != i)
+                        branch.signs.CopyLabel(write, i);
+                    branch.signs.Set(write, pivot, ((row >> q) & 1U) != 0);
+                    branch.amplitudes[write++] = std::sqrt(2.) * branch.amplitudes[i];
+                }
+            branch.signs.resize(write);
+            branch.amplitudes.resize(write);
+        }
     }
 
     struct ScaledNormAccumulator

@@ -55,6 +55,19 @@ class FrameKraus
         std::shared_ptr<const LocalGate> clifford;
     };
 
+    // A common scalar cancels on normalization. Only use this relative
+    // test for error accounting, never for the draw or the actual image.
+    static bool PreservesBound(const Eigen::MatrixXcd &op)
+    {
+        double largest = 0.;
+        for (Eigen::Index i = 0; i < op.size(); ++i)
+            largest = std::max(largest, Magnitude(op(i)));
+        const int exponent = std::ilogb(largest);
+        Eigen::MatrixXcd normalized = op.unaryExpr([exponent](Complex z) { return Scale(z, -exponent); });
+        normalized /= std::sqrt(normalized.squaredNorm() / double(op.cols()));
+        return Gates::IsUnitaryMatrix(normalized);
+    }
+
     Selection Draw(const std::vector<Eigen::MatrixXcd> &operators, double random, const size_t *qubits)
     {
         // For a mixture of scaled Cliffords the weights are independent of
