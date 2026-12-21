@@ -146,6 +146,31 @@ inline void ValidateConstruction()
             "Subnormal branch was not normalized");
 }
 
+inline void RefusedStatevectorFilter()
+{
+    // Every pair is annihilated exactly. Its density entries round in the subnormal range,
+    // but their sums are normal and can give the filter an apparent positive weight.
+    QubitRegister<> reg(19);
+    const double x = std::ldexp(131072.875, -537);
+    Eigen::VectorXcd input(reg.getNrBasisStates());
+    for (Eigen::Index i = 0; i < input.size(); i += 2)
+    {
+        input[i] = x;
+        input[i + 1] = 1.5 * x;
+    }
+    reg.setRegisterStorageFastNoNormalize(input);
+    const auto before = reg.getRegisterStorage();
+    Matrix filter(2, 2);
+    filter << 1.5, -1., 0., 0.;
+    filter *= 0x1p500;
+    reg.ComputeStart();
+    Reject<std::domain_error>([&] { reg.ApplyKrausOperator({filter}, .5, 0); });
+    reg.ComputeEnd();
+    Require(reg.getRegisterStorage() == before, "Rejected Kraus filter changed the statevector");
+    reg.Compute();
+    Require(reg.getRegisterStorage() == before, "Rejected Kraus filter was recorded");
+}
+
 template <class Sim> void LongSparseFamily()
 {
     // Each small interval is lost if added directly to 1. Together they
@@ -360,6 +385,7 @@ template <class Sim> bool Run(CheckState<Sim> check = SameVector<Sim>)
             if constexpr (std::is_same_v<Sim, QubitRegister<>>)
             {
                 ValidateConstruction();
+                RefusedStatevectorFilter();
                 ParallelStatevectors();
             }
             else
