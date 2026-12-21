@@ -1,5 +1,6 @@
 #pragma once
 
+#include "CompiledKraus.h"
 #include "Frame.h"
 #include "KrausDraw.h"
 #include "LocalCliffordRecognition.h"
@@ -85,80 +86,14 @@ class FrameKraus
             return constant[i];
         }
 
-        // A selected constant-weight matrix has one nonzero entry per
-        // column and per row. For X^x Z^z, column c has row c xor x and
-        // sign (-1)^(z.c) relative to column zero, including Y factors.
         static bool Pauli(const Eigen::MatrixXcd &op, LocalPauli &pauli)
         {
-            unsigned x = 0;
-            while (x < Dimension && op(x, 0) == Complex{})
-                ++x;
-            if (x == Dimension)
-                return false;
-            const auto a = op(x, 0);
-            unsigned z = 0;
-            for (unsigned c = 1; c < Dimension; ++c)
-            {
-                const auto v = op(x ^ c, c);
-                // Columns with one set bit determine z. All remaining
-                // columns must agree with the resulting parity.
-                if ((c & (c - 1)) == 0 && v == -a)
-                    z |= c;
-                if (v != ((Clifford::detail::Popcount(c & z) & 1U) ? -a : a))
-                    return false;
-            }
-            pauli = {uint8_t(x), uint8_t(z)};
-            return true;
+            return KrausPauli(op, pauli);
         }
 
-        // Return size for the scaled fallback, including at a rounded cut.
         template <class Populations> size_t Draw(double random, size_t components, Populations populations) const
         {
-            const auto &total = cumulative[size - 1];
-            const double largest = *std::max_element(total.begin(), total.end());
-            const double margin = Rounding * largest;
-            for (size_t i = 0; i < size; ++i)
-            {
-                // If every column crosses the threshold at the same index,
-                // so does every nonnegative combination of the columns.
-                // This covers correlated Paulis and many no-jump draws.
-                const double first = cumulative[i][0] - random * total[0];
-                if (independent)
-                {
-                    if (std::abs(first) <= margin)
-                        return size;
-                    if (first > 0.)
-                        return i;
-                    continue;
-                }
-                double lower = first, upper = first;
-                for (unsigned c = 1; c < Dimension; ++c)
-                {
-                    const double delta = cumulative[i][c] - random * total[c];
-                    lower = std::min(lower, delta);
-                    upper = std::max(upper, delta);
-                }
-                if (lower > margin)
-                    return i;
-                if (upper < -margin)
-                    continue;
-
-                // Different columns disagree. Allow for absolute rounding
-                // in the Pauli expectations, even near a zero sector.
-                const auto p = populations();
-                for (; i < size; ++i)
-                {
-                    double delta = 0.;
-                    for (unsigned c = 0; c < Dimension; ++c)
-                        delta += p[c] * (cumulative[i][c] - random * total[c]);
-                    if (std::abs(delta) <= margin * (double(components) + 1.))
-                        return size;
-                    if (delta > 0.)
-                        return i;
-                }
-                break;
-            }
-            return size;
+            return DrawKrausColumns<Dimension>(cumulative.data(), size, independent, random, components, populations);
         }
 
       private:
@@ -220,19 +155,6 @@ class FrameKraus
         std::array<bool, Capacity> constant;
     };
 
-    // A common scalar cancels on normalization. Only use this relative
-    // test for error accounting, never for the draw or the actual image.
-    static bool PreservesBound(const Eigen::MatrixXcd &op)
-    {
-        double largest = 0.;
-        for (Eigen::Index i = 0; i < op.size(); ++i)
-            largest = std::max(largest, Magnitude(op(i)));
-        const int exponent = std::ilogb(largest);
-        Eigen::MatrixXcd normalized = op.unaryExpr([exponent](Complex z) { return Scale(z, -exponent); });
-        normalized /= std::sqrt(normalized.squaredNorm() / double(op.cols()));
-        return Gates::IsUnitaryMatrix(normalized);
-    }
-
     Selection Draw(const std::vector<Eigen::MatrixXcd> &operators, double random, const size_t *qubits)
     {
         // For a mixture of scaled Cliffords the weights are independent of
@@ -242,7 +164,7 @@ class FrameKraus
         {
             if ((operators[k].array() == Complex{}).all())
                 continue;
-            if (!ScaledClifford(operators[k], &weights[k]))
+            if (!KrausClifford(operators[k], &weights[k]))
             {
                 Prepare(qubits);
                 weights.assign(operators.size(), {});
@@ -251,7 +173,26 @@ class FrameKraus
             }
         }
         const size_t chosen = DrawKraus(weights, random);
-        return {chosen, weights[chosen].imageExponent, ScaledClifford(operators[chosen])};
+        return {chosen, weights[chosen].imageExponent, KrausClifford(operators[chosen])};
+    }
+
+    // If the compiled probabilities already settled the draw, balance
+    // just the selected image. Otherwise evaluate the original matrices
+    // on occupied blocks, without repeating Clifford recognition.
+    Selection Draw(const CompiledKraus &channel, size_t selected, double random, const size_t *qubits)
+    {
+        Prepare(qubits);
+        const auto &operators = channel.Operators();
+        if (selected < operators.size())
+        {
+            const int exponent = ImageExponent(operators[selected]);
+            if (exponent != std::numeric_limits<int>::min())
+                return {selected, exponent, nullptr};
+        }
+        std::vector<KrausWeight> weights(operators.size());
+        ComputeWeights(operators, weights);
+        const size_t chosen = DrawKraus(weights, random);
+        return {chosen, weights[chosen].imageExponent, channel.Action(chosen).clifford};
     }
 
     void Apply(const Eigen::MatrixXcd &op, int exponent, FrameComponents &result) const
@@ -287,46 +228,6 @@ class FrameKraus
     }
 
   private:
-    // The global scale and phase disappear on normalization. Match the
-    // remaining phases by exact sign changes and swaps before testing the
-    // canonical matrix, so a nearby non-Clifford is never rounded to one.
-    static std::shared_ptr<const LocalGate> ScaledClifford(const Eigen::MatrixXcd &op, KrausWeight *weight = nullptr)
-    {
-        const unsigned d = unsigned(op.rows());
-        unsigned support = 0;
-        Complex first{};
-        for (unsigned r = 0; r < d; ++r)
-            if (op(r, 0) != Complex{})
-            {
-                first = op(r, 0);
-                ++support;
-            }
-        if (!support || (support & (support - 1)))
-            return nullptr;
-        const double magnitude = 1. / std::sqrt(double(support));
-        const Complex rotated(-first.imag(), first.real());
-        Eigen::MatrixXcd canonical(d, d);
-        for (Eigen::Index i = 0; i < op.size(); ++i)
-        {
-            const Complex v = op(i);
-            if (v == Complex{})
-                canonical(i) = 0.;
-            else if (v == first || v == -first)
-                canonical(i) = v == first ? magnitude : -magnitude;
-            else if (v == rotated || v == -rotated)
-                canonical(i) = Complex(0., v == rotated ? magnitude : -magnitude);
-            else
-                return nullptr;
-        }
-        auto gate = FindCanonicalCliffordOwned(canonical);
-        if (gate && weight)
-        {
-            const int exponent = std::ilogb(Magnitude(first));
-            weight->Set(support * std::norm(Scale(first, -exponent)), exponent);
-        }
-        return gate;
-    }
-
     void Prepare(const size_t *qubits)
     {
         count = nx = nz = 0;
@@ -368,19 +269,25 @@ class FrameKraus
         Gather();
     }
 
+    int ImageExponent(const Eigen::MatrixXcd &op) const
+    {
+        // Balance each occupied input column and then the whole image by
+        // powers of two, as in QubitRegister::ApplyScaledKraus.
+        int exponent = std::numeric_limits<int>::min();
+        for (unsigned c = 0; c < dimension; ++c)
+            if (population[c] != 0.)
+                for (unsigned r = 0; r < dimension; ++r)
+                    if (const double m = KrausMagnitude(op(r, c)); m != 0.)
+                        exponent = std::max(exponent, shift[c] + std::ilogb(m));
+        return exponent;
+    }
+
     void ComputeWeights(const std::vector<Eigen::MatrixXcd> &operators, std::vector<KrausWeight> &weights) const
     {
         for (size_t k = 0; k < operators.size(); ++k)
         {
             const auto &op = operators[k];
-            // Balance each occupied input column and then the whole image by
-            // powers of two, as in QubitRegister::ApplyScaledKraus.
-            int exponent = std::numeric_limits<int>::min();
-            for (unsigned c = 0; c < dimension; ++c)
-                if (population[c] != 0.)
-                    for (unsigned r = 0; r < dimension; ++r)
-                        if (const double m = Magnitude(op(r, c)); m != 0.)
-                            exponent = std::max(exponent, shift[c] + std::ilogb(m));
+            const int exponent = ImageExponent(op);
             if (exponent == std::numeric_limits<int>::min())
                 continue;
             const auto matrix = Bounded(op, exponent);
@@ -469,7 +376,7 @@ class FrameKraus
                 BasisSum sum;
                 entries([&](unsigned slot, Complex phase) { sum.Add(std::conj(phase) * amplitudes[slot]); });
                 inputs.push_back(sum.Value());
-                maxima[c] = std::max(maxima[c], Magnitude(inputs.back()));
+                maxima[c] = std::max(maxima[c], KrausMagnitude(inputs.back()));
             });
         }
         assert(inputs.size() == count * bases.size());
@@ -479,20 +386,10 @@ class FrameKraus
                 shift[c] = std::ilogb(maxima[c]);
                 for (size_t i = c; i < inputs.size(); i += dimension)
                 {
-                    inputs[i] = Scale(inputs[i], -shift[c]);
+                    inputs[i] = KrausScale(inputs[i], -shift[c]);
                     population[c] += std::norm(inputs[i]);
                 }
             }
-    }
-
-    static double Magnitude(Complex z)
-    {
-        return std::max(std::abs(z.real()), std::abs(z.imag()));
-    }
-
-    static Complex Scale(Complex z, int exponent)
-    {
-        return {std::ldexp(z.real(), exponent), std::ldexp(z.imag(), exponent)};
     }
 
     std::array<Complex, MaxLabels> Bounded(const Eigen::MatrixXcd &op, int exponent) const
@@ -501,7 +398,7 @@ class FrameKraus
         for (unsigned c = 0; c < dimension; ++c)
             if (population[c] != 0.)
                 for (unsigned r = 0; r < dimension; ++r)
-                    matrix[r * dimension + c] = Scale(op(r, c), shift[c] - exponent);
+                    matrix[r * dimension + c] = KrausScale(op(r, c), shift[c] - exponent);
         return matrix;
     }
 

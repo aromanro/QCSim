@@ -670,6 +670,21 @@ class ExtendedStabilizer
         return ApplySeededKraus(kraus, qubits, 3);
     }
 
+    template <class... Wires>
+    size_t ApplyKrausOperator(const CompiledKraus &channel, double random, size_t q0, Wires... others)
+    {
+        static_assert(sizeof...(others) <= 2);
+        const size_t qubits[] = {q0, size_t(others)...};
+        return ApplyKraus(channel, random, qubits, 1 + sizeof...(others));
+    }
+
+    template <class... Wires> size_t ApplyKrausOperatorSeeded(const CompiledKraus &channel, size_t q0, Wires... others)
+    {
+        static_assert(sizeof...(others) <= 2);
+        const size_t qubits[] = {q0, size_t(others)...};
+        return ApplySeededKraus(channel, qubits, 1 + sizeof...(others));
+    }
+
     bool Measure(size_t qubit, const bool *forcedOutcome = nullptr)
     {
         ValidateQubit(qubit);
@@ -800,7 +815,7 @@ class ExtendedStabilizer
     }
 
   private:
-    size_t ApplySeededKraus(const std::vector<Eigen::MatrixXcd> &kraus, const size_t *qubits, unsigned arity)
+    template <class Family> size_t ApplySeededKraus(const Family &kraus, const size_t *qubits, unsigned arity)
     {
         auto engine = gen;
         auto distribution = dist;
@@ -836,9 +851,69 @@ class ExtendedStabilizer
                 return selected;
         }
 
+        return ApplyFrameKraus(kraus, random, qubits, arity, nullptr, kraus.size());
+    }
+
+    template <unsigned Arity> size_t DrawSparseKraus(const CompiledKraus &channel, double random, const size_t *qubits)
+    {
+        return channel.TrySparseDraw<Arity>(random, frames.front().GetFrameSize(),
+                                            [&] { return JointPopulations<Arity>(qubits); });
+    }
+
+    size_t ApplyKraus(const CompiledKraus &channel, double random, const size_t *qubits, unsigned arity)
+    {
+        channel.RequireArity(arity);
+        ValidateLocalQubits(qubits, arity);
+        if (!(random >= 0. && random < 1.))
+            throw std::invalid_argument("A Kraus draw must be in [0, 1)");
+        size_t selected = channel.TryConstantDraw(random);
+        if (selected == channel.size())
+            selected = channel.DrawCliffords(random);
+        if (selected == channel.size() && channel.IsRowSparse())
+            selected = arity == 1   ? DrawSparseKraus<1>(channel, random, qubits)
+                       : arity == 2 ? DrawSparseKraus<2>(channel, random, qubits)
+                                    : DrawSparseKraus<3>(channel, random, qubits);
+        if (selected < channel.size())
+        {
+            const auto &action = channel.Action(selected);
+            if (action.isPauli)
+            {
+                ApplyKrausPauli(action.pauli, qubits, arity);
+                return selected;
+            }
+            if (action.clifford)
+            {
+                ClearUnitaryHistory();
+                action.clifford->ReplayCliffords(frames.front().cliffordBasis, qubits);
+                return selected;
+            }
+            const auto &op = channel.Operators()[selected];
+            if (arity == 1 && action.outputRow >= 0 && channel.IsRowSparse())
+            {
+                const bool input = op(action.outputRow, 0) == std::complex<double>{};
+                MeasureConditioned(*qubits, input);
+                if (int(input) != action.outputRow)
+                    ApplyX(*qubits);
+                return selected;
+            }
+            if (!action.preservesBound && action.outputRow < 0 && TryKrausFilter(op, qubits, arity))
+                return selected;
+        }
+        return ApplyFrameKraus(channel.Operators(), random, qubits, arity, &channel, selected);
+    }
+
+    size_t ApplyFrameKraus(const std::vector<Eigen::MatrixXcd> &kraus, double random, const size_t *qubits,
+                           unsigned arity, const CompiledKraus *compiled, size_t selected)
+    {
         auto &frame = frames.front();
         detail::FrameKraus blocks(frame, arity);
-        const auto [chosen, exponent, clifford] = blocks.Draw(kraus, random, qubits);
+        const auto [chosen, exponent, clifford] =
+            compiled ? blocks.Draw(*compiled, selected, random, qubits) : blocks.Draw(kraus, random, qubits);
+        if (compiled && compiled->Action(chosen).isPauli)
+        {
+            ApplyKrausPauli(compiled->Action(chosen).pauli, qubits, arity);
+            return chosen;
+        }
         const auto &op = kraus[chosen];
         if (clifford)
         {
@@ -855,18 +930,25 @@ class ExtendedStabilizer
         // Sequential postselection could underflow or prune midway through
         // a multi-target projection.
         std::vector<size_t> pivots;
-        const auto occupied = (op.array() != std::complex<double>{}).rowwise().any().eval();
-        if (occupied.count() == 1)
+        Eigen::Index row = -1;
+        if (compiled)
+            row = compiled->Action(chosen).outputRow;
+        else
         {
-            Eigen::Index row;
-            occupied.maxCoeff(&row);
+            const auto occupied = (op.array() != std::complex<double>{}).rowwise().any().eval();
+            if (occupied.count() == 1)
+                occupied.maxCoeff(&row);
+        }
+        if (row >= 0)
+        {
             Clifford::detail::PackedTableau images(frame.cliffordBasis.ZImages(),
                                                    std::vector<size_t>(qubits, qubits + arity));
             pivots = PrepareMeasurementImages(images);
             CompactProjectedBits(branch, pivots, size_t(row));
         }
         const bool conditioned =
-            approximationStatistics.traceDistanceErrorBound > 0. && !detail::FrameKraus::PreservesBound(op);
+            approximationStatistics.traceDistanceErrorBound > 0. &&
+            !(compiled ? compiled->Action(chosen).preservesBound : detail::KrausPreservesBound(op));
         PruneComponents(branch);
         if (conditioned)
             AccountForMeasurementConditioning();
@@ -980,30 +1062,8 @@ class ExtendedStabilizer
         if (!channel)
             return kraus.size();
         auto &frame = frames.front();
-        const size_t selected = channel->Draw(random, frame.GetFrameSize(), [&] {
-            // Recover the joint populations by a Walsh-Hadamard transform
-            // of all target Z products. Bit zero is the first target.
-            const auto &basis = frame.cliffordBasis;
-            std::array<double, 1U << Arity> p{};
-            p[0] = 1.;
-            for (unsigned mask = 1; mask < p.size(); ++mask)
-            {
-                basis.ClearImage();
-                for (unsigned q = 0; q < Arity; ++q)
-                    if ((mask >> q) & 1U)
-                        basis.MultiplyImage(qubits[q], 'Z');
-                p[mask] = PauliExpectation(frame, basis.Image());
-            }
-            for (unsigned bit = 1; bit < p.size(); bit <<= 1)
-                for (unsigned c = 0; c < p.size(); ++c)
-                    if (!(c & bit))
-                    {
-                        const double a = p[c], b = p[c | bit];
-                        p[c] = .5 * (a + b);
-                        p[c | bit] = .5 * (a - b);
-                    }
-            return p;
-        });
+        const size_t selected =
+            channel->Draw(random, frame.GetFrameSize(), [&] { return JointPopulations<Arity>(qubits); });
         if (selected == kraus.size())
             return selected;
         if (!channel->ConstantWeight(selected))
@@ -1014,22 +1074,55 @@ class ExtendedStabilizer
         detail::LocalPauli pauli;
         if (!Channel::Pauli(kraus[selected], pauli))
             return kraus.size();
+        ApplyKrausPauli(pauli, qubits, Arity);
+        return selected;
+    }
+
+    void ApplyKrausPauli(detail::LocalPauli pauli, const size_t *qubits, unsigned arity)
+    {
+        auto &frame = frames.front();
         ClearUnitaryHistory();
-        for (unsigned q = 0; q < Arity; ++q)
+        for (unsigned q = 0; q < arity; ++q)
         {
             if ((pauli.z >> q) & 1U)
                 frame.cliffordBasis.ApplyZ(qubits[q]);
             if ((pauli.x >> q) & 1U)
                 frame.cliffordBasis.ApplyX(qubits[q]);
         }
-        return selected;
+    }
+
+    template <unsigned Arity> std::array<double, 1U << Arity> JointPopulations(const size_t *qubits)
+    {
+        auto &frame = frames.front();
+        // Recover the joint populations by a Walsh-Hadamard transform
+        // of all target Z products. Bit zero is the first target.
+        const auto &basis = frame.cliffordBasis;
+        std::array<double, 1U << Arity> p{};
+        p[0] = 1.;
+        for (unsigned mask = 1; mask < p.size(); ++mask)
+        {
+            basis.ClearImage();
+            for (unsigned q = 0; q < Arity; ++q)
+                if ((mask >> q) & 1U)
+                    basis.MultiplyImage(qubits[q], 'Z');
+            p[mask] = PauliExpectation(frame, basis.Image());
+        }
+        for (unsigned bit = 1; bit < p.size(); bit <<= 1)
+            for (unsigned c = 0; c < p.size(); ++c)
+                if (!(c & bit))
+                {
+                    const double a = p[c], b = p[c | bit];
+                    p[c] = .5 * (a + b);
+                    p[c | bit] = .5 * (a - b);
+                }
+        return p;
     }
 
     bool TryKrausFilter(const Eigen::MatrixXcd &op, const size_t *qubits, unsigned arity)
     {
         const auto &action = CompileMatrixAction(op, arity, {});
         if (!action->cannotAnnihilate || (approximationStatistics.traceDistanceErrorBound > 0. &&
-                                          action->preservesBound != detail::FrameKraus::PreservesBound(op)))
+                                          action->preservesBound != detail::KrausPreservesBound(op)))
             return false;
         ClearUnitaryHistory();
         ApplyMatrixSum(*action, qubits, arity);

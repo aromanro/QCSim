@@ -1,3 +1,4 @@
+#include "CompiledKrausTests.h"
 #include "ExtendedStabilizer.h"
 #include "NonCliffordTestGates.h"
 #include "QubitRegister.h"
@@ -3023,6 +3024,8 @@ static bool TestRandomKrausTrajectories()
 
         // Continue the same trajectory after each draw. These incomplete families
         // have three dense complex branches, so target coherences affect the weights.
+        auto compiledReg = reg.Clone();
+        auto compiledSim = sim.Clone();
         const auto step = [&](auto... wires) {
             constexpr unsigned d = 1U << sizeof...(wires);
             std::vector<Eigen::MatrixXcd> ops(3);
@@ -3042,7 +3045,16 @@ static bool TestRandomKrausTrajectories()
                 std::cout << context << " chose " << actual << ", statevector chose " << expected << std::endl;
                 return false;
             }
-            return CheckExtStabilizerState(reg, sim, context);
+            const QC::CompiledKraus channel(ops);
+            if (compiledReg->ApplyKrausOperator(channel, draw, wires...) != expected ||
+                compiledSim->ApplyKrausOperator(channel, draw, wires...) != expected)
+            {
+                std::cout << context << " chose a different compiled branch" << std::endl;
+                return false;
+            }
+            return CheckExtStabilizerState(reg, sim, context) &&
+                   QC::CompiledKrausTests::SameVector(reg, *compiledReg, context, 1E-10) &&
+                   CheckExtStabilizerState(reg, *compiledSim, context + " compiled");
         };
         if (!step(q[0]) || !step(q[3], q[0]) || !step(q[1], q[3], q[0]))
             return false;
@@ -3525,7 +3537,8 @@ static bool TestExtStabilizerKraus()
 {
     if (!TestKrausAgainstStatevector() || !TestRandomKrausTrajectories() || !TestKrausNoiseChannels() ||
         !TestCorrelatedKraus(3, 0) || !TestCorrelatedKraus(3, 2, 0) || !TestKrausConditioning() ||
-        !TestKrausBoundaries() || !TestExplicitKrausRandomStream())
+        !TestKrausBoundaries() || !TestExplicitKrausRandomStream() ||
+        !QC::CompiledKrausTests::Run<QC::ExtendedStabilizer>(CheckExtStabilizerState))
         return false;
     using Matrix = Eigen::MatrixXcd;
     const Matrix id = Matrix::Identity(2, 2), zero = Matrix::Zero(2, 2);

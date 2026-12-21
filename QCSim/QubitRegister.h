@@ -1,11 +1,13 @@
 #pragma once
 
+#include "CompiledKraus.h"
 #include "DenseGateBatch.h"
 #include "KrausDraw.h"
 
 #include <cstdint>
 #include <iomanip>
 #include <iterator>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -724,46 +726,96 @@ class QubitRegister : public QubitRegisterCalculator<VectorClass, MatrixClass>,
         return ApplyKrausOperator(kraus, uniformZeroOne(rng), qubit, qubit2, qubit3);
     }
 
+    // A prepared family specifies its arity. An externally supplied draw
+    // never advances the register's own random stream.
+    template <class... Wires>
+    size_t ApplyKrausOperator(const CompiledKraus &channel, double random, size_t q0, Wires... others)
+    {
+        constexpr unsigned arity = 1 + sizeof...(others);
+        static_assert(arity <= 3);
+        channel.RequireArity(arity);
+        if (!(random >= 0. && random < 1.))
+            throw std::invalid_argument("A Kraus draw must be in [0, 1)");
+        return ApplyKraus<arity>(channel.Operators(), random, {q0, size_t(others)...}, &channel);
+    }
+
+    template <class... Wires> size_t ApplyKrausOperatorSeeded(const CompiledKraus &channel, size_t q0, Wires... others)
+    {
+        auto engine = rng;
+        auto distribution = uniformZeroOne;
+        const size_t chosen = ApplyKrausOperator(channel, distribution(engine), q0, others...);
+        rng = engine;
+        uniformZeroOne = distribution;
+        return chosen;
+    }
+
+    template <class... Wires> size_t SampleKrausOperator(const CompiledKraus &channel, size_t q0, Wires... others)
+    {
+        return ApplyKrausOperatorSeeded(channel, q0, others...);
+    }
+
   private:
-    template <unsigned Qubits>
-    size_t ApplyKraus(const std::vector<MatrixClass> &kraus, double random, const std::array<size_t, Qubits> &qubits)
+    template <unsigned Qubits, class Operator>
+    size_t ApplyKraus(const std::vector<Operator> &kraus, double random, const std::array<size_t, Qubits> &qubits,
+                      const CompiledKraus *compiled = nullptr)
     {
         constexpr Eigen::Index dimension = Eigen::Index{1} << Qubits;
-        if (kraus.empty())
-            throw std::invalid_argument("A channel must contain at least one Kraus operator");
-        for (const auto &e : kraus)
-            if (e.rows() != dimension || e.cols() != dimension || !e.allFinite())
-                throw std::invalid_argument(
-                    "Kraus operators must be finite square matrices matching their target qubits");
+        if (!compiled)
+        {
+            if (kraus.empty())
+                throw std::invalid_argument("A channel must contain at least one Kraus operator");
+            for (const auto &e : kraus)
+                if (e.rows() != dimension || e.cols() != dimension || !e.allFinite())
+                    throw std::invalid_argument(
+                        "Kraus operators must be finite square matrices matching their target qubits");
+        }
+        else
+        {
+            LocalBits<Qubits>(qubits);
+            const size_t k = compiled->TryConstantDraw(random);
+            if (k < kraus.size())
+            {
+                // A register may be unnormalized. Even a state-independent
+                // draw needs its actual norm to scale the selected image.
+                const double norm = registerStorage.squaredNorm();
+                const double weight = norm * compiled->ColumnWeights(k)[0];
+                if (std::isnormal(norm) && std::isnormal(weight))
+                    return ApplyResolvedKraus<Qubits>(kraus, random, qubits, k, weight);
+            }
+            if (!compiled->HasSafeEffects())
+                compiled = nullptr;
+        }
 
         // Stack storage for the usual few operators: the weight of each, and its reach when the weight is in doubt.
         double fewWeights[16], fewReaches[16];
         std::vector<double> manyValues(kraus.size() > 16 ? 2 * kraus.size() : 0);
         double *const weights = kraus.size() > 16 ? manyValues.data() : fewWeights;
         double *const reaches = kraus.size() > 16 ? manyValues.data() + kraus.size() : fewReaches;
-        const bool usePopulations = std::all_of(kraus.begin(), kraus.end(), [](const MatrixClass &op) {
-            // Distinct input columns have disjoint row support, so E^dagger E is diagonal without cancellation.
-            for (Eigen::Index row = 0; row < op.rows(); ++row)
-            {
-                bool occupied = false;
-                for (Eigen::Index col = 0; col < op.cols(); ++col)
-                    if (op(row, col) != typename MatrixClass::Scalar(0))
-                    {
-                        if (occupied)
-                            return false;
-                        occupied = true;
-                    }
-            }
-            return true;
-        });
+        const bool usePopulations =
+            compiled ? compiled->IsRowSparse() : std::all_of(kraus.begin(), kraus.end(), [](const Operator &op) {
+                // Distinct input columns have disjoint row support, so E^dagger E is diagonal without cancellation.
+                for (Eigen::Index row = 0; row < op.rows(); ++row)
+                {
+                    bool occupied = false;
+                    for (Eigen::Index col = 0; col < op.cols(); ++col)
+                        if (op(row, col) != typename Operator::Scalar(0))
+                        {
+                            if (occupied)
+                                return false;
+                            occupied = true;
+                        }
+                }
+                return true;
+            });
         // A population rounded to zero can hide a finite contribution from a large coefficient.
         // With bounded Kraus coefficients its contribution is itself below the weight range, and
         // only the tiny-weight or boundary checks below need to recover it.
         const auto unreliablePopulation = [&](double p, size_t c) {
             if (p != 0.)
                 return !std::isfinite(p) || p < std::numeric_limits<double>::min();
-            return std::any_of(kraus.begin(), kraus.end(),
-                               [&](const MatrixClass &op) { return op.col(c).cwiseAbs().maxCoeff() > 1.; });
+            return compiled ? compiled->MayAmplify(unsigned(c))
+                            : std::any_of(kraus.begin(), kraus.end(),
+                                          [&](const Operator &op) { return op.col(c).cwiseAbs().maxCoeff() > 1.; });
         };
         const auto populationsWithSupport = [&] {
             return BaseClass::template LocalPopulations<Qubits, true>(registerStorage, LocalBits<Qubits>(qubits),
@@ -772,19 +824,30 @@ class QubitRegister : public QubitRegisterCalculator<VectorClass, MatrixClass>,
         MatrixClass rho;
         if (usePopulations)
         {
-            const bool mayAmplify = std::any_of(kraus.begin(), kraus.end(),
-                                                [](const MatrixClass &op) { return op.cwiseAbs().maxCoeff() > 1.; });
+            const bool mayAmplify =
+                compiled ? compiled->MayAmplify() : std::any_of(kraus.begin(), kraus.end(), [](const Operator &op) {
+                    return op.cwiseAbs().maxCoeff() > 1.;
+                });
             const auto [p, support] =
                 mayAmplify ? populationsWithSupport() : std::make_pair(Populations<Qubits>(qubits), ~0u);
             for (size_t c = 0; c < dimension; ++c)
                 if ((support & (1u << c)) && unreliablePopulation(p[c], c))
                     return ApplyScaledKraus<Qubits>(kraus, random, qubits);
-            KrausPopulationWeights(kraus, p, weights);
+            if (compiled)
+                for (size_t k = 0; k < kraus.size(); ++k)
+                {
+                    const auto &columns = compiled->ColumnWeights(k);
+                    weights[k] = std::inner_product(p.begin(), p.end(), columns.begin(), 0.);
+                }
+            else
+                KrausPopulationWeights(kraus, p, weights);
         }
         else
         {
-            const bool real = std::all_of(kraus.begin(), kraus.end(),
-                                          [](const MatrixClass &op) { return (op.imag().array() == 0.).all(); });
+            const bool real =
+                compiled ? compiled->IsReal() : std::all_of(kraus.begin(), kraus.end(), [](const Operator &op) {
+                    return (op.imag().array() == 0.).all();
+                });
             rho = real ? LocalDensity<Qubits, true>(qubits) : LocalDensity<Qubits>(qubits);
             unsigned suspect = 0;
             for (size_t c = 0; c < dimension; ++c)
@@ -817,17 +880,30 @@ class QubitRegister : public QubitRegisterCalculator<VectorClass, MatrixClass>,
             // cancellation of the terms left (see UnresolvedWeight), whatever its sign. The reach is d times the
             // terms with a = b, so it comes out of the same pass.
             double weight = 0., diagonal = 0.;
-            for (Eigen::Index row = 0; row < dimension; ++row)
+            if (compiled)
+            {
+                // tr(K rho K^dagger) = tr((K^dagger K) rho). Contract the
+                // stored effect in quadratic time, retaining the same reach.
+                const auto &effect = compiled->Effect(k);
                 for (Eigen::Index a = 0; a < dimension; ++a)
+                {
+                    diagonal += effect(a, a).real() * rho(a, a).real();
                     for (Eigen::Index b = 0; b < dimension; ++b)
-                    {
-                        const double term =
-                            std::real(std::complex<double>(kraus[k](row, a)) * std::complex<double>(rho(a, b)) *
-                                      std::conj(std::complex<double>(kraus[k](row, b))));
-                        weight += term;
-                        if (a == b)
-                            diagonal += term;
-                    }
+                        weight += std::real(effect(b, a) * std::complex<double>(rho(a, b)));
+                }
+            }
+            else
+                for (Eigen::Index row = 0; row < dimension; ++row)
+                    for (Eigen::Index a = 0; a < dimension; ++a)
+                        for (Eigen::Index b = 0; b < dimension; ++b)
+                        {
+                            const double term =
+                                std::real(std::complex<double>(kraus[k](row, a)) * std::complex<double>(rho(a, b)) *
+                                          std::conj(std::complex<double>(kraus[k](row, b))));
+                            weight += term;
+                            if (a == b)
+                                diagonal += term;
+                        }
             const double reach = static_cast<double>(dimension) * diagonal;
             if (!std::isfinite(weight) || !std::isfinite(reach))
                 return ApplyScaledKraus<Qubits>(kraus, random, qubits);
@@ -840,6 +916,32 @@ class QubitRegister : public QubitRegisterCalculator<VectorClass, MatrixClass>,
                 doubt += DensityRounding * reach;
             }
             total += weights[k];
+        }
+
+        // Reassociation in the stored effects can move a cut by roundoff.
+        // Reproduce the original contraction order near cuts or cancellation
+        // before any gate, recording or RNG update has taken place.
+        if (compiled)
+        {
+            const double threshold = random * total;
+            const double margin =
+                (DensityRounding + 64. * std::numeric_limits<double>::epsilon() * kraus.size()) * total;
+            double cumulative = 0.;
+            if (doubt > 0. || !std::isnormal(total) || threshold <= margin)
+                return ApplyKraus<Qubits>(kraus, random, qubits);
+            for (size_t k = 0; k < kraus.size(); ++k)
+            {
+                cumulative += weights[k];
+                if (std::abs(cumulative - threshold) <= margin)
+                    return ApplyKraus<Qubits>(kraus, random, qubits);
+                if (cumulative > threshold)
+                {
+                    if (!std::isnormal(weights[k]) || reaches[k] >= 0.)
+                        return ApplyKraus<Qubits>(kraus, random, qubits);
+                    return ApplyResolvedKraus<Qubits>(kraus, random, qubits, k, weights[k]);
+                }
+            }
+            return ApplyKraus<Qubits>(kraus, random, qubits);
         }
 
         size_t chosen = kraus.size();
@@ -939,9 +1041,18 @@ class QubitRegister : public QubitRegisterCalculator<VectorClass, MatrixClass>,
             return chosen;
         }
 
+        return ApplyResolvedKraus<Qubits>(kraus, random, qubits, chosen, weights[chosen]);
+    }
+
+    template <unsigned Qubits, class Operator>
+    size_t ApplyResolvedKraus(const std::vector<Operator> &kraus, double random,
+                              const std::array<size_t, Qubits> &qubits, size_t chosen, double weight)
+    {
+        constexpr Eigen::Index dimension = Eigen::Index{1} << Qubits;
+        const size_t qubit2 = Qubits > 1 ? qubits[1] : 0, qubit3 = Qubits > 2 ? qubits[2] : 0;
         // The scaled operator goes straight to the local-map kernel: no gate object, and a diagonal or
         // single-entry operator (the no-jump and jump operators of a damping channel) costs what it holds.
-        const double scale = 1. / std::sqrt(weights[chosen]);
+        const double scale = 1. / std::sqrt(weight);
         std::array<std::complex<double>, dimension * dimension> coefficients;
         for (Eigen::Index row = 0; row < dimension; ++row)
             for (Eigen::Index col = 0; col < dimension; ++col)
@@ -963,9 +1074,8 @@ class QubitRegister : public QubitRegisterCalculator<VectorClass, MatrixClass>,
     // Exceptional range only. Factor a power of two from each populated input column and a second
     // power from each operator's image. The matrix and state seen by the ordinary dot products then
     // have bounded entries, even when the original probability lies outside the double range.
-    template <unsigned Qubits>
-    size_t ApplyScaledKraus(const std::vector<MatrixClass> &kraus, double random,
-                            const std::array<size_t, Qubits> &qubits)
+    template <unsigned Qubits, class Operator>
+    size_t ApplyScaledKraus(const std::vector<Operator> &kraus, double random, const std::array<size_t, Qubits> &qubits)
     {
         constexpr size_t dimension = size_t{1} << Qubits;
         const auto bits = LocalBits<Qubits>(qubits);
@@ -1365,8 +1475,8 @@ class QubitRegister : public QubitRegisterCalculator<VectorClass, MatrixClass>,
 
     // Keep the multiplication order of the density path. Squaring the coefficient first could overflow for an
     // incomplete Kraus family on an unnormalized state even when its branch weight is representable.
-    template <size_t Dimension>
-    static void KrausPopulationWeights(const std::vector<MatrixClass> &kraus, const std::array<double, Dimension> &p,
+    template <size_t Dimension, class Operator>
+    static void KrausPopulationWeights(const std::vector<Operator> &kraus, const std::array<double, Dimension> &p,
                                        double *weights)
     {
         for (size_t k = 0; k < kraus.size(); ++k)

@@ -386,6 +386,30 @@ An external channel stream such as Maestro's can supply the draw without
 advancing the measurement stream. The seeded overload consumes one uniform
 draw on success. A rejected call consumes none.
 
+For repeated trajectories, compile each distinct family once with
+[`QC::CompiledKraus`](QCSim/CompiledKraus.h). The same object works on the
+statevector, MPS and extended stabilizer simulators. All three accept one or
+two targets. The statevector and extended stabilizer also accept three.
+
+```cpp
+// Amplitude damping with probability 0.36 on an excited qubit.
+Eigen::Matrix2cd stay, jump;
+stay << 1., 0., 0., .8;
+jump << 0., .6, 0., 0.;
+const QC::CompiledKraus damping({stay, jump});
+
+const auto k = reg.ApplyKrausOperator(damping, draw, q0);
+const auto j = mps.ApplyKrausOperator(damping, draw, q0);
+const auto i = sim.ApplyKrausOperatorSeeded(damping, q0);
+```
+
+Construction takes a snapshot of the ordered matrices and checks their
+dimensions and finiteness. Copies share the prepared data. The simulator
+still supplies the current state and, for seeded calls, its measurement
+stream. A compiled call requires one explicit target per local bit.
+`reg.SampleKrausOperator` also accepts compiled families. The original
+overloads taking a vector of matrices remain available for one-off calls.
+
 For a sequence of gates, pass a vector of `QC::Gates::AppliedGate<>` to
 `reg.ApplyGates(gates)` or `dm.ApplyGates(gates)`. The cache-blocked path starts
 at four operations, two active OpenMP workers and 22 statevector qubits or

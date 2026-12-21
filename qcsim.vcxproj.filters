@@ -269,6 +269,9 @@
     <ClInclude Include="QCSim\Frame.h">
       <Filter>Header Files\Simulators</Filter>
     </ClInclude>
+    <ClInclude Include="QCSim\CompiledKraus.h">
+      <Filter>Header Files\Simulators</Filter>
+    </ClInclude>
     <ClInclude Include="QCSim\FrameKraus.h">
       <Filter>Header Files\Simulators</Filter>
     </ClInclude>
@@ -285,6 +288,9 @@
       <Filter>Header Files\Simulators</Filter>
     </ClInclude>
     <ClInclude Include="QCSim\MPSCompressionTests.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\CompiledKrausTests.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="QCSim\MPSKrausBoundaryTests.h">
@@ -418,6 +424,9 @@
     </ClInclude>
     <ClInclude Include="QCSim\ThreeQubitTensorRegressionTests.h">
       <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\MPSKraus.h">
+      <Filter>Header Files\Simulators\MPS</Filter>
     </ClInclude>
     <ClInclude Include="QCSim\MPSSimulator.h">
       <Filter>Header Files\Simulators\MPS</Filter>

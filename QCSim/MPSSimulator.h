@@ -448,11 +448,7 @@ class MPSSimulator : public MPSSimulatorInterface,
 
   private:
     using ScalarAction = MPSSimulatorImpl::ScalarAction;
-
-    static std::complex<double> ScaledCoefficient(std::complex<double> z, int exponent)
-    {
-        return {std::ldexp(z.real(), -exponent), std::ldexp(z.imag(), -exponent)};
-    }
+    using KrausPlan = detail::MPSKrausPlan;
 
     void ApplyScalarAction(ScalarAction action, std::complex<double> c, IndexType qubit, IndexType other)
     {
@@ -462,7 +458,8 @@ class MPSSimulator : public MPSSimulatorInterface,
             throw std::domain_error("A zero operator cannot produce a normalized MPS");
         if (c.imag() != 0. || c.real() < 0.)
         {
-            const auto z = ScaledCoefficient(c, std::ilogb(std::max(std::abs(c.real()), std::abs(c.imag()))));
+            const auto z =
+                KrausPlan::ScaledCoefficient(c, std::ilogb(std::max(std::abs(c.real()), std::abs(c.imag()))));
             const auto phase = z / std::abs(z);
             impl.ApplySingleQubitUnitary(qubitsMap[qubit], phase * MatrixClass::Identity(2, 2));
         }
@@ -610,6 +607,13 @@ class MPSSimulator : public MPSSimulatorInterface,
         return impl.ApplyKrausOperator(kraus, random, qubitsMap[qubit]);
     }
 
+    size_t ApplyKrausOperator(const CompiledKraus &kraus, double random, IndexType qubit)
+    {
+        if (qubit < 0 || qubit >= static_cast<IndexType>(impl.getNrQubits()))
+            throw std::invalid_argument("Qubit index out of bounds");
+        return impl.ApplyKrausOperator(kraus, random, qubitsMap[qubit]);
+    }
+
     // The same for 4x4 operators on two qubits, `qubit` the low bit of the matrix index and `controllingQubit1`
     // the high one. Qubits that are not neighbours on the chain are brought together first, as for a gate, and as
     // for a gate a step that is refused leaves the chain, the map and what the callbacks were told as they were:
@@ -621,41 +625,28 @@ class MPSSimulator : public MPSSimulatorInterface,
         return ApplyPairKraus(kraus, random, qubit, controllingQubit1, nullptr);
     }
 
+    size_t ApplyKrausOperator(const CompiledKraus &kraus, double random, IndexType qubit, IndexType controllingQubit1)
+    {
+        return ApplyPairKraus(kraus.Operators(), random, qubit, controllingQubit1, nullptr, &kraus);
+    }
+
   private:
     // Each c_k P_k has state-independent weight |c_k|^2. A trajectory
     // applies just the selected permutation, even for a mixture of I and SWAP.
     bool TryScalarTrajectory(const std::vector<MatrixClass> &kraus, double random, IndexType qubit, IndexType other,
                              size_t &chosen)
     {
-        if (kraus.empty())
+        double peak;
+        if (!KrausPlan::InspectScalars(kraus, chosen, peak))
             return false;
-        double peak = 0.;
-        chosen = kraus.size();
-        for (size_t k = 0; k < kraus.size(); ++k)
-        {
-            const auto &matrix = kraus[k];
-            if (matrix.rows() != 4 || matrix.cols() != 4 ||
-                MPSSimulatorImpl::ClassifyScalarAction(matrix) == ScalarAction::Other)
-                return false;
-            const auto c = matrix(0, 0);
-            if (c != std::complex<double>{})
-            {
-                if (chosen == kraus.size())
-                    chosen = k;
-                peak = std::max({peak, std::abs(c.real()), std::abs(c.imag())});
-            }
-        }
         if (chosen == kraus.size())
             throw std::domain_error("No Kraus operator has any probability on this state");
         // At zero the first nonzero branch wins, even below the scale of
         // the largest coefficient. Use a common binary scale for other draws.
         if (random != 0. && kraus.size() > 1)
         {
-            const int exponent = std::ilogb(peak);
-            std::vector<double> weights(kraus.size());
-            double total = 0.;
-            for (size_t k = 0; k < kraus.size(); ++k)
-                total += weights[k] = std::norm(ScaledCoefficient(kraus[k](0, 0), exponent));
+            std::vector<double> weights;
+            const double total = KrausPlan::ScalarWeights(kraus, peak, weights);
             MPSSimulatorImpl::DrawOperator(weights.data(), weights.size(), total, 0., random, chosen);
         }
         const auto &selected = kraus[chosen];
@@ -672,38 +663,14 @@ class MPSSimulator : public MPSSimulatorInterface,
     {
         MatrixClass unit, factors[3];
         std::vector<double> gains;
-        double peak = 0.;
-        chosen = kraus.size();
-        for (size_t i = 0; i < kraus.size(); ++i)
-        {
-            double gain;
-            // Renormalizing an already unitary product can change one
-            // coefficient by an ulp and defeat exact reconstruction.
-            if (kraus.size() == 1 && kraus[i].rows() == 4 && kraus[i].cols() == 4 &&
-                detail::ExactLocalProduct(kraus[i], factors))
-                gain = 1.;
-            else if (!detail::NormalizePair(kraus[i], gain, unit) ||
-                     (gain && !detail::ExactLocalProduct(unit, factors)))
-                return false;
-            if (gain && chosen == kraus.size())
-                chosen = i;
-            peak = std::max(peak, gain);
-            if (kraus.size() > 1)
-                gains.push_back(gain);
-        }
+        const double peak = KrausPlan::InspectProducts(kraus, chosen, gains, unit, factors);
         if (!peak)
             return false;
         if (!gains.empty())
         {
             if (random != 0.)
             {
-                double total = 0.;
-                for (auto &value : gains)
-                {
-                    const double relative = value / peak;
-                    value = relative * relative;
-                    total += value;
-                }
+                const double total = KrausPlan::ProductWeights(gains, peak);
                 MPSSimulatorImpl::DrawOperator(gains.data(), gains.size(), total, 0., random, chosen);
             }
             double gain;
@@ -715,23 +682,11 @@ class MPSSimulator : public MPSSimulatorInterface,
         return true;
     }
 
-    size_t ApplyPairKraus(const std::vector<MatrixClass> &kraus, double random, IndexType qubit,
-                          IndexType controllingQubit1, bool *committed)
+    bool TryLocalTrajectory(const std::vector<MatrixClass> &kraus, double random, IndexType qubit,
+                            IndexType controllingQubit1, size_t &chosen)
     {
-        const IndexType count = static_cast<IndexType>(impl.getNrQubits());
-        if (qubit < 0 || qubit >= count || controllingQubit1 < 0 || controllingQubit1 >= count ||
-            qubit == controllingQubit1)
-            throw std::invalid_argument("Qubit index out of bounds");
-        size_t chosen = 0;
-        MPSSimulatorImpl::RequireKrausDraw(random);
         if (TryScalarTrajectory(kraus, random, qubit, controllingQubit1, chosen))
-        {
-            if (committed)
-                *committed = true;
-            if (bondDimensionCallback || bondDimensionSummaryCallback)
-                NotifyBondDimensions();
-            return chosen;
-        }
+            return true;
         // Only a common identity factor can be removed before the draw.
         // Keep every member and its index, including zero-weight members.
         if (!kraus.empty() && kraus.front().rows() == 4 && kraus.front().cols() == 4)
@@ -747,36 +702,79 @@ class MPSSimulator : public MPSSimulatorInterface,
                 if (k != kraus.size())
                     continue;
                 chosen = impl.ApplyKrausOperator(local, random, qubitsMap[bit ? qubit : controllingQubit1]);
-                if (committed)
-                    *committed = true;
-                if (bondDimensionCallback || bondDimensionSummaryCallback)
-                    NotifyBondDimensions();
-                return chosen;
+                return true;
             }
-        if (TryProductTrajectory(kraus, random, qubit, controllingQubit1, chosen))
+        return TryProductTrajectory(kraus, random, qubit, controllingQubit1, chosen);
+    }
+
+    bool TryLocalTrajectory(const CompiledKraus &kraus, double random, IndexType qubit, IndexType other, size_t &chosen)
+    {
+        kraus.RequireArity(2);
+        // I also has a spectator. Its scalar shortcut must still take precedence.
+        const bool scalar = kraus.IsScalarFamily();
+        const int bit = kraus.SpectatorBit();
+        if (!scalar && bit >= 0)
         {
-            if (committed)
-                *committed = true;
-            if (bondDimensionCallback || bondDimensionSummaryCallback)
-                NotifyBondDimensions();
-            return chosen;
+            chosen = impl.ApplyKrausOperator(kraus.Reduced(), random, qubitsMap[bit ? qubit : other]);
+            return true;
         }
-        if (abs(qubitsMap[qubit] - qubitsMap[controllingQubit1]) > 1)
+
+        const auto &plan = kraus.MPSPlan();
+        if (!scalar && plan.factors.empty())
+            return false;
+        chosen = plan.Draw(random);
+        if (chosen == kraus.size())
+            throw std::domain_error("No Kraus operator has any probability on this state");
+        if (scalar)
         {
-            MPSSimulatorImpl::RequireTwoQubitKrausOperators(kraus);
-            const auto routed = [&]() {
-                BringTwoQubitsTogether(qubit, controllingQubit1);
-                chosen = impl.ApplyKrausOperator(kraus, random, qubitsMap[qubit], qubitsMap[controllingQubit1]);
-            };
-            if (NeedsRoutingRollback(kraus.data(), kraus.size()))
-            {
-                WithRoutingRollback(routed, qubitsMap[qubit], qubitsMap[controllingQubit1], committed);
-                return chosen;
-            }
-            routed();
+            const auto &selected = kraus.Operators()[chosen];
+            ApplyScalarAction(selected(1, 1) == selected(0, 0) ? ScalarAction::Identity : ScalarAction::Swap01,
+                              selected(0, 0), qubit, other);
         }
         else
-            chosen = impl.ApplyKrausOperator(kraus, random, qubitsMap[qubit], qubitsMap[controllingQubit1]);
+        {
+            const auto &factors = plan.factors[chosen];
+            impl.ApplySingleQubitUnitary(qubitsMap[qubit], factors[0]);
+            impl.ApplySingleQubitUnitary(qubitsMap[other], factors[1]);
+        }
+        return true;
+    }
+
+    size_t ApplyPairKraus(const std::vector<MatrixClass> &kraus, double random, IndexType qubit,
+                          IndexType controllingQubit1, bool *committed, const CompiledKraus *compiled = nullptr)
+    {
+        const IndexType count = static_cast<IndexType>(impl.getNrQubits());
+        if (qubit < 0 || qubit >= count || controllingQubit1 < 0 || controllingQubit1 >= count ||
+            qubit == controllingQubit1)
+            throw std::invalid_argument("Qubit index out of bounds");
+        MPSSimulatorImpl::RequireKrausDraw(random);
+        size_t chosen = 0;
+        const bool local = compiled ? TryLocalTrajectory(*compiled, random, qubit, controllingQubit1, chosen)
+                                    : TryLocalTrajectory(kraus, random, qubit, controllingQubit1, chosen);
+        if (!local)
+        {
+            const auto apply = [&]() {
+                chosen =
+                    impl.ApplyTwoSiteChannel(kraus, random, qubitsMap[qubit], qubitsMap[controllingQubit1], compiled);
+            };
+            if (abs(qubitsMap[qubit] - qubitsMap[controllingQubit1]) > 1)
+            {
+                if (!compiled)
+                    MPSSimulatorImpl::RequireTwoQubitKrausOperators(kraus);
+                const auto routed = [&]() {
+                    BringTwoQubitsTogether(qubit, controllingQubit1);
+                    apply();
+                };
+                if (NeedsRoutingRollback(kraus.data(), kraus.size(), compiled))
+                {
+                    WithRoutingRollback(routed, qubitsMap[qubit], qubitsMap[controllingQubit1], committed);
+                    return chosen;
+                }
+                routed();
+            }
+            else
+                apply();
+        }
         if (committed)
             *committed = true;
         if (bondDimensionCallback || bondDimensionSummaryCallback)
@@ -797,6 +795,19 @@ class MPSSimulator : public MPSSimulatorInterface,
         bool committed = false;
         return impl.DrawKraus([&](double draw) { return ApplyPairKraus(kraus, draw, qubit, other, &committed); },
                               &committed);
+    }
+
+    size_t ApplyKrausOperatorSeeded(const CompiledKraus &kraus, IndexType qubit)
+    {
+        return impl.DrawKraus([&](double draw) { return ApplyKrausOperator(kraus, draw, qubit); });
+    }
+
+    size_t ApplyKrausOperatorSeeded(const CompiledKraus &kraus, IndexType qubit, IndexType other)
+    {
+        bool committed = false;
+        return impl.DrawKraus(
+            [&](double draw) { return ApplyPairKraus(kraus.Operators(), draw, qubit, other, &committed, &kraus); },
+            &committed);
     }
 
     // Reduced density matrix of one qubit; the state is not changed.
@@ -1266,13 +1277,14 @@ class MPSSimulator : public MPSSimulatorInterface,
         RoutingNotifications &operator=(const RoutingNotifications &) = delete;
     };
 
-    bool NeedsRoutingRollback(const MatrixClass *operators, size_t count) const
+    bool NeedsRoutingRollback(const MatrixClass *operators, size_t count, const CompiledKraus *compiled = nullptr) const
     {
         // The lower bound on operator weight assumes the routed state still has a nonzero norm. Cuts can
         // discard its last component, and callbacks can change the state or its limits while routing.
         return impl.limitSize || impl.limitEntanglement || impl.schmidtValuesDiscarded ||
                !impl.CanReuseCanonicalGrams() || meetingPositionCallback || bondDimensionCallback ||
-               bondDimensionSummaryCallback || MPSSimulatorImpl::MayLeaveNothing(operators, count);
+               bondDimensionSummaryCallback ||
+               (compiled ? compiled->MPSPlan().mayLeaveNothing : MPSSimulatorImpl::MayLeaveNothing(operators, count));
     }
 
     // A refused operation must hide its tentative swaps and cuts from observers. Queue their historical

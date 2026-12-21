@@ -1,5 +1,6 @@
 #pragma once
 
+#include "CompiledKraus.h"
 #include "MPSSimulatorBase.h"
 #include "StructuredGateOperations.h"
 #include "TableTrain.h"
@@ -143,6 +144,16 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     }
 
     size_t ApplyKrausOperatorSeeded(const std::vector<MatrixClass> &kraus, IndexType qubit, IndexType other)
+    {
+        return DrawKraus([&](double draw) { return ApplyKrausOperator(kraus, draw, qubit, other); });
+    }
+
+    size_t ApplyKrausOperatorSeeded(const CompiledKraus &kraus, IndexType qubit)
+    {
+        return DrawKraus([&](double draw) { return ApplyKrausOperator(kraus, draw, qubit); });
+    }
+
+    size_t ApplyKrausOperatorSeeded(const CompiledKraus &kraus, IndexType qubit, IndexType other)
     {
         return DrawKraus([&](double draw) { return ApplyKrausOperator(kraus, draw, qubit, other); });
     }
@@ -1015,6 +1026,21 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         return ApplyOneSiteChannel(kraus, random, qubit);
     }
 
+    size_t ApplyKrausOperator(const CompiledKraus &kraus, double random, IndexType qubit)
+    {
+        RequireKrausDraw(random);
+        kraus.RequireArity(1);
+        const size_t selected = kraus.TryConstantDraw(random);
+        if (selected < kraus.size())
+        {
+            if (qubit < 0 || qubit >= static_cast<IndexType>(gammas.size()))
+                throw std::invalid_argument("Qubit index out of bounds");
+            ApplySingleQubitUnitary(qubit, kraus.MPSPlan().unitaries[selected]);
+            return selected;
+        }
+        return ApplyOneSiteChannel(kraus.Operators(), random, qubit, false, &kraus);
+    }
+
   private:
     // Drawing can start an environment cache. Discard it on refusal so the next gate takes
     // the original path. Existing read caches become persistent only after a successful draw.
@@ -1034,47 +1060,45 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         }
     }
 
-    // Inspect columns as we validate the coefficients. Keep headroom for
-    // both the cancellation test and the determinant in ProjectionLike
-    // (two factors for one site, four for a pair).
-    template <int D> static bool ExtremeChannelColumn(const MatrixClass &op, bool validate = true)
+    template <int D>
+    static bool InspectChannel(const std::vector<MatrixClass> &operators, const CompiledKraus *compiled = nullptr)
     {
-        constexpr double limit = D == 2 ? 0x1p448 : 0x1p240;
-        if (op.rows() != D || op.cols() != D)
+        if (compiled)
         {
-            if (!validate)
-                return true;
-            throw std::invalid_argument(D == 2 ? "Matrix product state Kraus operators must be finite 2x2 matrices"
-                                               : "Two-qubit Kraus operators must be finite 4x4 matrices");
+            compiled->RequireArity(D == 2 ? 1 : 2);
+            return compiled->HasExtremeColumns(detail::MPSKrausPlan::ColumnLimit<D>);
         }
-        bool extreme = false;
-        for (int col = 0; col < D; ++col)
-        {
-            double maximum = 0.;
-            for (int row = 0; row < D; ++row)
-            {
-                const auto z = op.data()[col * D + row];
-                if (!std::isfinite(z.real()) || !std::isfinite(z.imag()))
-                {
-                    if (!validate)
-                        return true;
-                    throw std::invalid_argument("Kraus operators must be finite");
-                }
-                maximum = std::max(maximum, std::max(std::abs(z.real()), std::abs(z.imag())));
-            }
-            extreme |= maximum > limit || (maximum > 0. && maximum < 1. / limit);
-        }
-        return extreme;
-    }
-
-    template <int D> static bool InspectChannel(const std::vector<MatrixClass> &operators)
-    {
         if (operators.empty())
             throw std::invalid_argument("A channel must contain at least one Kraus operator");
         bool extreme = false;
         for (const auto &op : operators)
-            extreme |= ExtremeChannelColumn<D>(op);
+            extreme |= detail::MPSKrausPlan::ExtremeChannelColumn<D>(op);
         return extreme;
+    }
+
+    // Only the reach depends on column norms. Retain the original
+    // E rho E^dagger evaluation for weights, including at a draw boundary.
+    template <int D>
+    static double ChannelReach(const Eigen::Matrix<std::complex<double>, D, D> &op,
+                               const Eigen::Matrix<std::complex<double>, D, D> &rho, double weight, size_t k,
+                               const CompiledKraus *compiled)
+    {
+        double reach = 0.;
+        if (compiled && compiled->HasSafeEffects())
+        {
+            const auto &columns = compiled->ColumnWeights(k);
+            for (int a = 0; a < D; ++a)
+                reach += columns[a] * rho(a, a).real();
+            // The cached Gram diagonal can round differently from Eigen's
+            // column norm. Use the latter for every potentially doubtful
+            // weight so the threshold and its uncertainty remain unchanged.
+            if (weight > 2. * UnresolvedWeight * D * reach)
+                return D * reach;
+            reach = 0.;
+        }
+        for (int a = 0; a < D; ++a)
+            reach += op.col(a).squaredNorm() * rho(a, a).real();
+        return D * reach;
     }
 
     // Only a common positive scale cancels from the trajectory draw, its
@@ -1250,14 +1274,17 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
 
     // MeasureQubit draws 1 - uniformZeroOne(rng), so its internal draw may equal one.
     size_t ApplyOneSiteChannel(const std::vector<MatrixClass> &operators, double random, IndexType qubit,
-                               bool measurement = false)
+                               bool measurement = false, const CompiledKraus *compiled = nullptr)
     {
         if (qubit < 0 || qubit >= static_cast<IndexType>(gammas.size()))
             throw std::invalid_argument("Qubit index out of bounds");
         std::vector<MatrixClass> balanced;
-        if (InspectChannel<2>(operators))
+        if (InspectChannel<2>(operators, compiled))
+        {
             balanced = BalancedChannel(operators,
                                        [&](IndexType col) { return EmptyPhysicalSlice(Slice(gammas[qubit], col)); });
+            compiled = nullptr; // Occupied columns and their scale can differ from the original family.
+        }
         const auto &kraus = balanced.empty() ? operators : balanced;
         size_t chosen = 0;
         RunKrausStep([&]() {
@@ -1279,8 +1306,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                 const Eigen::Matrix2cd e = kraus[k];
                 const double weight = (e * rho * e.adjoint()).trace().real();
                 // The bound on the terms of that trace, 2 sum_a |column a of E|^2 rho(a, a): see UnresolvedWeight.
-                const double reach =
-                    2. * (e.col(0).squaredNorm() * rho(0, 0).real() + e.col(1).squaredNorm() * rho(1, 1).real());
+                const double reach = ChannelReach(e, rho, weight, k, compiled);
                 weights[k] = weight > 0. ? weight : 0.;
                 if (weight >= UnresolvedWeight * reach)
                     reaches[k] = -1.; // resolved
@@ -1421,34 +1447,9 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         InspectChannel<4>(kraus);
     }
 
-    // On a normalized state, the weights sum to <psi| sum_k E_k^dagger E_k |psi>. A sum within Frobenius
-    // distance 0.5 of the identity guarantees total weight of at least 0.5. The wrapper separately checks
-    // whether routing can discard the state before these operators reach it.
     static bool MayLeaveNothing(const MatrixClass *kraus, size_t count)
     {
-        Eigen::Matrix4cd sum = Eigen::Matrix4cd::Zero();
-        for (size_t k = 0; k < count; ++k)
-        {
-            // Support is only known after routing. Avoid squaring an
-            // out-of-range operator in this optional rollback shortcut.
-            if (ExtremeChannelColumn<4>(kraus[k], false))
-                return true;
-            const Eigen::Matrix4cd e = kraus[k];
-            sum.noalias() += e.adjoint() * e;
-        }
-        if ((sum - Eigen::Matrix4cd::Identity()).squaredNorm() <= 0.25)
-            return false;
-
-        // A scaled unitary or an invertible filter can also have positive weight everywhere. Leave room
-        // for rounding both in the sum of the effects and in the sampled weights. Keep extreme scales guarded.
-        const double scale = sum.diagonal().real().maxCoeff();
-        if (!sum.allFinite() || scale < std::sqrt(std::numeric_limits<double>::min()) ||
-            scale > std::sqrt(std::numeric_limits<double>::max()))
-            return true;
-        sum /= scale;
-        const double margin = 16. * (DensityRounding + count * std::numeric_limits<double>::epsilon());
-        sum.diagonal().array() -= margin;
-        return sum.llt().info() != Eigen::Success;
+        return detail::MPSKrausPlan::MayLeaveNothing(kraus, count);
     }
 
     // The same step for 4x4 operators on two neighbouring sites, `qubit` the low bit of the matrix index and
@@ -1460,13 +1461,27 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     size_t ApplyKrausOperator(const std::vector<MatrixClass> &operators, double random, IndexType qubit,
                               IndexType controllingQubit1)
     {
+        return ApplyTwoSiteChannel(operators, random, qubit, controllingQubit1, nullptr);
+    }
+
+    size_t ApplyKrausOperator(const CompiledKraus &kraus, double random, IndexType qubit, IndexType controllingQubit1)
+    {
+        return ApplyTwoSiteChannel(kraus.Operators(), random, qubit, controllingQubit1, &kraus);
+    }
+
+  private:
+    size_t ApplyTwoSiteChannel(const std::vector<MatrixClass> &operators, double random, IndexType qubit,
+                               IndexType controllingQubit1, const CompiledKraus *compiled)
+    {
         const IndexType sites = static_cast<IndexType>(gammas.size());
         if (qubit < 0 || qubit >= sites || controllingQubit1 < 0 || controllingQubit1 >= sites)
             throw std::invalid_argument("Qubit index out of bounds");
         if (std::abs(qubit - controllingQubit1) != 1)
             throw std::invalid_argument("Two-qubit Kraus operators need to act on adjacent qubits");
         RequireKrausDraw(random);
-        const bool extreme = InspectChannel<4>(operators);
+        const bool extreme = InspectChannel<4>(operators, compiled);
+        if (extreme)
+            compiled = nullptr; // Recompute the reach after balancing on the active input columns.
         const IndexType qubit1 = std::min(qubit, controllingQubit1), qubit2 = qubit1 + 1;
         // The left site is the high bit of the operators' index, unless it is `qubit`.
         const bool reversed = qubit < controllingQubit1;
@@ -1516,9 +1531,14 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             const auto &kraus = extreme ? balanced : operators;
 
             // rho(a, b) = <a| rho |b> = sum conj(theta_b) (G theta_a H^T), with G and H the environments
+            // With at most one input per output row the trace uses
+            // only populations, even if several rows use the same input.
+            const bool populationsOnly = compiled && compiled->IsRowSparse();
             Eigen::Matrix4cd rho;
+            if (populationsOnly)
+                rho.setZero();
             for (int a = 0; a < 4; ++a)
-                for (int b = 0; b < 4; ++b)
+                for (int b = populationsOnly ? a : 0; b < (populationsOnly ? a + 1 : 4); ++b)
                     rho(a, b) = theta.block(row(b), col(b), szl, szr)
                                     .conjugate()
                                     .cwiseProduct(weighted.block(row(a), col(a), szl, szr))
@@ -1531,10 +1551,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             {
                 const Eigen::Matrix4cd e = kraus[k];
                 const double w = (e * rho * e.adjoint()).trace().real();
-                double reach = 0.;
-                for (int a = 0; a < 4; ++a)
-                    reach += e.col(a).squaredNorm() * rho(a, a).real();
-                reach *= 4.;
+                const double reach = ChannelReach(e, rho, w, k, compiled);
                 weights[k] = w > 0. ? w : 0.;
                 if (w >= UnresolvedWeight * reach)
                     reaches[k] = -1.; // resolved
@@ -1678,6 +1695,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         return chosen;
     }
 
+  public:
     // Whether the chain keeps explicit environments instead of the canonical form (see above).
     bool InGaugeMode() const
     {
@@ -1721,29 +1739,11 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     }
 
   private:
-    enum class ScalarAction
-    {
-        Other,
-        Identity,
-        Swap01
-    };
+    using ScalarAction = detail::MPSKrausPlan::ScalarAction;
 
-    // Pair only. The physical simulator also uses an identity to split a
-    // specific bond. A logical operation must match every entry exactly.
     static ScalarAction ClassifyScalarAction(const MatrixClass &matrix)
     {
-        const auto c = matrix(0, 0);
-        if (matrix(3, 3) != c || !std::isfinite(c.real()) || !std::isfinite(c.imag()))
-            return ScalarAction::Other;
-        const bool swap = matrix(1, 1) != c;
-        for (int j = 0; j < 4; ++j)
-        {
-            const int row = swap && (j == 1 || j == 2) ? 3 - j : j;
-            for (int i = 0; i < 4; ++i)
-                if (matrix(i, j) != (i == row ? c : std::complex<double>{}))
-                    return ScalarAction::Other;
-        }
-        return swap ? ScalarAction::Swap01 : ScalarAction::Identity;
+        return detail::MPSKrausPlan::ClassifyScalarAction(matrix);
     }
 
     // A one-site unitary cancels against its adjoint in every Gram containing the site. A matrix accepted
@@ -4156,7 +4156,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     static constexpr double UnresolvedWeight = 1e-3;
     // The relative rounding assumed in the entries of a density matrix taken through the environments: times the
     // reach of an operator, how far the weight computed from it can be from the true one.
-    static constexpr double DensityRounding = 1e-12;
+    static constexpr double DensityRounding = detail::MPSKrausPlan::DensityRounding;
     // The relative rounding of a tensor entry after a local operator. A weight read on the canonical form that is
     // below its square times the reach is the rounding of entries that cancel exactly, and counts as none.
     static constexpr double AmplitudeRounding = 64. * 2.220446049250313e-16;
