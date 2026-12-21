@@ -494,6 +494,97 @@ inline void NoiseAfterGates()
     }
 }
 
+inline void RepairAfterJump()
+{
+    using namespace TensorNetworkRegression;
+    using namespace TensorNetworks;
+    constexpr unsigned n = 10;
+    Matrix stay = Pauli('I'), jump = Matrix::Zero(2, 2);
+    stay(1, 1) = .8;
+    jump(0, 1) = .6;
+    const std::vector<Matrix> damping{stay, jump};
+    const CompiledKraus channel(damping);
+    for (bool bounded : {false, true})
+        for (bool remote : {false, true})
+        {
+            MPSSimulator raw(n), compiled(n), control(n);
+            std::vector<TensorCut> cuts[3];
+            MPSSimulator *sims[]{&raw, &compiled, &control};
+            for (unsigned i = 0; i < 3; ++i)
+            {
+                auto &sim = *sims[i];
+                sim.setLimitBondDimension(8);
+                sim.SetPairRoutingMode(2);
+                if (bounded)
+                    sim.SetEnvironmentCacheBytes(0);
+                for (unsigned layer = 0; layer < 12; ++layer)
+                    for (unsigned q = layer % 2; q + 1 < n; q += 2)
+                        sim.ApplyGate(Gate(Unitary(4, n * layer + q), q, q + 1));
+                sim.setCutObserver([&, i](const auto &cut) { cuts[i].push_back(cut); });
+            }
+            QubitRegister<> ref(n);
+            ref.setRegisterStorage(raw.getRegisterStorage());
+            const auto noise = [&](unsigned q, double draw) {
+                const auto k = control.ApplyKrausOperator(damping, draw, q);
+                Require(raw.ApplyKrausOperator(damping, draw, q) == k &&
+                            compiled.ApplyKrausOperator(channel, draw, q) == k,
+                        "Branch changed after a jump");
+                return k;
+            };
+            // Projecting the last site leaves too few suffix rows for
+            // bond 6. A second jump at the first site also shortens the
+            // opposite end, outside the interval of the right repair.
+            for (unsigned q : {n - 1, 0U})
+            {
+                if (q == 0 && !remote)
+                    continue;
+                constexpr double draw = .999999;
+                Require(noise(q, draw) == 1 && ref.ApplyKrausOperator(damping, draw, q) == 1,
+                        "Failed to prepare a projected boundary");
+            }
+
+            // A zero threshold disables the local retry but retains all
+            // positive singular values up to the same cap.
+            control.setLimitEntanglement(0.);
+            const Gate gate(Unitary(4, 873), 5, 6);
+            ref.ApplyGate(gate);
+            for (auto *sim : sims)
+                sim->ApplyGate(gate);
+            control.dontLimitEntanglement();
+            for (auto *sim : {&raw, &compiled})
+            {
+                const auto state = std::static_pointer_cast<MPSSimulatorState>(sim->getState());
+                Require(state->filteredGauge == !remote, "Unexpected repair path for a projected suffix");
+                Close(sim->getRegisterStorage(), ref.getRegisterStorage(), "Repair changed the retained state");
+            }
+            Require(cuts[2].size() == 1, "Gauge repair reported an extra truncation");
+            for (unsigned step = 0; step < 4; ++step)
+            {
+                noise(step % 2 ? 6 : 5, .15);
+                for (auto *sim : {&raw, &compiled})
+                {
+                    Require(sim->getQubitsMap() == control.getQubitsMap() &&
+                                sim->getBondDimensions() == control.getBondDimensions(),
+                            "Repair changed a subsequent rank or route");
+                    Close(sim->getRegisterStorage(), control.getRegisterStorage(), "Stale environment after repair");
+                }
+                if (step < 3)
+                    for (auto *sim : sims)
+                        sim->ApplyGate(Gate(Unitary(4, 215 + step), step, n - 1 - step));
+            }
+            for (unsigned i : {0U, 1U})
+            {
+                Require(cuts[i].size() == cuts[2].size(), "Repair changed the number of cuts");
+                for (size_t j = 0; j < cuts[i].size(); ++j)
+                {
+                    const auto &a = cuts[i][j], &b = cuts[2][j];
+                    Require(a.bond == b.bond && a.retainedRank == b.retainedRank, "Repair changed a cut");
+                    Close(a.discardedWeight, b.discardedWeight, "Repair changed the discarded weight");
+                }
+            }
+        }
+}
+
 inline void SplitPopulationBoundary()
 {
     using namespace TensorNetworkRegression;
@@ -679,6 +770,7 @@ inline bool Run()
         ScaledChannels();
         CompiledTruncation();
         NoiseAfterGates();
+        RepairAfterJump();
         SplitPopulationBoundary();
         SaturatedTrajectory();
         CorrelatedNoise();
