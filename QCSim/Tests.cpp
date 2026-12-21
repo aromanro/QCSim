@@ -6,6 +6,7 @@
 #include "Tests.h"
 #undef TESTS_CPP_
 
+#include "CompiledKrausTests.h"
 #include "QubitRegister.h"
 #include "StructuredGateRegressionTests.h"
 
@@ -759,6 +760,8 @@ bool checkExpectationValuesStatevector()
 bool basicTests()
 {
     bool res = registerMeasurementsTests();
+    if (res)
+        res = QC::CompiledKrausTests::Run<QC::QubitRegister<>>();
     if (res)
         res = checkGates();
     if (res)

@@ -349,6 +349,7 @@
     <ClInclude Include="QCSim\ExtendedStabilizer.h" />
     <ClInclude Include="QCSim\FFT.h" />
     <ClInclude Include="QCSim\Frame.h" />
+    <ClInclude Include="QCSim\CompiledKraus.h" />
     <ClInclude Include="QCSim\FrameKraus.h" />
     <ClInclude Include="QCSim\KrausDraw.h" />
     <ClInclude Include="QCSim\Function.h" />
@@ -379,10 +380,12 @@
     <ClInclude Include="QCSim\MPOSimulatorInterface.h" />
     <ClInclude Include="QCSim\MPOSimulatorRegressionTests.h" />
     <ClInclude Include="QCSim\MPSCompressionTests.h" />
+    <ClInclude Include="QCSim\CompiledKrausTests.h" />
     <ClInclude Include="QCSim\MPSKrausBoundaryTests.h" />
     <ClInclude Include="QCSim\MPSMeasurementTests.h" />
     <ClInclude Include="QCSim\MPSPlacementTests.h" />
     <ClInclude Include="QCSim\MPSThreeSiteAuditTests.h" />
+    <ClInclude Include="QCSim\MPSKraus.h" />
     <ClInclude Include="QCSim\MPSSimulator.h" />
     <ClInclude Include="QCSim\MPSSimulatorBase.h" />
     <ClInclude Include="QCSim\MPSSimulatorImpl.h" />
@@ -448,6 +451,7 @@
     <ClInclude Include="QCSim\TensorBondSVD.h" />
     <ClInclude Include="QCSim\TensorNetworkRegressionTests.h" />
     <ClInclude Include="QCSim\TensorPauli.h" />
+    <ClInclude Include="QCSim\TensorRouting.h" />
     <ClInclude Include="QCSim\TensorSampling.h" />
     <ClInclude Include="QCSim\TableTrain.h" />
     <ClInclude Include="QCSim\ThreeSiteTensor.h" />

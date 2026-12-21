@@ -42,6 +42,7 @@ class MPSSimulatorBaseState : public MPSSimulatorStateInterface
     // Persistent trajectories can carry noncanonical tensors. Rebuild their
     // environments lazily after restore, without storing the dense matrices.
     bool persistentGauge = false;
+    bool filteredGauge = false;
 };
 
 // this is separated from the actual simulator to reduce the class complexity

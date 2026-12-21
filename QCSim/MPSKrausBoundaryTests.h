@@ -1,6 +1,7 @@
 #pragma once
 
 #include "MPSSimulator.h"
+#include "QubitRegister.h"
 #include "TensorNetworkRegressionTests.h"
 
 #include <iostream>
@@ -363,6 +364,403 @@ inline void ScaledChannels()
     }
 }
 
+inline void CompiledTruncation()
+{
+    using namespace TensorNetworkRegression;
+    constexpr unsigned n = 12;
+    const std::vector<Matrix> family{.8 * Pauli('I'), .6 * Pauli('X')};
+    const CompiledKraus channel(family);
+    Matrix stay = Pauli('I'), jump = Matrix::Zero(2, 2);
+    stay(1, 1) = .8;
+    jump(0, 1) = .6;
+    const std::vector<Matrix> damping{stay, jump};
+    const CompiledKraus damp(damping);
+    const auto check = [&](unsigned cap, unsigned seed, bool mixed = false) {
+        TensorNetworks::MPSSimulator raw(n), compiled(n), control(n);
+        for (auto *sim : {&raw, &compiled, &control})
+            if (cap)
+            {
+                sim->setLimitBondDimension(cap);
+                sim->SetPairRoutingMode(mixed ? 2 : 1);
+            }
+            else
+                sim->setLimitEntanglement(1E-3);
+
+        // A null direction can change the next meeting point before it
+        // affects the state. Check the route as well as the final vector.
+        std::mt19937 pairs(seed);
+        for (unsigned step = 0; step < 20; ++step)
+        {
+            const unsigned q = pairs() % n;
+            unsigned other = pairs() % (n - 1);
+            if (other >= q)
+                ++other;
+            const Gate gate(Unitary(4, 100 * seed + step), q, other);
+            for (auto *sim : {&raw, &compiled, &control})
+                sim->ApplyGate(gate);
+            const double draw = step % 2 ? .2 : .8;
+            const size_t selected = draw < .64 ? 0 : 1;
+            // A singleton at the lower boundary always uses the density
+            // calculation, independent of both constant-draw shortcuts.
+            control.ApplyKrausOperator({family[selected]}, 0., q);
+            Require(raw.ApplyKrausOperator(family, draw, q) == selected &&
+                        compiled.ApplyKrausOperator(channel, draw, q) == selected,
+                    "Local noise changed the selected branch under truncation");
+            if (mixed && step % 5 == 4)
+            {
+                constexpr double draws[]{.94, .18, .79, .51};
+                const double u = draws[step / 5];
+                const auto expected = control.ApplyKrausOperator(damping, u, other);
+                Require(raw.ApplyKrausOperator(damping, u, other) == expected &&
+                            compiled.ApplyKrausOperator(damp, u, other) == expected,
+                        "Damping changed the selected branch after a unitary draw");
+            }
+            for (auto *sim : {&raw, &compiled})
+                Require(sim->getBondDimensions() == control.getBondDimensions() &&
+                            sim->getQubitsMap() == control.getQubitsMap(),
+                        "Local noise changed MPS bond dimensions or routing under truncation");
+        }
+        for (auto *sim : {&raw, &compiled})
+            Close(sim->getRegisterStorage(), control.getRegisterStorage(),
+                  "Local noise changed the truncated MPS trajectory");
+    };
+    check(2, 5);
+    check(4, 41);
+    check(0, 2);
+    // The first jump follows a newly saturated cap-two split. Its
+    // rounding can affect a much later rank and routing decision.
+    check(2, 1, true);
+}
+
+inline void NoiseAfterGates()
+{
+    using namespace TensorNetworkRegression;
+    constexpr unsigned n = 8;
+    const Matrix id = Pauli('I');
+    const std::vector<Matrix> paulis{std::sqrt(.85) * id, std::sqrt(.05) * Pauli('X'), std::sqrt(.05) * Pauli('Y'),
+                                     std::sqrt(.05) * Pauli('Z')};
+    Matrix stay = id, jump = Matrix::Zero(2, 2);
+    stay(1, 1) = .8;
+    jump(0, 1) = .6;
+    const std::vector<Matrix> damping{stay, jump};
+    const CompiledKraus depolarize(paulis), damp(damping);
+    for (bool bounded : {false, true})
+    {
+        TensorNetworks::MPSSimulator raw(n), compiled(n), control(n);
+        for (auto *sim : {&raw, &compiled, &control})
+        {
+            sim->setLimitBondDimension(4);
+            if (bounded)
+                sim->SetEnvironmentCacheBytes(0);
+            for (unsigned layer = 0; layer < 8; ++layer)
+                for (unsigned q = layer % 2; q + 1 < n; q += 2)
+                    sim->ApplyGate(Gate(Unitary(4, n * layer + q), q, q + 1));
+        }
+
+        QubitRegister<> ref(n);
+        for (unsigned step = 0; step < 24; ++step)
+        {
+            const unsigned left = (5 * step) % (n - 1), right = left + 1;
+            const Gate gate(Unitary(4, 731 + step), left, right);
+            for (auto *sim : {&raw, &compiled, &control})
+                sim->ApplyGate(gate);
+            // Compare the noise itself at the retained state of the
+            // split. A separate MPS checks the effect on later cuts.
+            ref.setRegisterStorage(raw.getRegisterStorage());
+            const unsigned target = step % 2 ? right : left;
+            const bool decay = step >= 12;
+            const auto &ops = decay ? damping : paulis;
+            const auto &channel = decay ? damp : depolarize;
+            const double draws[]{.2, .88, .92, .99};
+            const double draw = draws[step % 4];
+            const auto branch = ref.ApplyKrausOperator(ops, draw, target);
+            // Disable only the local shortcut for the control draw.
+            control.setLimitEntanglement(0.);
+            const auto expected = control.ApplyKrausOperator(ops, draw, target);
+            control.dontLimitEntanglement();
+            Require(branch == expected && raw.ApplyKrausOperator(ops, draw, target) == expected &&
+                        compiled.ApplyKrausOperator(channel, draw, target) == expected,
+                    "Noise selected the wrong branch after a pair split");
+            for (auto *sim : {&raw, &compiled})
+            {
+                Require(sim->getBondDimensions() == control.getBondDimensions() &&
+                            sim->getQubitsMap() == control.getQubitsMap(),
+                        "Noise changed a subsequent split or route");
+                Close(sim->getRegisterStorage(), ref.getRegisterStorage(), "Noise changed the retained amplitudes");
+                Close(sim->getRegisterStorage(), control.getRegisterStorage(),
+                      "Post-gate noise changed the trajectory");
+            }
+        }
+    }
+}
+
+inline void RepairAfterJump()
+{
+    using namespace TensorNetworkRegression;
+    using namespace TensorNetworks;
+    constexpr unsigned n = 10;
+    Matrix stay = Pauli('I'), jump = Matrix::Zero(2, 2);
+    stay(1, 1) = .8;
+    jump(0, 1) = .6;
+    const std::vector<Matrix> damping{stay, jump};
+    const CompiledKraus channel(damping);
+    for (bool bounded : {false, true})
+        for (bool remote : {false, true})
+        {
+            MPSSimulator raw(n), compiled(n), control(n);
+            std::vector<TensorCut> cuts[3];
+            MPSSimulator *sims[]{&raw, &compiled, &control};
+            for (unsigned i = 0; i < 3; ++i)
+            {
+                auto &sim = *sims[i];
+                sim.setLimitBondDimension(8);
+                sim.SetPairRoutingMode(2);
+                if (bounded)
+                    sim.SetEnvironmentCacheBytes(0);
+                for (unsigned layer = 0; layer < 12; ++layer)
+                    for (unsigned q = layer % 2; q + 1 < n; q += 2)
+                        sim.ApplyGate(Gate(Unitary(4, n * layer + q), q, q + 1));
+                sim.setCutObserver([&, i](const auto &cut) { cuts[i].push_back(cut); });
+            }
+            QubitRegister<> ref(n);
+            ref.setRegisterStorage(raw.getRegisterStorage());
+            const auto noise = [&](unsigned q, double draw) {
+                const auto k = control.ApplyKrausOperator(damping, draw, q);
+                Require(raw.ApplyKrausOperator(damping, draw, q) == k &&
+                            compiled.ApplyKrausOperator(channel, draw, q) == k,
+                        "Branch changed after a jump");
+                return k;
+            };
+            // Projecting the last site leaves too few suffix rows for
+            // bond 6. A second jump at the first site also shortens the
+            // opposite end, outside the interval of the right repair.
+            for (unsigned q : {n - 1, 0U})
+            {
+                if (q == 0 && !remote)
+                    continue;
+                constexpr double draw = .999999;
+                Require(noise(q, draw) == 1 && ref.ApplyKrausOperator(damping, draw, q) == 1,
+                        "Failed to prepare a projected boundary");
+            }
+
+            // A zero threshold disables the local retry but retains all
+            // positive singular values up to the same cap.
+            control.setLimitEntanglement(0.);
+            const Gate gate(Unitary(4, 873), 5, 6);
+            ref.ApplyGate(gate);
+            for (auto *sim : sims)
+                sim->ApplyGate(gate);
+            control.dontLimitEntanglement();
+            for (auto *sim : {&raw, &compiled})
+            {
+                const auto state = std::static_pointer_cast<MPSSimulatorState>(sim->getState());
+                Require(state->filteredGauge == !remote, "Unexpected repair path for a projected suffix");
+                Close(sim->getRegisterStorage(), ref.getRegisterStorage(), "Repair changed the retained state");
+            }
+            Require(cuts[2].size() == 1, "Gauge repair reported an extra truncation");
+            for (unsigned step = 0; step < 4; ++step)
+            {
+                noise(step % 2 ? 6 : 5, .15);
+                for (auto *sim : {&raw, &compiled})
+                {
+                    Require(sim->getQubitsMap() == control.getQubitsMap() &&
+                                sim->getBondDimensions() == control.getBondDimensions(),
+                            "Repair changed a subsequent rank or route");
+                    Close(sim->getRegisterStorage(), control.getRegisterStorage(), "Stale environment after repair");
+                }
+                if (step < 3)
+                    for (auto *sim : sims)
+                        sim->ApplyGate(Gate(Unitary(4, 215 + step), step, n - 1 - step));
+            }
+            for (unsigned i : {0U, 1U})
+            {
+                Require(cuts[i].size() == cuts[2].size(), "Repair changed the number of cuts");
+                for (size_t j = 0; j < cuts[i].size(); ++j)
+                {
+                    const auto &a = cuts[i][j], &b = cuts[2][j];
+                    Require(a.bond == b.bond && a.retainedRank == b.retainedRank, "Repair changed a cut");
+                    Close(a.discardedWeight, b.discardedWeight, "Repair changed the discarded weight");
+                }
+            }
+        }
+}
+
+inline void SplitPopulationBoundary()
+{
+    using namespace TensorNetworkRegression;
+    // A small common scale drift must cancel in the draw. Recovering a
+    // small population as 1 minus the large one can reverse this choice.
+    const Matrix id = Pauli('I');
+    Matrix rotate = Matrix::Identity(4, 4);
+    rotate(0, 0) = rotate(3, 3) = std::sqrt(.002);
+    rotate(3, 0) = std::sqrt(.998);
+    rotate(0, 3) = -rotate(3, 0);
+    Matrix zero = Matrix::Zero(2, 2), one = zero;
+    zero(0, 0) = 1.;
+    one(1, 1) = std::sqrt(.002 / .998);
+    const std::vector<Matrix> ops{zero, one};
+    for (bool prepared : {false, true})
+    {
+        TensorNetworks::MPSSimulatorImpl sim(2);
+        sim.setLimitBondDimension(2);
+        sim.ApplyKrausOperator({id}, 0., 0);
+        sim.ApplyGate(Gate(rotate), 0, 1);
+        const Gate almostIdentity((1. + 0x1p-49) * id);
+        for (int i = 0; i < 4096; ++i)
+            sim.ApplyGate(almostIdentity, 0);
+        constexpr double draw = .5 - 1E-9;
+        const auto chosen =
+            prepared ? sim.ApplyKrausOperator(CompiledKraus(ops), draw, 0) : sim.ApplyKrausOperator(ops, draw, 0);
+        Require(chosen == 0, "A complementary population changed an incomplete-channel draw");
+        Close(sim.SquaredNorm(), 1., "Postselection after a split lost normalization");
+    }
+}
+
+inline void SaturatedTrajectory()
+{
+    using namespace TensorNetworkRegression;
+    constexpr unsigned n = 8;
+    TensorNetworks::MPSSimulator raw(n), compiled(n);
+    for (auto *sim : {&raw, &compiled})
+    {
+        sim->setLimitBondDimension(4);
+        sim->SetEnvironmentCacheBytes(0);
+        for (unsigned layer = 0; layer < 8; ++layer)
+            for (unsigned q = layer % 2; q + 1 < n; q += 2)
+                sim->ApplyGate(Gate(Unitary(4, n * layer + q), q, q + 1));
+    }
+    const auto bonds = raw.getBondDimensions();
+    Require(bonds == decltype(bonds){2, 4, 4, 4, 4, 4, 2}, "Test chain did not fill its bond limit");
+    // Start the exact reference after the intentional truncations. The
+    // local noise that follows should incur no further fidelity loss.
+    QubitRegister<> ref(n);
+    ref.setRegisterStorage(raw.getRegisterStorage());
+    const Matrix id = Pauli('I'), x = Pauli('X'), y = Pauli('Y'), z = Pauli('Z');
+    std::vector<Matrix> ops(17, Matrix::Zero(2, 2));
+    ops[1] = .5 * id;
+    ops[4] = Complex(0., .5) * x;
+    ops[9] = .5 * y;
+    ops[16] = .5 * z;
+    const CompiledKraus channel(ops);
+    constexpr unsigned seed = 193;
+    raw.SetSeed(seed);
+    compiled.SetSeed(seed);
+    std::mt19937_64 engine(seed);
+    std::uniform_real_distribution<double> uniform(0., 1.);
+    for (unsigned j = 0; j < 32; ++j)
+    {
+        const unsigned q = (j * 5) % n;
+        const bool seeded = j % 2;
+        const double draw = seeded ? uniform(engine) : (j % 8 + 1.) / 8.;
+        const auto chosen = ref.ApplyKrausOperator(ops, draw, q);
+        const auto a = seeded ? raw.ApplyKrausOperatorSeeded(ops, q) : raw.ApplyKrausOperator(ops, draw, q);
+        const auto b =
+            seeded ? compiled.ApplyKrausOperatorSeeded(channel, q) : compiled.ApplyKrausOperator(channel, draw, q);
+        Require(a == chosen && b == chosen, "Capped Pauli noise changed the draw or RNG stream");
+    }
+    for (auto *sim : {&raw, &compiled})
+        Close(sim->getRegisterStorage(), ref.getRegisterStorage(), "Capped draws lost normalization or phase");
+    // A snapshot imports actual tensors. Stored bond dimensions alone
+    // cannot certify their norm, even in a previously unitary trajectory.
+    for (auto *sim : {&raw, &compiled})
+    {
+        auto state = std::static_pointer_cast<TensorNetworks::MPSSimulatorState>(sim->getState());
+        auto &gamma = state->gammas[3];
+        for (Eigen::Index i = 0; i < gamma.size(); ++i)
+            gamma.data()[i] *= 2.;
+        sim->setState(state);
+    }
+    raw.ApplyKrausOperator(ops, .125, 3);
+    compiled.ApplyKrausOperator(channel, .125, 3);
+    for (auto *sim : {&raw, &compiled})
+        Close(sim->getRegisterStorage(), ref.getRegisterStorage(), "Capped draws trusted the scale of a snapshot");
+
+    Matrix stay = id, jump = Matrix::Zero(2, 2);
+    stay(1, 1) = .8;
+    jump(0, 1) = .6;
+    const std::vector<Matrix> damping{stay, jump};
+    const auto branch = ref.ApplyKrausOperator(damping, .05, 3);
+    Require(raw.ApplyKrausOperator(damping, .05, 3) == branch &&
+                compiled.ApplyKrausOperator(CompiledKraus(damping), .05, 3) == branch,
+            "Damping used a stale environment after repeated capped noise");
+    for (auto *sim : {&raw, &compiled})
+    {
+        Require(sim->getBondDimensions() == bonds, "Local noise changed the saturated bond dimensions");
+        Close(sim->getRegisterStorage(), ref.getRegisterStorage(), "Capped noise lost amplitude or phase");
+    }
+
+    // Both an attenuation and a jump can leave full-sized bonds with
+    // stale spectra. Clones and saved checkpoints must remember this.
+    const auto filtered = [](const auto &sim) {
+        return std::static_pointer_cast<TensorNetworks::MPSSimulatorState>(sim.getState())->filteredGauge;
+    };
+    Require(filtered(raw) && filtered(compiled), "Damping left remote spectra trusted");
+    raw.ApplyKrausOperator({jump}, .5, 3);
+    raw.SaveState();
+    auto clone = raw.Clone();
+    Require(filtered(*clone), "Clone lost the projection guard");
+    clone->ReCanonicalize();
+    Require(!filtered(*clone), "A canonical sweep kept the projection guard");
+    clone->RestoreState();
+    Require(filtered(*clone), "Restoring a projected checkpoint lost its guard");
+    raw.ApplyKrausOperator(ops, .4, 2);
+    clone->ApplyKrausOperator(channel, .4, 2);
+    Close(raw.getRegisterStorage(), clone->getRegisterStorage(), "Noise changed after a projected checkpoint");
+}
+
+inline void CorrelatedNoise()
+{
+    using namespace TensorNetworkRegression;
+    const Matrix id = Matrix::Identity(4, 4);
+    Matrix yz = Matrix::Zero(4, 4);
+    yz.topRightCorner(2, 2) = Complex(0., -1.) * Pauli('Z');
+    yz.bottomLeftCorner(2, 2) = Complex(0., 1.) * Pauli('Z');
+    // CZ agrees with a Pauli on its first three columns only.
+    Matrix cz = id;
+    cz(3, 3) = -1.;
+    TensorNetworks::MPSSimulator raw(2), compiled(2);
+    QubitRegister<> ref(2);
+    raw.setLimitBondDimension(2);
+    compiled.setLimitBondDimension(2);
+    for (int q = 0; q < 2; ++q)
+    {
+        const Gates::HadamardGate<> h;
+        ref.ApplyGate(h, q);
+        raw.ApplyGate(h, q);
+        compiled.ApplyGate(h, q);
+    }
+    for (const auto &op : {yz, cz})
+    {
+        const std::vector<Matrix> ops{id, op};
+        const auto chosen = ref.ApplyKrausOperator(ops, .75, 1, 0);
+        Require(chosen == 1 && raw.ApplyKrausOperator(ops, .75, 1, 0) == chosen &&
+                    compiled.ApplyKrausOperator(CompiledKraus(ops), .75, 1, 0) == chosen,
+                "Correlated noise selected the wrong operator");
+        Close(raw.getRegisterStorage(), ref.getRegisterStorage(), "Incorrect raw Pauli pair classification");
+        Close(compiled.getRegisterStorage(), ref.getRegisterStorage(), "Incorrect compiled pair classification");
+    }
+
+    // Only |11> damps. Neither wire is a spectator.
+    Matrix stay = id, jump = Matrix::Zero(4, 4);
+    stay(3, 3) = .8;
+    jump(0, 3) = .6;
+    const std::vector<Matrix> damping{stay, jump};
+    const CompiledKraus channel(damping);
+    for (double draw : {.1, .99999})
+    {
+        const Gate gate(Unitary(4, 849), 0, 1);
+        ref.ApplyGate(gate);
+        raw.ApplyGate(gate);
+        compiled.ApplyGate(gate);
+        const auto expected = ref.ApplyKrausOperator(damping, draw, 0, 1);
+        Require(raw.ApplyKrausOperator(damping, draw, 0, 1) == expected &&
+                    compiled.ApplyKrausOperator(channel, draw, 0, 1) == expected,
+                "Correlated damping selected the wrong operator");
+        Close(raw.getRegisterStorage(), ref.getRegisterStorage(), "Incorrect raw correlated damping");
+        Close(compiled.getRegisterStorage(), ref.getRegisterStorage(), "Incorrect compiled correlated damping");
+    }
+}
+
 inline bool Run()
 {
     using namespace TensorNetworkRegression;
@@ -370,6 +768,12 @@ inline bool Run()
     try
     {
         ScaledChannels();
+        CompiledTruncation();
+        NoiseAfterGates();
+        RepairAfterJump();
+        SplitPopulationBoundary();
+        SaturatedTrajectory();
+        CorrelatedNoise();
         RecoverWeakBond();
         SampleRotatedWeakBond();
         SampleRareOne();
