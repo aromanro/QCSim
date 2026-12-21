@@ -777,7 +777,7 @@ class QubitRegister : public QubitRegisterCalculator<VectorClass, MatrixClass>,
             {
                 // A register may be unnormalized. Even a state-independent
                 // draw needs its actual norm to scale the selected image.
-                const double norm = registerStorage.squaredNorm();
+                const double norm = BaseClass::StateSquaredNorm(registerStorage, UseMultithreading());
                 const double weight = norm * compiled->ColumnWeights(k)[0];
                 if (std::isnormal(norm) && std::isnormal(weight))
                     return ApplyResolvedKraus<Qubits>(kraus, random, qubits, k, weight);

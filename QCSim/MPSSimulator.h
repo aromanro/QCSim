@@ -710,16 +710,16 @@ class MPSSimulator : public MPSSimulatorInterface,
     bool TryLocalTrajectory(const CompiledKraus &kraus, double random, IndexType qubit, IndexType other, size_t &chosen)
     {
         kraus.RequireArity(2);
-        // I also has a spectator. Its scalar shortcut must still take precedence.
-        const bool scalar = kraus.IsScalarFamily();
-        const int bit = kraus.SpectatorBit();
+        const auto &plan = kraus.MPSPlan();
+        // The scalar shortcut takes precedence when both wires carry the identity.
+        const bool scalar = plan.scalar;
+        const int bit = plan.spectator;
         if (!scalar && bit >= 0)
         {
-            chosen = impl.ApplyKrausOperator(kraus.Reduced(), random, qubitsMap[bit ? qubit : other]);
+            chosen = impl.ApplyKrausOperator(*plan.reduced, random, qubitsMap[bit ? qubit : other]);
             return true;
         }
 
-        const auto &plan = kraus.MPSPlan();
         if (!scalar && plan.factors.empty())
             return false;
         chosen = plan.Draw(random);

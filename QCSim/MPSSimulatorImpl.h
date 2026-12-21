@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CompiledKraus.h"
+#include "MPSKraus.h"
 #include "MPSSimulatorBase.h"
 #include "StructuredGateOperations.h"
 #include "TableTrain.h"
@@ -1030,7 +1031,10 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
     {
         RequireKrausDraw(random);
         kraus.RequireArity(1);
-        const size_t selected = kraus.TryConstantDraw(random);
+        // With truncation enabled, even a local unitary must enter the
+        // same gauge as a raw Kraus step. Otherwise a later split can
+        // retain null directions, changing bond sizes and routing.
+        const size_t selected = limitSize || limitEntanglement ? kraus.size() : kraus.TryConstantDraw(random);
         if (selected < kraus.size())
         {
             if (qubit < 0 || qubit >= static_cast<IndexType>(gammas.size()))

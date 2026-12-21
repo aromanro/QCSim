@@ -1,5 +1,6 @@
 #pragma once
 
+#include "CompiledKraus.h"
 #include "TensorFactors.h"
 
 #include <Eigen/Cholesky>
@@ -188,9 +189,20 @@ struct MPSKrausPlan
         return sum.llt().info() != Eigen::Success;
     }
 
-    void Prepare(const std::vector<MatrixClass> &ops, bool scalarFamily)
+    explicit MPSKrausPlan(const CompiledKraus &channel)
     {
-        if (scalarFamily)
+        const auto &ops = channel.Operators();
+        // On one site only the constant draw shortcut requests a plan.
+        if (channel.GetNrQubits() == 1)
+        {
+            unitaries.resize(ops.size());
+            for (size_t k = 0; k < ops.size(); ++k)
+                if (const double w = channel.ColumnWeights(k)[0]; w > 0.)
+                    unitaries[k] = ops[k] / std::sqrt(w);
+            return;
+        }
+        scalar = IsScalarFamily(ops);
+        if (scalar)
         {
             double peak;
             InspectScalars(ops, first, peak);
@@ -199,6 +211,20 @@ struct MPSKrausPlan
         }
         else
         {
+            for (int bit = 0; bit < 2; ++bit)
+            {
+                std::vector<MatrixClass> local(ops.size());
+                size_t k = 0;
+                while (k < ops.size() && DropSpectator(ops[k], bit, &local[k]))
+                    ++k;
+                if (k == ops.size())
+                {
+                    spectator = bit;
+                    reduced = std::make_unique<const CompiledKraus>(std::move(local));
+                    return;
+                }
+            }
+
             MatrixClass unit, local[3];
             std::vector<double> gains;
             std::vector<Pair> products;
@@ -236,6 +262,9 @@ struct MPSKrausPlan
         return it == cuts.end() ? last : size_t(it - cuts.begin());
     }
 
+    bool scalar = false;
+    int spectator = -1;
+    std::unique_ptr<const CompiledKraus> reduced;
     size_t first = 0, last = 0;
     std::vector<double> cuts;
     std::vector<MatrixClass> unitaries;
@@ -243,3 +272,8 @@ struct MPSKrausPlan
     bool mayLeaveNothing = true;
 };
 } // namespace QC::TensorNetworks::detail
+
+inline const QC::TensorNetworks::detail::MPSKrausPlan &QC::CompiledKraus::MPSPlan() const
+{
+    return data->mps.Get(*this);
+}

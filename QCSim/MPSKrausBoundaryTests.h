@@ -363,6 +363,49 @@ inline void ScaledChannels()
     }
 }
 
+inline void CompiledTruncation()
+{
+    using namespace TensorNetworkRegression;
+    constexpr unsigned n = 12;
+    const std::vector<Matrix> family{.8 * Pauli('I'), .6 * Pauli('X')};
+    const CompiledKraus channel(family);
+    for (bool cap : {true, false})
+    {
+        TensorNetworks::MPSSimulator raw(n), compiled(n);
+        for (auto *sim : {&raw, &compiled})
+            if (cap)
+            {
+                sim->setLimitBondDimension(4);
+                sim->SetPairRoutingMode(1);
+            }
+            else
+                sim->setLimitEntanglement(1E-3);
+
+        // A null direction can change the next meeting point before it
+        // affects the state. Check the route as well as the final vector.
+        const unsigned seed = cap ? 41 : 2;
+        std::mt19937 pairs(seed);
+        for (unsigned step = 0; step < 20; ++step)
+        {
+            const unsigned q = pairs() % n;
+            unsigned other = pairs() % (n - 1);
+            if (other >= q)
+                ++other;
+            const Gate gate(Unitary(4, 100 * seed + step), q, other);
+            raw.ApplyGate(gate);
+            compiled.ApplyGate(gate);
+            const double draw = step % 2 ? .2 : .8;
+            Require(raw.ApplyKrausOperator(family, draw, q) == compiled.ApplyKrausOperator(channel, draw, q),
+                    "Compiled local noise changed the selected branch under truncation");
+            Require(raw.getBondDimensions() == compiled.getBondDimensions() &&
+                        raw.getQubitsMap() == compiled.getQubitsMap(),
+                    "Compiled local noise changed MPS bond dimensions or routing under truncation");
+        }
+        Close(raw.getRegisterStorage(), compiled.getRegisterStorage(),
+              "Compiled local noise changed the truncated MPS trajectory");
+    }
+}
+
 inline bool Run()
 {
     using namespace TensorNetworkRegression;
@@ -370,6 +413,7 @@ inline bool Run()
     try
     {
         ScaledChannels();
+        CompiledTruncation();
         RecoverWeakBond();
         SampleRotatedWeakBond();
         SampleRareOne();

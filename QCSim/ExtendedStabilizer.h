@@ -854,10 +854,11 @@ class ExtendedStabilizer
         return ApplyFrameKraus(kraus, random, qubits, arity, nullptr, kraus.size());
     }
 
-    template <unsigned Arity> size_t DrawSparseKraus(const CompiledKraus &channel, double random, const size_t *qubits)
+    template <unsigned Arity>
+    size_t DrawSparseKraus(const detail::FrameKrausPlan &plan, double random, const size_t *qubits)
     {
-        return channel.TrySparseDraw<Arity>(random, frames.front().GetFrameSize(),
-                                            [&] { return JointPopulations<Arity>(qubits); });
+        return plan.TrySparseDraw<Arity>(random, frames.front().GetFrameSize(),
+                                         [&] { return JointPopulations<Arity>(qubits); });
     }
 
     size_t ApplyKraus(const CompiledKraus &channel, double random, const size_t *qubits, unsigned arity)
@@ -866,16 +867,17 @@ class ExtendedStabilizer
         ValidateLocalQubits(qubits, arity);
         if (!(random >= 0. && random < 1.))
             throw std::invalid_argument("A Kraus draw must be in [0, 1)");
+        const auto &plan = channel.FramePlan();
         size_t selected = channel.TryConstantDraw(random);
         if (selected == channel.size())
-            selected = channel.DrawCliffords(random);
+            selected = plan.DrawCliffords(random);
         if (selected == channel.size() && channel.IsRowSparse())
-            selected = arity == 1   ? DrawSparseKraus<1>(channel, random, qubits)
-                       : arity == 2 ? DrawSparseKraus<2>(channel, random, qubits)
-                                    : DrawSparseKraus<3>(channel, random, qubits);
+            selected = arity == 1   ? DrawSparseKraus<1>(plan, random, qubits)
+                       : arity == 2 ? DrawSparseKraus<2>(plan, random, qubits)
+                                    : DrawSparseKraus<3>(plan, random, qubits);
         if (selected < channel.size())
         {
-            const auto &action = channel.Action(selected);
+            const auto &action = plan.actions[selected];
             if (action.isPauli)
             {
                 ApplyKrausPauli(action.pauli, qubits, arity);
@@ -899,19 +901,19 @@ class ExtendedStabilizer
             if (!action.preservesBound && action.outputRow < 0 && TryKrausFilter(op, qubits, arity))
                 return selected;
         }
-        return ApplyFrameKraus(channel.Operators(), random, qubits, arity, &channel, selected);
+        return ApplyFrameKraus(channel.Operators(), random, qubits, arity, &plan, selected);
     }
 
     size_t ApplyFrameKraus(const std::vector<Eigen::MatrixXcd> &kraus, double random, const size_t *qubits,
-                           unsigned arity, const CompiledKraus *compiled, size_t selected)
+                           unsigned arity, const detail::FrameKrausPlan *compiled, size_t selected)
     {
         auto &frame = frames.front();
         detail::FrameKraus blocks(frame, arity);
         const auto [chosen, exponent, clifford] =
-            compiled ? blocks.Draw(*compiled, selected, random, qubits) : blocks.Draw(kraus, random, qubits);
-        if (compiled && compiled->Action(chosen).isPauli)
+            compiled ? blocks.Draw(kraus, *compiled, selected, random, qubits) : blocks.Draw(kraus, random, qubits);
+        if (compiled && compiled->actions[chosen].isPauli)
         {
-            ApplyKrausPauli(compiled->Action(chosen).pauli, qubits, arity);
+            ApplyKrausPauli(compiled->actions[chosen].pauli, qubits, arity);
             return chosen;
         }
         const auto &op = kraus[chosen];
@@ -932,7 +934,7 @@ class ExtendedStabilizer
         std::vector<size_t> pivots;
         Eigen::Index row = -1;
         if (compiled)
-            row = compiled->Action(chosen).outputRow;
+            row = compiled->actions[chosen].outputRow;
         else
         {
             const auto occupied = (op.array() != std::complex<double>{}).rowwise().any().eval();
@@ -948,7 +950,7 @@ class ExtendedStabilizer
         }
         const bool conditioned =
             approximationStatistics.traceDistanceErrorBound > 0. &&
-            !(compiled ? compiled->Action(chosen).preservesBound : detail::KrausPreservesBound(op));
+            !(compiled ? compiled->actions[chosen].preservesBound : detail::KrausPreservesBound(op));
         PruneComponents(branch);
         if (conditioned)
             AccountForMeasurementConditioning();

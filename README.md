@@ -404,9 +404,10 @@ const auto i = sim.ApplyKrausOperatorSeeded(damping, q0);
 ```
 
 Construction takes a snapshot of the ordered matrices and checks their
-dimensions and finiteness. Copies share the prepared data. The simulator
-still supplies the current state and, for seeded calls, its measurement
-stream. A compiled call requires one explicit target per local bit.
+dimensions and finiteness. Copies share the effects and branch weights.
+MPS and extended stabilizer prepare their own additional data once, on
+first use. The simulator supplies the current state and, for seeded calls,
+its measurement stream. A compiled call requires one explicit target per local bit.
 `reg.SampleKrausOperator` also accepts compiled families. The original
 overloads taking a vector of matrices remain available for one-off calls.
 

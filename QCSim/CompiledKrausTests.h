@@ -175,7 +175,49 @@ template <class Sim> bool SameVector(QubitRegister<> &ref, const Sim &sim, const
 {
     const auto &expected = ref.getRegisterStorage();
     const auto &actual = sim.getRegisterStorage();
+    if constexpr (std::is_same_v<Sim, QubitRegister<>>)
+        return std::abs(actual.norm() - 1.) < tolerance && (actual - expected).norm() < tolerance;
     return std::abs(actual.norm() - 1.) < tolerance && (actual - expected.dot(actual) * expected).norm() < tolerance;
+}
+
+inline void ParallelStatevectors()
+{
+    const auto dense = Mixed(8);
+    std::mt19937_64 signs(30275);
+    for (size_t n : {18U, 19U})
+    {
+        // Random phases entangle the spectators. The highest and lowest
+        // wires have independent populations .8 and .2 respectively.
+        const size_t high = n - 1, count = size_t{1} << n;
+        Eigen::VectorXcd input(count);
+        for (size_t i = 0; i < count; ++i)
+        {
+            const double a = (i >> high ? 2. : 1.) * (i & 1 ? .5 : 1.);
+            const auto bits = signs();
+            input(i) = std::complex<double>(bits & 1 ? a : -a, bits & 2 ? a : -a);
+        }
+        input *= (n == 18 ? 1. : 5.) / input.norm();
+        QubitRegister<> raw(n), compiled(n);
+        raw.SetMultithreading(false);
+        compiled.SetMultithreading(true);
+        const auto check = [&](const Channel &channel, double draw, size_t expected, auto... wires) {
+            Eigen::VectorXcd copy = input;
+            raw.setRegisterStorageFastNoNormalize(copy);
+            copy = input;
+            compiled.setRegisterStorageFastNoNormalize(copy);
+            Require(raw.ApplyKrausOperator(channel.raw, draw, wires...) == expected &&
+                        compiled.ApplyKrausOperator(channel.compiled, draw, wires...) == expected,
+                    "Wrong Kraus branch on a large statevector");
+            Require(SameVector(raw, compiled, "", 1E-10), "Large compiled statevector lost normalization or parity");
+        };
+        check(Damping(), .8, 1, high);
+        // A draw of .8 selects a jump on the high wire in either order.
+        check(PairDamping(), .8, 1, high, 0);
+        check(PairDamping(), .8, 2, 0, high);
+        check(CorrelatedPaulis(), .625, 2, high, 0);
+        check(dense, .01, 0, high, 0, n / 2);
+        check(dense, .01, 0, 0, n / 2, high);
+    }
 }
 
 template <class Sim> using CheckState = bool (*)(QubitRegister<> &, const Sim &, const std::string &, double);
@@ -184,18 +226,15 @@ template <class Sim, class... Wires> void Trajectory(CheckState<Sim> check, cons
 {
     const auto &op = channel.compiled;
     Require(op.GetNrQubits() == sizeof...(wires) && op.size() == channel.raw.size(), "Wrong compiled channel metadata");
-    QubitRegister<> reference(4), dense(4), alias(4);
-    Sim raw(4), compiled(4);
+    QubitRegister<> reference(4);
+    Sim control(4), compiled(4);
     Prepare(reference);
-    Prepare(dense);
-    Prepare(alias);
-    Prepare(raw);
+    Prepare(control);
     Prepare(compiled);
     constexpr uint64_t seed = 0x80403210A0ULL;
     std::mt19937_64 engine(seed);
     std::uniform_real_distribution<double> uniform(0., 1.);
-    dense.SetSeed(seed);
-    alias.SetSeed(seed);
+    control.SetSeed(seed);
     compiled.SetSeed(seed);
     for (int step = 0; step < 12; ++step)
     {
@@ -204,17 +243,19 @@ template <class Sim, class... Wires> void Trajectory(CheckState<Sim> check, cons
         const bool seeded = step % 3 != 0;
         const double draw = seeded ? uniform(engine) : step == 3 ? .98 : .02;
         const auto k = reference.ApplyKrausOperator(channel.raw, draw, wires...);
-        const auto apply = [&](auto &sim) {
-            return seeded ? sim.ApplyKrausOperatorSeeded(op, wires...) : sim.ApplyKrausOperator(op, draw, wires...);
-        };
-        const auto sampled =
-            seeded ? alias.SampleKrausOperator(op, wires...) : alias.ApplyKrausOperator(op, draw, wires...);
-        Require(k == sampled && k == apply(dense) && k == apply(compiled) &&
-                    k == raw.ApplyKrausOperator(channel.raw, draw, wires...),
-                "Raw and compiled branches or random streams diverged");
-        Require(SameVector(reference, dense, "", 1E-10) && SameVector(reference, alias, "", 1E-10) &&
-                    check(reference, compiled, "Compiled Kraus output", 1E-8) &&
-                    check(reference, raw, "Raw Kraus output", 1E-8),
+        const auto selected =
+            seeded ? compiled.ApplyKrausOperatorSeeded(op, wires...) : compiled.ApplyKrausOperator(op, draw, wires...);
+        // The reference already exercises the raw statevector. Check its
+        // sampling alias here and the raw backend for the other simulators.
+        size_t other;
+        if constexpr (std::is_same_v<Sim, QubitRegister<>>)
+            other = seeded ? control.SampleKrausOperator(op, wires...) : control.ApplyKrausOperator(op, draw, wires...);
+        else
+            other = control.ApplyKrausOperator(channel.raw, draw, wires...);
+        Require(k == selected && k == other, "Raw and compiled branches or random streams diverged");
+        constexpr double tolerance = std::is_same_v<Sim, QubitRegister<>> ? 1E-10 : 1E-8;
+        Require(check(reference, compiled, "Compiled Kraus output", tolerance) &&
+                    check(reference, control, "Kraus control output", tolerance),
                 "Raw and compiled trajectories reached different states");
     }
 }
@@ -316,9 +357,13 @@ template <class Sim> bool Run(CheckState<Sim> check = SameVector<Sim>)
             RoutedMPS<Sim>();
         else
         {
-            LongSparseFamily<Sim>();
-            ValidateConstruction();
-            ValidateCalls<QubitRegister<>>();
+            if constexpr (std::is_same_v<Sim, QubitRegister<>>)
+            {
+                ValidateConstruction();
+                ParallelStatevectors();
+            }
+            else
+                LongSparseFamily<Sim>();
             Trajectory(check, Mixed(8), 3, 2, 0);
         }
         return true;

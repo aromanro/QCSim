@@ -273,6 +273,38 @@ template <class VectorClass = Eigen::VectorXcd, class MatrixClass = Eigen::Matri
                         : LocalDensity<Bits, false, true, false, TrackSupport>(state, bits, count);
     }
 
+    // A scaled unitary needs only the total input weight. Use contiguous
+    // blocks in physical order, independent of both targets and team size.
+    // The usual register stores adjacent real and imaginary doubles.
+    static double StateSquaredNorm(const VectorClass &state, bool parallel)
+    {
+        const size_t count = static_cast<size_t>(state.size());
+        size_t blockSize = 4096;
+        if (count <= blockSize)
+            return state.squaredNorm();
+        while (count / blockSize > 4096)
+            blockSize <<= 1;
+        const size_t blocks = (count + blockSize - 1) / blockSize;
+        Eigen::VectorXd sums(blocks);
+        ForEachTile<true>(parallel ? TeamThreads(count) : 1, blocks, [&](size_t index) {
+            const size_t start = index * blockSize;
+            const size_t length = std::min(blockSize, count - start);
+            if constexpr (Amplitudes::contiguous && std::is_same_v<typename VectorClass::Scalar, std::complex<double>>)
+            {
+                const auto *data = reinterpret_cast<const double *>(state.data() + start);
+                sums[index] = Eigen::Map<const Eigen::VectorXd>(data, 2 * length).squaredNorm();
+            }
+            else
+            {
+                double sum = 0.;
+                for (size_t i = start; i < start + length; ++i)
+                    sum += std::norm(std::complex<double>(state(i)));
+                sums[index] = sum;
+            }
+        });
+        return sums.sum();
+    }
+
     // Apply a dense map on up to three index bits and return the squared norm of the resulting state.
     // The map pass sums |amplitude|^2 in a fixed order independent of the thread count. If individual
     // squares may have underflowed and the output is occupied, recompute the norm in scaled blocks.
