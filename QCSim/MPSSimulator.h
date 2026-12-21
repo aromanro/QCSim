@@ -694,13 +694,18 @@ class MPSSimulator : public MPSSimulatorInterface,
             {
                 if (!detail::DropSpectator(kraus.front(), bit, nullptr))
                     continue;
-                MPSSimulatorImpl::RequireTwoQubitKrausOperators(kraus);
-                std::vector<MatrixClass> local(kraus.size());
-                size_t k = 0;
-                while (k < kraus.size() && detail::DropSpectator(kraus[k], bit, &local[k]))
+                // An identity first member is common in correlated noise.
+                // Reject a missing spectator before allocating the reduced
+                // family. The one-site call validates all retained entries.
+                size_t k = 1;
+                while (k < kraus.size() && kraus[k].rows() == 4 && kraus[k].cols() == 4 &&
+                       detail::DropSpectator(kraus[k], bit, nullptr))
                     ++k;
                 if (k != kraus.size())
                     continue;
+                std::vector<MatrixClass> local(kraus.size());
+                for (k = 0; k < kraus.size(); ++k)
+                    detail::DropSpectator(kraus[k], bit, &local[k]);
                 chosen = impl.ApplyKrausOperator(local, random, qubitsMap[bit ? qubit : controllingQubit1]);
                 return true;
             }
@@ -941,6 +946,7 @@ class MPSSimulator : public MPSSimulatorInterface,
         state->schmidtValuesDiscarded = baseState->schmidtValuesDiscarded;
         state->weakBranchThreshold = baseState->weakBranchThreshold;
         state->persistentGauge = baseState->persistentGauge;
+        state->filteredGauge = baseState->filteredGauge;
         state->qubitsMap = qubitsMap;
         state->qubitsMapInv = qubitsMapInv;
         return state;
@@ -1024,6 +1030,7 @@ class MPSSimulator : public MPSSimulatorInterface,
         // Implicit Grams use the clone's own lambdas. Leave invalid entries empty instead of copying stale data.
         sim->impl.gaugeMode = impl.gaugeMode;
         sim->impl.gaugeForReads = impl.gaugeForReads;
+        sim->impl.localTrajectory = impl.localTrajectory;
         sim->impl.leftValid = impl.leftValid;
         sim->impl.rightValid = impl.rightValid;
         if (impl.gaugeMode)
@@ -1056,6 +1063,7 @@ class MPSSimulator : public MPSSimulatorInterface,
             clonedSavedState->schmidtValuesDiscarded = simState->schmidtValuesDiscarded;
             clonedSavedState->weakBranchThreshold = simState->weakBranchThreshold;
             clonedSavedState->persistentGauge = simState->persistentGauge;
+            clonedSavedState->filteredGauge = simState->filteredGauge;
             clonedSavedState->qubitsMap = simState->qubitsMap;
             clonedSavedState->qubitsMapInv = simState->qubitsMapInv;
 

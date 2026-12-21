@@ -20,6 +20,41 @@ struct MPSKrausPlan
     static constexpr double DensityRounding = 1e-12;
     template <int D> static constexpr double ColumnLimit = D == 2 ? 0x1p448 : 0x1p240;
 
+    // A one-off family can use the same guarded cuts without allocating a plan.
+    static size_t TryLocalDraw(const std::vector<MatrixClass> &ops, double random, double &weight)
+    {
+        const size_t count = ops.size();
+        if (!count || !random)
+            return count;
+        double few[32];
+        std::vector<double> many(count > 16 ? 2 * count : 0);
+        double *const cuts = count > 16 ? many.data() : few;
+        double *const weights = cuts + count;
+        double total = 0.;
+        MatrixClass effect;
+        for (size_t k = 0; k < count; ++k)
+        {
+            const auto &op = ops[k];
+            if (op.rows() != 2 || op.cols() != 2)
+                return count;
+            for (int j = 0; j < 4; ++j)
+                if (!CompiledKraus::SafeEffectEntry(op.data()[j]))
+                    return count;
+            // Keep the compiled path's product and divisor, even when
+            // subtracting neighboring cuts would lose low bits.
+            effect.noalias() = op.adjoint() * op;
+            if (!CompiledKraus::ScalarEffect(effect))
+                return count;
+            weights[k] = effect(0, 0).real();
+            total += weights[k];
+            cuts[k] = total;
+        }
+        const size_t chosen = CompiledKraus::TryConstantDraw(cuts, count, random);
+        if (chosen < count)
+            weight = weights[chosen];
+        return chosen;
+    }
+
     enum class ScalarAction
     {
         Other,
@@ -87,6 +122,32 @@ struct MPSKrausPlan
         return total;
     }
 
+    // A scaled Pauli pair has one nonzero entry per column, at row
+    // c xor x. The two single-bit signs determine the last sign. For
+    // a real or imaginary coefficient the gain is exact, so a one-off
+    // draw needs to factor only the winner.
+    static bool PauliPairGain(const MatrixClass &op, double &gain)
+    {
+        if (op.rows() != 4 || op.cols() != 4)
+            return false;
+        int x = 0;
+        while (x < 4 && op(x, 0) == 0.)
+            ++x;
+        if (x == 4)
+            return false;
+        const auto a = op(x, 0);
+        if ((a.real() != 0. && a.imag() != 0.) || !std::isfinite(a.real()) || !std::isfinite(a.imag()))
+            return false;
+        const bool low = op(x ^ 1, 1) == -a, high = op(x ^ 2, 2) == -a;
+        const std::complex<double> values[]{a, low ? -a : a, high ? -a : a, low != high ? -a : a};
+        for (int c = 0; c < 4; ++c)
+            for (int r = 0; r < 4; ++r)
+                if (op(r, c) != (r == (x ^ c) ? values[c] : std::complex<double>{}))
+                    return false;
+        gain = QC::detail::KrausMagnitude(a);
+        return true;
+    }
+
     // Only the prepared path retains all local factors. A one-off draw
     // needs just a scratch pair, then reconstructs the winner if necessary.
     static double InspectProducts(const std::vector<MatrixClass> &ops, size_t &first, std::vector<double> &gains,
@@ -94,6 +155,8 @@ struct MPSKrausPlan
     {
         double peak = 0.;
         first = ops.size();
+        if (ops.size() > 1)
+            gains.reserve(ops.size());
         for (size_t k = 0; k < ops.size(); ++k)
         {
             double gain;
@@ -101,8 +164,11 @@ struct MPSKrausPlan
             // coefficient by an ulp and defeat exact reconstruction.
             if (ops.size() == 1 && ops[k].rows() == 4 && ops[k].cols() == 4 && ExactLocalProduct(ops[k], local))
                 gain = 1.;
-            else if (!NormalizePair(ops[k], gain, unit) || (gain && !ExactLocalProduct(unit, local)))
-                return 0.;
+            else if (keep || ops.size() == 1 || !PauliPairGain(ops[k], gain))
+            {
+                if (!NormalizePair(ops[k], gain, unit) || (gain && !ExactLocalProduct(unit, local)))
+                    return 0.;
+            }
             if (gain && first == ops.size())
                 first = k;
             peak = std::max(peak, gain);

@@ -122,6 +122,26 @@ class CompiledKraus
         return data->info[k].columns;
     }
 
+    static bool SafeEffectEntry(std::complex<double> z)
+    {
+        for (double x : {std::abs(z.real()), std::abs(z.imag())})
+            if (x != 0. && !(x >= 0x1p-240 && x <= 0x1p240))
+                return false;
+        return true;
+    }
+
+    // Require equality here. The tolerance for reporting a frame error
+    // bound must never decide a trajectory.
+    template <class EffectMatrix> static bool ScalarEffect(const EffectMatrix &effect)
+    {
+        const double weight = effect(0, 0).real();
+        for (Eigen::Index c = 0; c < effect.cols(); ++c)
+            for (Eigen::Index r = 0; r < effect.rows(); ++r)
+                if (effect(r, c) != (r == c ? weight : 0.))
+                    return false;
+        return true;
+    }
+
     // A common draw for scaled unitaries. Close to a cut, defer to the
     // simulator's original arithmetic, including its treatment of ties.
     size_t TryConstantDraw(double random) const
@@ -129,12 +149,18 @@ class CompiledKraus
         const auto &cuts = data->cuts;
         if (cuts.empty())
             return size();
-        const double threshold = random * cuts.back();
-        const auto it = std::upper_bound(cuts.begin(), cuts.end(), threshold);
-        const double margin = data->tolerance * cuts.back();
-        if (it == cuts.end() || *it - threshold <= margin || threshold - (it == cuts.begin() ? 0. : it[-1]) <= margin)
-            return size();
-        return size_t(it - cuts.begin());
+        return TryConstantDraw(cuts.data(), cuts.size(), random);
+    }
+
+    static size_t TryConstantDraw(const double *cuts, size_t count, double random)
+    {
+        const double total = cuts[count - 1];
+        const double threshold = random * total;
+        const auto it = std::upper_bound(cuts, cuts + count, threshold);
+        const double margin = std::max(1e-12, 64. * std::numeric_limits<double>::epsilon() * count) * total;
+        if (it == cuts + count || *it - threshold <= margin || threshold - (it == cuts ? 0. : it[-1]) <= margin)
+            return count;
+        return size_t(it - cuts);
     }
 
     const detail::FrameKrausPlan &FramePlan() const;
@@ -181,7 +207,6 @@ class CompiledKraus
                     throw std::invalid_argument("Kraus operators must be finite square matrices of the same size");
                 Inspect(op, info[k]);
             }
-            tolerance = std::max(1e-12, 64. * std::numeric_limits<double>::epsilon() * n);
             if (safe)
                 PrepareEffects();
         }
@@ -202,9 +227,7 @@ class CompiledKraus
                     if (std::abs(v) > 1.)
                         amplified |= 1U << c;
                     peak = std::max(peak, detail::KrausMagnitude(v));
-                    for (double x : {std::abs(v.real()), std::abs(v.imag())})
-                        if (x != 0. && (x < 0x1p-240 || x > 0x1p240))
-                            safe = false;
+                    safe &= SafeEffectEntry(v);
                 }
                 if (peak != 0.)
                     smallest = std::min(smallest, peak);
@@ -227,13 +250,8 @@ class CompiledKraus
                 auto &weights = info[k].columns;
                 effect.noalias() = op.adjoint() * op;
                 for (Eigen::Index c = 0; c < op.cols(); ++c)
-                {
                     weights[c] = effect(c, c).real();
-                    // Require equality here. The tolerance for reporting a
-                    // frame error bound must never decide a trajectory.
-                    for (Eigen::Index r = 0; r < op.rows(); ++r)
-                        constant &= effect(r, c) == (r == c ? weights[0] : 0.);
-                }
+                constant = constant && ScalarEffect(effect);
                 sum += weights[0];
                 cuts[k] = sum;
             }
@@ -244,7 +262,7 @@ class CompiledKraus
         Family operators;
         unsigned arity = 0, amplified = 0;
         bool sparse = true, real = true, safe = true;
-        double smallest = std::numeric_limits<double>::max(), largest = 0., tolerance = 0.;
+        double smallest = std::numeric_limits<double>::max(), largest = 0.;
         Family effects;
         std::vector<OperatorInfo> info;
         std::vector<double> cuts;
