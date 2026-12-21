@@ -1183,9 +1183,13 @@ template <class Matrix> bool DenseDensityBatch()
     batched.setDensityMatrix(batched.getDensityMatrix() * mass);
     // The squared diagonal scales lie outside the double range, but both populations fit.
     const Matrix identity = Matrix::Identity(2, 2);
-    ops = {Gate(Matrix(x * std::ldexp(1., -520)), 9), Gate(Matrix(x * std::ldexp(1., 520)), 9),
-           Gate(Matrix(identity * std::ldexp(1., -540)), 10), Gate(Matrix(identity * std::ldexp(1., 540)), 10),
-           Channel{almostIdentity, 0}, Gate(x, 7), Gate(x, 7)};
+    ops = {Gate(Matrix(x * std::ldexp(1., -520)), 9),
+           Gate(Matrix(x * std::ldexp(1., 520)), 9),
+           Gate(Matrix(identity * std::ldexp(1., -540)), 10),
+           Gate(Matrix(identity * std::ldexp(1., 540)), 10),
+           Channel{almostIdentity, 0},
+           Gate(x, 7),
+           Gate(x, 7)};
     batched.ApplyOperations(ops);
     return batched.getDensityMatrix()(1, 1) == std::complex<double>(mass) &&
            batched.getDensityMatrix()(0, 0) == std::complex<double>(residual * mass);

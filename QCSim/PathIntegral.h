@@ -610,8 +610,8 @@ class PathIntegralSimulator
         return best;
     }
 
-    void PrepareCircuit(const std::vector<QC::Gates::AppliedGate<>> &source, size_t splitLimit,
-                        bool clearAmplitudes, bool growthAware, size_t registerWidth = FastVectorBool::MaxWords * 64)
+    void PrepareCircuit(const std::vector<QC::Gates::AppliedGate<>> &source, size_t splitLimit, bool clearAmplitudes,
+                        bool growthAware, size_t registerWidth = FastVectorBool::MaxWords * 64)
     {
         // The transpose of a local matrix is a backwards step only when its
         // physical targets are distinct. Preserve the supported overwrite

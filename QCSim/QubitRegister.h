@@ -1046,7 +1046,8 @@ class QubitRegister : public QubitRegisterCalculator<VectorClass, MatrixClass>,
             const double norm = image.squaredNorm();
             if (!(norm > 0.) || !std::isfinite(norm))
                 throw std::domain_error("The Kraus operator drawn leaves nothing of this state");
-            Gates::AppliedGate<MatrixClass> scale(MatrixClass(MatrixClass::Identity(2, 2) / std::sqrt(norm)), qubits[0]);
+            Gates::AppliedGate<MatrixClass> scale(MatrixClass(MatrixClass::Identity(2, 2) / std::sqrt(norm)),
+                                                  qubits[0]);
             BaseClass::ApplyGateInPlace(image, scale.getRawOperatorMatrix(), scale.getStructure(), bits, 1,
                                         NrBasisStates, UseMultithreading());
             if (recordGates)
