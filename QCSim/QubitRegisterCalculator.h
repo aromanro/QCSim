@@ -2866,8 +2866,8 @@ template <class VectorClass = Eigen::VectorXcd, class MatrixClass = Eigen::Matri
     }
 
     // The team size of parallel kernels, process-wide, for statevector and density matrix registers alike.
-    // 0, the default, scales the team with the register size: one thread per 8,192 basis states (density matrix
-    // elements), at least two, at most half of the available processors (the logical CPUs allowed by the affinity
+    // By default (0), the team uses one thread per 4,096 basis states or density matrix elements, with at least
+    // two threads and at most half of the available processors (the logical CPUs allowed by the affinity
     // mask and, on Linux, by the cgroup CPU quota). A positive value uses that many threads for every register
     // that goes parallel. Either is bounded by omp_get_max_threads(). Setting omp_get_num_procs() uses every
     // logical CPU, but such a team becomes about a thousand times slower whenever another busy thread competes

@@ -607,7 +607,7 @@ template <class MatrixClass = Eigen::MatrixXcd> class ThreeQubitsGate : public Q
     MatrixClass getOperatorMatrix(size_t nrQubits, size_t qubit = 0, size_t controllingQubit1 = 0,
                                   size_t controllingQubit2 = 0) const override
     {
-        assert(qubit != controllingQubit1 && controllingQubit1 != controllingQubit2);
+        assert(qubit != controllingQubit1 && qubit != controllingQubit2 && controllingQubit1 != controllingQubit2);
 
         const size_t nrBasisStates = 1ULL << nrQubits;
         MatrixClass extOperatorMat = MatrixClass::Zero(nrBasisStates, nrBasisStates);
