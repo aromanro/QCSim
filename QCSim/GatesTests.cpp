@@ -5,6 +5,8 @@
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "AppliedUnitaryRegressionTests.h"
@@ -326,6 +328,29 @@ bool checkExpandedLocalGateBackends()
     return true;
 }
 
+void checkOperatorMatrixDimensions()
+{
+    using QC::GateCoverageRegression::Require;
+    QC::QubitRegister<> reg(2);
+    reg.ComputeStart();
+    reg.ApplyOperatorMatrix(Eigen::MatrixXcd::Identity(4, 4).colwise().reverse());
+    for (const auto &[rows, cols] : {std::pair{2, 4}, std::pair{4, 2}, std::pair{2, 2}})
+    {
+        try
+        {
+            reg.ApplyOperatorMatrix(Eigen::MatrixXcd::Identity(rows, cols));
+            throw std::runtime_error("Accepted an operator with incorrect register dimensions");
+        }
+        catch (const std::invalid_argument &)
+        {
+        }
+    }
+    reg.ComputeEnd();
+    Require(reg.getRegisterStorage() == Eigen::VectorXcd::Unit(4, 3), "Rejected operator changed the register");
+    reg.Compute();
+    Require(reg.getRegisterStorage() == Eigen::VectorXcd::Unit(4, 0), "Rejected operator changed the recording");
+}
+
 bool checkGates()
 {
     std::cout << "\nChecking unitarity of the quantum gates..." << std::endl;
@@ -338,6 +363,7 @@ bool checkGates()
 
     try
     {
+        checkOperatorMatrixDimensions();
         QC::PauliGatePrecisionRegression::Run();
         QC::AppliedUnitaryRegression::Run();
         QC::ExtendedUnitaryRegression::Run();

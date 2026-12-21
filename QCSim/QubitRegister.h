@@ -520,6 +520,9 @@ class QubitRegister : public QubitRegisterCalculator<VectorClass, MatrixClass>,
 
     void ApplyOperatorMatrix(const MatrixClass &m)
     {
+        if (m.rows() != m.cols() || static_cast<size_t>(m.rows()) != NrBasisStates)
+            throw std::invalid_argument("The operator matrix must be square and match the register dimension");
+
         registerStorage = m * registerStorage;
 
         if (recordGates)
@@ -1029,15 +1032,31 @@ class QubitRegister : public QubitRegisterCalculator<VectorClass, MatrixClass>,
         // An operator whose weight was in doubt takes the state almost to nothing: what it leaves is the difference
         // of nearly equal amplitudes. It is applied as it is, as a gate, and the state is then scaled by the norm it
         // actually has, as a second gate. A recording holds the two, and replays exactly what was done here.
-        const size_t qubit2 = Qubits > 1 ? qubits[1] : 0, qubit3 = Qubits > 2 ? qubits[2] : 0;
         if (reaches[chosen] >= 0.)
         {
-            ApplyGate(Gates::AppliedGate<MatrixClass>(kraus[chosen], qubits[0], qubit2, qubit3));
-            const double norm = registerStorage.squaredNorm();
+            // A rounded density estimate can select an operator that annihilates the state.
+            // Keep both the image and the recording private until normalization succeeds.
+            const size_t q2 = Qubits > 1 ? qubits[1] : 0, q3 = Qubits > 2 ? qubits[2] : 0;
+            const std::array<size_t, 3> bits{size_t{1} << qubits[0], Qubits > 1 ? size_t{1} << q2 : 0,
+                                             Qubits > 2 ? size_t{1} << q3 : 0};
+            VectorClass image = registerStorage;
+            Gates::AppliedGate<MatrixClass> gate(kraus[chosen], qubits[0], q2, q3);
+            BaseClass::ApplyGateInPlace(image, gate.getRawOperatorMatrix(), gate.getStructure(), bits, Qubits,
+                                        NrBasisStates, UseMultithreading());
+            const double norm = image.squaredNorm();
             if (!(norm > 0.) || !std::isfinite(norm))
                 throw std::domain_error("The Kraus operator drawn leaves nothing of this state");
-            ApplyGate(
-                Gates::AppliedGate<MatrixClass>(MatrixClass(MatrixClass::Identity(2, 2) / std::sqrt(norm)), qubits[0]));
+            Gates::AppliedGate<MatrixClass> scale(MatrixClass(MatrixClass::Identity(2, 2) / std::sqrt(norm)),
+                                                  qubits[0]);
+            BaseClass::ApplyGateInPlace(image, scale.getRawOperatorMatrix(), scale.getStructure(), bits, 1,
+                                        NrBasisStates, UseMultithreading());
+            if (recordGates)
+            {
+                computeGates.reserve(computeGates.size() + 2);
+                computeGates.emplace_back(std::move(gate));
+                computeGates.emplace_back(std::move(scale));
+            }
+            registerStorage.swap(image);
             return chosen;
         }
 

@@ -380,7 +380,17 @@ class DensityMatrix : public StructuredGateOperations<DensityMatrix<VectorClass,
         if (structure.kind == Gates::GateStructure::Kind::Diagonal)
         {
             const std::array<size_t, 3> qubits{qubit, controllingQubit1, controllingQubit2};
-            if (gateQubits == 1)
+            // The product of two diagonal entries can overflow or underflow before
+            // it reaches rho. The structured kernel keeps their exponents separate.
+            if (HasExtremeDiagonal(U))
+            {
+                Gates::StructuredGate diagonal;
+                diagonal.qubits.assign(qubits.begin(), qubits.begin() + gateQubits);
+                for (Eigen::Index i = 0; i < U.rows(); ++i)
+                    diagonal.diagonal.push_back(U(i, i));
+                ApplyStructuredGateImpl(diagonal, true);
+            }
+            else if (gateQubits == 1)
                 ApplyDensityDiagonal<1>(U, qubits);
             else if (gateQubits == 2)
                 ApplyDensityDiagonal<2>(U, qubits);
@@ -451,6 +461,20 @@ class DensityMatrix : public StructuredGateOperations<DensityMatrix<VectorClass,
     }
 
   private:
+    static bool ExtremeDiagonalFactor(Scalar value)
+    {
+        const double magnitude = std::max(std::abs(value.real()), std::abs(value.imag()));
+        return magnitude > 1E150 || (magnitude > 0. && magnitude < 1E-150);
+    }
+
+    static bool HasExtremeDiagonal(const MatrixClass &matrix)
+    {
+        for (Eigen::Index i = 0; i < matrix.rows(); ++i)
+            if (ExtremeDiagonalFactor(matrix(i, i)))
+                return true;
+        return false;
+    }
+
     void ApplyStructuredGateImpl(const Gates::StructuredGateView &gate, bool tablesValidated,
                                  bool adjointTables = false,
                                  const Gates::StructuredRotationCoefficients *cached = nullptr)
@@ -468,10 +492,7 @@ class DensityMatrix : public StructuredGateOperations<DensityMatrix<VectorClass,
             // O(2^n) factors, instead of a 4^k diagonal superoperator. Their
             // products are applied in one contiguous pass through rho.
             std::vector<Scalar> factors(NrBasisStates);
-            const bool extremeFactors = std::any_of(gate.diagonal.begin(), gate.diagonal.end(), [](Scalar value) {
-                const double magnitude = std::max(std::abs(value.real()), std::abs(value.imag()));
-                return magnitude > 1E150 || (magnitude > 0. && magnitude < 1E-150);
-            });
+            const bool extremeFactors = std::any_of(gate.diagonal.begin(), gate.diagonal.end(), ExtremeDiagonalFactor);
             std::array<size_t, std::numeric_limits<size_t>::digits> toggles{};
             for (size_t k = 0; k < gate.qubits.size(); ++k)
                 toggles[gate.qubits[k]] = size_t{1} << k;
@@ -1046,10 +1067,8 @@ class DensityMatrix : public StructuredGateOperations<DensityMatrix<VectorClass,
     // the single qubit Pauli ('I', 'X', 'Y' or 'Z') acting on qubit i (qubit 0 is the
     // rightmost / least significant bit, character 0 in the string).
     //
-    // This avoids the full 2^N x 2^N matrix product used by the operator overload: a single
-    // qubit Pauli P_i maps a basis state |i> to a phase times a single other basis state, so
-    // P|k> = phase(k) |k ^ flipMask> and Tr(rho P) = sum_k phase(k) rho(k ^ flipMask, k),
-    // which only touches 2^N entries of rho.
+    // P|k> = phase(k) |k ^ flipMask>, so Tr(rho P) = sum_k phase(k) rho(k, k ^ flipMask).
+    // This reads only 2^N entries of rho. The general operator overload reads all 4^N entries.
     std::complex<double> ExpectationValue(const std::string &pauliString) const
     {
         if (pauliString.size() != NrQubits)
@@ -1231,6 +1250,12 @@ class DensityMatrix : public StructuredGateOperations<DensityMatrix<VectorClass,
         const auto &matrix = gate.getRawOperatorMatrix();
         if (structure.kind == Gates::GateStructure::Kind::Diagonal)
         {
+            if (HasExtremeDiagonal(matrix))
+            {
+                batch.Flush();
+                ApplyGate(gate);
+                return;
+            }
             // Match the ordinary density kernel's multiplication order, including exact identity entries.
             auto diagonal = std::make_unique<Gates::StructuredGate>();
             for (unsigned k = 0; k < arity; ++k)
@@ -1240,16 +1265,7 @@ class DensityMatrix : public StructuredGateOperations<DensityMatrix<VectorClass,
             const auto dimension = matrix.rows();
             for (Eigen::Index c = 0; c < dimension; ++c)
                 for (Eigen::Index r = 0; r < dimension; ++r)
-                {
-                    const auto factor = matrix(r, r) * std::conj(matrix(c, c));
-                    if (!std::isfinite(factor.real()) || !std::isfinite(factor.imag()))
-                    {
-                        batch.Flush();
-                        ApplyGate(gate);
-                        return;
-                    }
-                    diagonal->diagonal.push_back(factor);
-                }
+                    diagonal->diagonal.push_back(matrix(r, r) * std::conj(matrix(c, c)));
             batch.AddDiagonal(std::move(diagonal));
             return;
         }

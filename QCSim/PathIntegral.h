@@ -260,8 +260,7 @@ class PathIntegralSimulator
 
         const FastVectorBool startBits(startState);
         const FastVectorBool endBits(endState);
-        if (std::max(forwardTouches.width, backwardTouches.width) > startState.size())
-            throw std::out_of_range("Path integral gate qubit is outside the register");
+        CheckRegisterWidth(forwardTouches, backwardTouches, startState.size());
         for (size_t word = 0; word < startBits.nWords(); ++word)
             if ((startBits.getWords()[word] ^ endBits.getWords()[word]) &
                 ~(forwardTouches.touched[word] | backwardTouches.touched[word]))
@@ -320,7 +319,7 @@ class PathIntegralSimulator
     {
         assert(startState.size() > 0);
         const FastVectorBool startBits(startState);
-        PrepareCircuit(source, 0);
+        PrepareCircuit(source, 0, true, false, startState.size());
         recordedQueryCount = 1;
 
         intermediateAmplitudes = PropagateAll(startBits);
@@ -431,6 +430,12 @@ class PathIntegralSimulator
         std::array<uint64_t, FastVectorBool::MaxWords> touched{};
         size_t width = 0;
     };
+
+    static void CheckRegisterWidth(const TouchSchedule &forward, const TouchSchedule &backward, size_t width)
+    {
+        if (std::max(forward.width, backward.width) > width)
+            throw std::out_of_range("Path integral gate qubit is outside the register");
+    }
 
     // The qubits of a gate in its local bit order. A compact gate lists its
     // target first and then its controls (a diagonal: its table bits).
@@ -605,8 +610,8 @@ class PathIntegralSimulator
         return best;
     }
 
-    void PrepareCircuit(const std::vector<QC::Gates::AppliedGate<>> &source, size_t splitLimit,
-                        bool clearAmplitudes = true, bool growthAware = false)
+    void PrepareCircuit(const std::vector<QC::Gates::AppliedGate<>> &source, size_t splitLimit, bool clearAmplitudes,
+                        bool growthAware, size_t registerWidth = FastVectorBool::MaxWords * 64)
     {
         // The transpose of a local matrix is a backwards step only when its
         // physical targets are distinct. Preserve the supported overwrite
@@ -677,6 +682,7 @@ class PathIntegralSimulator
         std::vector<QC::Gates::AppliedGate<>> nextCircuit(source.begin(), source.end() - gatesAdded);
         auto nextForwardTouches = BuildTouches(nextCircuit);
         auto nextBackwardTouches = BuildTouches(nextBack);
+        CheckRegisterWidth(nextForwardTouches, nextBackwardTouches, registerWidth);
         LimitFinishing(nextForwardTouches, nextCircuit, nextBackwardTouches);
         LimitFinishing(nextBackwardTouches, nextBack, nextForwardTouches);
         // Commit only after all allocation and validation has succeeded.

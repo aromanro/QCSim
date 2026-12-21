@@ -714,12 +714,25 @@ template <class Matrix> bool AppliedDensity()
     Matrix tiny = Matrix::Zero(2, 2);
     tiny(0, 0) = 1E-300;
     tiny(1, 1) = 1.;
-    scaled.setDensityMatrix(tiny);
-    scaled.ApplyGate(Applied::Diagonal({1E200, 0.}, {0}));
-    if (!scaled.getDensityMatrix().allFinite() || std::abs(scaled.getDensityMatrix()(0, 0) / 1E100 - 1.) > 2E-14)
-        return false;
-    scaled.ApplyDiagonalGate({1E-200, 0.}, {0});
-    return scaled.getDensityMatrix().allFinite() && std::abs(scaled.getDensityMatrix()(0, 0) / 1E-300 - 1.) < 2E-14;
+    for (bool compact : {false, true})
+    {
+        scaled.setDensityMatrix(tiny);
+        Matrix diagonal = Matrix::Zero(2, 2);
+        diagonal(0, 0) = 1E200;
+        scaled.ApplyGate(compact ? Applied::Diagonal({1E200, 0.}, {0}) : Applied(diagonal, 0));
+        if (!scaled.getDensityMatrix().allFinite() || std::abs(scaled.getDensityMatrix()(0, 0) / 1E100 - 1.) > 2E-14)
+            return false;
+        if (compact)
+            scaled.ApplyDiagonalGate({1E-200, 0.}, {0});
+        else
+        {
+            diagonal(0, 0) = 1E-200;
+            scaled.ApplyGate(Applied(diagonal, 0));
+        }
+        if (!scaled.getDensityMatrix().allFinite() || std::abs(scaled.getDensityMatrix()(0, 0) / 1E-300 - 1.) > 2E-14)
+            return false;
+    }
+    return true;
 }
 
 // The entry points that take tables from their caller apply them where they are;
@@ -1168,8 +1181,15 @@ template <class Matrix> bool DenseDensityBatch()
     const double mass = std::ldexp(1., 500);
     batched.setToBasisState(1);
     batched.setDensityMatrix(batched.getDensityMatrix() * mass);
-    ops = {Gate(Matrix(x * std::ldexp(1., -520)), 9), Gate(Matrix(x * std::ldexp(1., 520)), 9),
-           Channel{almostIdentity, 0}, Gate(x, 7), Gate(x, 7)};
+    // The squared diagonal scales lie outside the double range, but both populations fit.
+    const Matrix identity = Matrix::Identity(2, 2);
+    ops = {Gate(Matrix(x * std::ldexp(1., -520)), 9),
+           Gate(Matrix(x * std::ldexp(1., 520)), 9),
+           Gate(Matrix(identity * std::ldexp(1., -540)), 10),
+           Gate(Matrix(identity * std::ldexp(1., 540)), 10),
+           Channel{almostIdentity, 0},
+           Gate(x, 7),
+           Gate(x, 7)};
     batched.ApplyOperations(ops);
     return batched.getDensityMatrix()(1, 1) == std::complex<double>(mass) &&
            batched.getDensityMatrix()(0, 0) == std::complex<double>(residual * mass);
