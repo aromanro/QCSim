@@ -436,8 +436,17 @@ inline void MisuseAndRemap()
         narrow[PathIntegral::FastVectorBool(Bits(0, 3))] = 1.;
         Require(Throws<std::out_of_range>([&] { sim.PropagateStep(make(5, 1), narrow); }) && narrow.size() == 1,
                 "A gate qubit beyond the register must be an out_of_range error");
+        const auto start = Bits(2, 3), end = Bits(3, 3);
+        sim.PropagateAll({make(0, 1)}, start);
         Require(Throws<std::out_of_range>([&] { sim.PropagateAll({make(5, 1)}, Bits(0, 3)); }),
                 "A gate qubit beyond the start state must be an out_of_range error");
+        Require(sim.GetAmplitudes().size() == 1 && sim.GetAmplitudes().at(PathIntegral::FastVectorBool(end)) == 1.,
+                "Rejected propagation changed the current amplitudes");
+        Require(sim.Propagate(start, end) == 1., "Rejected propagation replaced the recorded circuit");
+
+        const Gate zero(Eigen::MatrixXcd::Zero(2, 2), 0);
+        Require(Throws<std::out_of_range>([&] { sim.PropagateAll({zero, make(5, 1)}, start); }),
+                "An empty intermediate state hid an out-of-range gate");
         for (size_t large : {size_t{1024}, size_t{5000}})
         {
             Require(Throws<std::out_of_range>([&] { sim.SetCircuit({make(large, 1)}); }),
