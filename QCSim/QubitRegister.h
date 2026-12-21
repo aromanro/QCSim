@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DenseGateBatch.h"
+#include "KrausDraw.h"
 
 #include <cstdint>
 #include <iomanip>
@@ -1000,22 +1001,11 @@ class QubitRegister : public QubitRegisterCalculator<VectorClass, MatrixClass>,
             populations[c] += std::norm(z);
         }
 
-        constexpr int precision = std::numeric_limits<double>::digits;
-
-        struct Weight
-        {
-            std::uint64_t significand = 0;
-            int exponent = 0, imageExponent = 0;
-        };
-
-        std::vector<Weight> weights(kraus.size());
-        int smallestExponent = std::numeric_limits<int>::max();
-        int largestExponent = std::numeric_limits<int>::min();
+        std::vector<detail::KrausWeight> weights(kraus.size());
         VectorClass image;
         std::array<std::complex<double>, dimension * dimension> coefficients;
         for (size_t k = 0; k < kraus.size(); ++k)
         {
-            auto &w = weights[k];
             int imageExponent = std::numeric_limits<int>::min();
             for (size_t c = 0; c < dimension; ++c)
                 if (maxima[c] > 0.)
@@ -1027,7 +1017,6 @@ class QubitRegister : public QubitRegisterCalculator<VectorClass, MatrixClass>,
                     }
             if (imageExponent == std::numeric_limits<int>::min())
                 continue;
-            w.imageExponent = imageExponent;
             double diagonal = 0.;
             for (size_t r = 0; r < dimension; ++r)
                 for (size_t c = 0; c < dimension; ++c)
@@ -1043,55 +1032,9 @@ class QubitRegister : public QubitRegisterCalculator<VectorClass, MatrixClass>,
                 image, coefficients.data(), bits, NrBasisStates, UseMultithreading());
             if (weight <= 0. || weight < (AmplitudeRounding * AmplitudeRounding * dimension) * diagonal)
                 continue;
-            w.significand = static_cast<std::uint64_t>(std::ldexp(std::frexp(weight, &w.exponent), precision));
-            w.exponent += 2 * imageExponent - precision;
-            smallestExponent = std::min(smallestExponent, w.exponent);
-            largestExponent = std::max(largestExponent, w.exponent);
+            weights[k].Set(weight, imageExponent);
         }
-        if (largestExponent == std::numeric_limits<int>::min())
-            throw std::domain_error("No Kraus operator has any probability on this state");
-
-        // Each computed weight and the draw are dyadic. Compare the cumulative weight with
-        // random * total in base 2^16, exactly for those values. Floating addition would discard
-        // a tiny interval beside a large one and could move a draw across their shared boundary.
-        int drawExponent = 0;
-        const double fraction = std::frexp(std::min(1., std::max(0., random)), &drawExponent);
-        const auto draw = static_cast<std::uint64_t>(std::ldexp(fraction, precision));
-        drawExponent -= precision;
-        const int low = smallestExponent + drawExponent;
-        const int high = largestExponent + precision + std::numeric_limits<size_t>::digits;
-        using Digits = std::vector<std::uint16_t>;
-        Digits threshold((high - low) / 16 + 2), cumulative(threshold.size());
-        const auto addProduct = [&](Digits &sum, const Weight &w, std::uint64_t multiplier, int bitOffset) {
-            for (std::uint64_t x = w.significand; x; x >>= 16, bitOffset += 16)
-            {
-                int bit = w.exponent + bitOffset - low;
-                for (std::uint64_t y = multiplier; y; y >>= 16, bit += 16)
-                {
-                    std::uint64_t carry = ((x & 0xffffu) * (y & 0xffffu)) << (bit % 16);
-                    for (size_t pos = static_cast<size_t>(bit / 16); carry; ++pos)
-                    {
-                        carry += sum[pos];
-                        sum[pos] = static_cast<std::uint16_t>(carry);
-                        carry >>= 16;
-                    }
-                }
-            }
-        };
-        for (const auto &w : weights)
-            addProduct(threshold, w, draw, drawExponent);
-        size_t chosen = 0;
-        for (size_t k = 0; k < weights.size(); ++k)
-        {
-            const auto &w = weights[k];
-            if (w.significand == 0)
-                continue;
-            chosen = k;
-            addProduct(cumulative, w, 1, 0);
-            if (std::lexicographical_compare(threshold.rbegin(), threshold.rend(), cumulative.rbegin(),
-                                             cumulative.rend()))
-                break;
-        }
+        const size_t chosen = detail::DrawKraus(weights, random);
         const auto &w = weights[chosen];
         MatrixClass bounded(dimension, dimension);
         for (size_t c = 0; c < dimension; ++c)

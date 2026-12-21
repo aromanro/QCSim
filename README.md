@@ -3,7 +3,7 @@ Quantum computation simulator
 
 Has a statevector simulator (better than the 'naive' matrix multiplication kind), a Matrix Product State simulator, a Clifford gates simulator using the stabilizer formalism, a Pauli propagation simulator and a Path Integral simulator. Those are implemented 'from scratch' with no help from AI whatsoever (maybe some of the tests were generated) - later edit: see the Note following.
 
-There is also an 'extended stabilizer' simulator based on the frames formalism. Its single-frame implementation supports Clifford gates and arbitrary single-qubit X, Y and Z rotations. Multiframe coalescing is still work in progress (postponed indefinitely). 
+There is also an 'extended stabilizer' simulator based on the frames formalism. Its [single-frame implementation](desc_docs/ExtendedStabilizer_simulator.md) supports Clifford gates, arbitrary single-qubit rotations and Kraus trajectories on up to three qubits. Multiframe coalescing is still work in progress (postponed indefinitely).
 I started to implement it with no AI help and got it working up to executing Clifford gates, then got bored and resumed the work on it with Chat GPT (5.6 Sol Ultra). 
 It worked from the first try, but I had to look over the code, spot issues and prompt for refactoring (there was quite a bit of redundancy)... in the end I've to code almost twice as fast as the initial one.
 
@@ -377,6 +377,12 @@ samples a branch and normalizes the statevector. `dm.ApplyChannel(kraus, q0, q1,
 applies the full trace-preserving channel to a density matrix. In both calls, `q0`
 is the least significant local bit and all three targets must be distinct.
 
+The extended stabilizer samples one [Kraus trajectory](desc_docs/ExtendedStabilizer_simulator.md#chapter-7-filters-and-kraus-branches)
+step with `sim.ApplyKrausOperator(kraus, draw, q0, q1, q2)` for a draw in `[0, 1)`
+or `sim.ApplyKrausOperatorSeeded(kraus, q0, q1, q2)` for a draw from the measurement
+stream. Omit trailing targets for one or two qubits. Both return the selected
+index and normalize the frame. Incomplete families use relative branch weights.
+
 For a sequence of gates, pass a vector of `QC::Gates::AppliedGate<>` to
 `reg.ApplyGates(gates)` or `dm.ApplyGates(gates)`. The cache-blocked path starts
 at four operations, two active OpenMP workers and 22 statevector qubits or
@@ -456,8 +462,8 @@ small input coefficients. This handles nested compute/uncompute, reversed typed
 adjoints, exact cross-family aliases such as phase/T and U/Ry, interchangeable CC
 controls and Fredkin targets, and disjoint intervening gates. Disjoint
 basis-only Clifford operations (such as H, S, and CX) preserve the history. Other native
-rotations, overlapping native operations, filters, measurement, reset, restore, and
-policy changes invalidate it. Saved states remain independent. Cached adjoint hashes
+rotations, overlapping native operations, filters, successful Kraus steps, measurement,
+reset, restore, and policy changes invalidate it. Saved states remain independent. Cached adjoint hashes
 reject mismatches cheaply; a hash match still requires a full exact matrix comparison.
 Crossing the history limit starts a new snapshot, so cancellation outside the retained
 window can still leave floating-point residuals: amplitudes that carry rounding

@@ -15,6 +15,7 @@
 
 #include "CliffordProbability.h"
 #include "Frame.h"
+#include "FrameKraus.h"
 
 // The matrix path uses vector instructions for its rounding screen and for
 // the norm where the build enables AVX2, under the statevector kernels'
@@ -630,6 +631,45 @@ class ExtendedStabilizer
         ApplyX(a);
     }
 
+    // One step of a quantum trajectory. Draw relative to the sum of the
+    // branch weights, normalize the selected image and return its index.
+    // The first qubit is the low bit of each matrix. Completeness is optional.
+    size_t ApplyKrausOperator(const std::vector<Eigen::MatrixXcd> &kraus, double random, size_t q0)
+    {
+        return ApplyKraus(kraus, random, &q0, 1);
+    }
+
+    size_t ApplyKrausOperator(const std::vector<Eigen::MatrixXcd> &kraus, double random, size_t q0, size_t q1)
+    {
+        const size_t qubits[] = {q0, q1};
+        return ApplyKraus(kraus, random, qubits, 2);
+    }
+
+    size_t ApplyKrausOperator(const std::vector<Eigen::MatrixXcd> &kraus, double random, size_t q0, size_t q1,
+                              size_t q2)
+    {
+        const size_t qubits[] = {q0, q1, q2};
+        return ApplyKraus(kraus, random, qubits, 3);
+    }
+
+    // Advance the measurement stream by one draw only on success.
+    size_t ApplyKrausOperatorSeeded(const std::vector<Eigen::MatrixXcd> &kraus, size_t q0)
+    {
+        return ApplySeededKraus(kraus, &q0, 1);
+    }
+
+    size_t ApplyKrausOperatorSeeded(const std::vector<Eigen::MatrixXcd> &kraus, size_t q0, size_t q1)
+    {
+        const size_t qubits[] = {q0, q1};
+        return ApplySeededKraus(kraus, qubits, 2);
+    }
+
+    size_t ApplyKrausOperatorSeeded(const std::vector<Eigen::MatrixXcd> &kraus, size_t q0, size_t q1, size_t q2)
+    {
+        const size_t qubits[] = {q0, q1, q2};
+        return ApplySeededKraus(kraus, qubits, 3);
+    }
+
     bool Measure(size_t qubit, const bool *forcedOutcome = nullptr)
     {
         ValidateQubit(qubit);
@@ -760,6 +800,67 @@ class ExtendedStabilizer
     }
 
   private:
+    size_t ApplySeededKraus(const std::vector<Eigen::MatrixXcd> &kraus, const size_t *qubits, unsigned arity)
+    {
+        auto engine = gen;
+        auto distribution = dist;
+        const size_t chosen = ApplyKraus(kraus, distribution(engine), qubits, arity);
+        gen = engine;
+        dist = distribution;
+        return chosen;
+    }
+
+    size_t ApplyKraus(const std::vector<Eigen::MatrixXcd> &kraus, double random, const size_t *qubits, unsigned arity)
+    {
+        ValidateLocalQubits(qubits, arity);
+        if (!(random >= 0. && random < 1.))
+            throw std::invalid_argument("A Kraus draw must be in [0, 1)");
+        if (kraus.empty())
+            throw std::invalid_argument("A channel must contain at least one Kraus operator");
+        const Eigen::Index dimension = Eigen::Index{1} << arity;
+        for (const auto &op : kraus)
+            if (op.rows() != dimension || op.cols() != dimension || !op.allFinite())
+                throw std::invalid_argument("Kraus operators must be finite square matrices matching their targets");
+
+        auto &frame = frames.front();
+        detail::FrameKraus blocks(frame, arity);
+        const auto [chosen, exponent, clifford] = blocks.Draw(kraus, random, qubits);
+        const auto &op = kraus[chosen];
+        if (clifford)
+        {
+            ClearUnitaryHistory();
+            clifford->ReplayCliffords(frame.cliffordBasis, qubits);
+            return chosen;
+        }
+        // A single matrix entry |r><c| projects a stabilizer onto known
+        // bits, then flips them to r. Rebase to retain just one label.
+        if (frame.GetFrameSize() == 1 && (op.array() != std::complex<double>{}).count() == 1)
+        {
+            Eigen::Index row, column;
+            (op.array() != std::complex<double>{}).maxCoeff(&row, &column);
+            for (unsigned q = 0; q < arity; ++q)
+            {
+                MeasureConditioned(qubits[q], ((column >> q) & 1U) != 0);
+                if (((row ^ column) >> q) & 1U)
+                    ApplyX(qubits[q]);
+            }
+            return chosen;
+        }
+        // Do not use the frame's next buffers: they can hold the input to
+        // the unitary history. Publish only after a successful projection.
+        detail::FrameComponents branch(GetNrQubits());
+        blocks.Apply(op, exponent, branch);
+        const bool conditioned = approximationStatistics.traceDistanceErrorBound > 0. && !Gates::IsUnitaryMatrix(op);
+        PruneComponents(branch);
+        if (conditioned)
+            AccountForMeasurementConditioning();
+        ClearUnitaryHistory();
+        frame.amplitudes.swap(branch.amplitudes);
+        frame.signs.swap(branch.signs);
+        frame.InvalidateComponentIndex();
+        return chosen;
+    }
+
     struct ScaledNormAccumulator
     {
         void Add(double magnitude) noexcept
