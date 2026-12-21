@@ -451,6 +451,7 @@
     <ClInclude Include="QCSim\TensorBondSVD.h" />
     <ClInclude Include="QCSim\TensorNetworkRegressionTests.h" />
     <ClInclude Include="QCSim\TensorPauli.h" />
+    <ClInclude Include="QCSim\TensorRouting.h" />
     <ClInclude Include="QCSim\TensorSampling.h" />
     <ClInclude Include="QCSim\TableTrain.h" />
     <ClInclude Include="QCSim\ThreeSiteTensor.h" />
