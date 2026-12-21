@@ -7,6 +7,7 @@
 #include <array>
 #include <cstring>
 #include <limits>
+#include <unsupported/Eigen/KroneckerProduct>
 #include <utility>
 
 void ApplyTwoQubitsGate(QC::ExtendedStabilizer &simulator, int code, int qubit1, int qubit2)
@@ -3115,6 +3116,192 @@ static bool TestKrausNoiseChannels()
     return true;
 }
 
+template <class... Wires> static bool TestCorrelatedKraus(Wires... wires)
+{
+    using Matrix = Eigen::MatrixXcd;
+    using Family = std::vector<Matrix>;
+    constexpr size_t d = size_t{1} << sizeof...(Wires);
+    static_assert(d == 4 || d == 8);
+    const auto products = [](const Family &factors) {
+        Family result{Matrix::Identity(1, 1)};
+        for (size_t q = 0; q < sizeof...(Wires); ++q)
+        {
+            Family next;
+            for (const auto &high : factors)
+                for (const auto &low : result)
+                    next.push_back(Eigen::kroneckerProduct(high, low).eval());
+            result.swap(next);
+        }
+        return result;
+    };
+    const Matrix id = Matrix::Identity(2, 2);
+    auto noise =
+        products({id, QC::Gates::PauliXGate<>().getRawOperatorMatrix(),
+                  QC::Gates::PauliYGate<>().getRawOperatorMatrix(), QC::Gates::PauliZGate<>().getRawOperatorMatrix()});
+    // The squared numerators sum to 64. Each value of the third Pauli
+    // permutes the low two Paulis' weights, keeping every cut dyadic.
+    const auto amplitude = [=](size_t k) {
+        constexpr int numerators[] = {3, 2, 1, 1, 2, 3, 2, 1, 1, 2, 3, 2, 2, 2, 1, 2};
+        return numerators[(k & 15) ^ (k >> 4)] / (2. * d);
+    };
+    for (size_t k = 0; k < noise.size(); ++k)
+        noise[k] *= amplitude(k);
+
+    // Both no-jump diagonals have minimum entry above 1/2, even .8^3.
+    Matrix jump = Matrix::Zero(2, 2), stay = id;
+    jump(0, 1) = .6;
+    stay(1, 1) = .8;
+    auto damping = products({stay, jump});
+    Family correlated(d == 4 ? 3 : 2, Matrix::Zero(d, d));
+    if constexpr (d == 4)
+    {
+        // A diagonal no-jump operator, a partial permutation and a single transition.
+        correlated[0].diagonal() << 1., .8, std::complex<double>(0., .6), .5;
+        correlated[1](0, 1) = .6;
+        correlated[1](3, 2) = std::complex<double>(0., .8);
+        correlated[2](1, 3) = std::sqrt(.75);
+    }
+    else
+    {
+        // Parity adds a Z0 Z1 Z2 term to the first effect. The linear part
+        // distinguishes all three target positions in the Walsh transform.
+        for (unsigned c = 0; c < d; ++c)
+        {
+            const bool odd = (c ^ (c >> 1) ^ (c >> 2)) & 1U;
+            const double p = (odd ? .375 : .625) + c / 64.;
+            correlated[0](c, c) = std::sqrt(p);
+            correlated[1](c, c) = std::polar(std::sqrt(1. - p), .31 * c);
+        }
+    }
+
+    for (bool diagonal : {true, false})
+    {
+        // Wire 3 is the low matrix bit. Wire 1 is always an entangled spectator.
+        // H changes each target Z image from diagonal to flipping.
+        QC::ExtendedStabilizer sim(4);
+        QC::QubitRegister<> reg(4);
+        ApplyExtStabilizerTestGate(reg, sim, 16, 3, 0, .97);
+        ApplyExtStabilizerTestGate(reg, sim, 15, 0, 0, -.81);
+        if constexpr (d == 8)
+        {
+            ApplyExtStabilizerTestGate(reg, sim, 16, 2, 0, .61);
+            ApplyExtStabilizerTestGate(reg, sim, 16, 1, 0, .45);
+            ApplyExtStabilizerTestGate(reg, sim, 17, 0, 0, .37);
+        }
+        ApplyExtStabilizerTestGate(reg, sim, 9, 2, 3);
+        ApplyExtStabilizerTestGate(reg, sim, 9, 1, 0);
+        if (!diagonal)
+            (ApplyExtStabilizerTestGate(reg, sim, 0, wires), ...);
+        sim.SaveState();
+        reg.SaveState();
+        const auto check = [&](const Family &ops, size_t k, double draw, double referenceDraw, const char *context) {
+            sim.RestoreState();
+            reg.RestoreState();
+            if (sim.ApplyKrausOperator(ops, draw, wires...) != k ||
+                reg.ApplyKrausOperator(ops, referenceDraw, wires...) != k ||
+                !CheckExtStabilizerState(reg, sim, context))
+            {
+                std::cout << context << " failed at arity " << sizeof...(wires) << ", branch " << k << ", draw " << draw
+                          << std::endl;
+                return false;
+            }
+            return true;
+        };
+        // Exercise the fast path away from cuts. For pairs also check both
+        // endpoints, using the midpoint for the reference to avoid norm roundoff.
+        double cut = 0.;
+        for (size_t k = 0; k < noise.size(); ++k)
+        {
+            const double next = cut + amplitude(k) * amplitude(k);
+            const double middle = (cut + next) / 2.;
+            if (!check(noise, k, middle, middle, "Pauli midpoint"))
+                return false;
+            if constexpr (d == 4)
+                if (!check(noise, k, cut, middle, "Pauli lower cut") ||
+                    !check(noise, k, std::nextafter(next, 0.), middle, "Pauli upper cut"))
+                    return false;
+            cut = next;
+        }
+        for (const auto *ops : {&damping, &correlated})
+        {
+            cut = 0.;
+            for (size_t k = 0; k < ops->size(); ++k)
+            {
+                reg.RestoreState();
+                const double next = cut + reg.ApplyLocalMapNorm((*ops)[k], wires...);
+                for (double draw : {cut + 1E-7, next - 1E-7})
+                    if (!check(*ops, k, draw, draw, ops == &damping ? "Product damping" : "Correlated filters"))
+                        return false;
+                cut = next;
+            }
+        }
+
+        sim.RestoreState();
+        reg.RestoreState();
+        sim.SetSeed(7123);
+        auto explicitDraw = sim.Clone();
+        std::mt19937_64 engine(7123);
+        std::uniform_real_distribution<double> uniform(0., 1.);
+        for (int step = 0; step < 15; ++step)
+        {
+            const auto &ops = step % 3 == 0 ? damping : step % 3 == 1 ? correlated : noise;
+            const double draw = uniform(engine);
+            const size_t k = reg.ApplyKrausOperator(ops, draw, wires...);
+            if (sim.ApplyKrausOperatorSeeded(ops, wires...) != k ||
+                explicitDraw->ApplyKrausOperator(ops, draw, wires...) != k ||
+                !SameFrames(sim.GetFrames(), explicitDraw->GetFrames()) ||
+                !CheckExtStabilizerState(reg, sim, "Correlated seeded trajectory"))
+                return false;
+        }
+
+        // Warm the cache, then invalidate an unselected matrix. Reshaping
+        // preserves all bytes, so validating coefficients alone is insufficient.
+        for (bool reshape : {true, false})
+        {
+            sim.ApplyKrausOperator(noise, .01, wires...);
+            const auto before = sim.GetFrames();
+            const Matrix last = noise.back();
+            if (reshape)
+                noise.back().resize(d / 2, d * 2);
+            else
+                noise.back()(d - 1, d - 1) = std::numeric_limits<double>::quiet_NaN();
+            try
+            {
+                sim.ApplyKrausOperator(noise, .01, wires...);
+                std::cout << "Cached Kraus family accepted a malformed final matrix" << std::endl;
+                return false;
+            }
+            catch (const std::invalid_argument &)
+            {
+                if (!SameFrames(before, sim.GetFrames()))
+                    return false;
+            }
+            noise.back() = last;
+        }
+
+        // Reuse the same matrices in place. Reducing the no-jump weight
+        // moves draw .2 into the second branch for both input states.
+        const auto noJump = correlated[0];
+        correlated[0] *= .1;
+        if (!check(correlated, 1, .2, .2, "Mutated filter family"))
+            return false;
+        correlated[0] = noJump;
+
+        // At exactly 1/2 the draw lies inside a nonzero interval too small
+        // to represent even as a double probability.
+        const auto original = noise;
+        for (auto &op : noise)
+            op.setZero();
+        noise[0].setIdentity();
+        noise[1] = 1E-200 * original[9];
+        noise[2].setIdentity();
+        if (!check(noise, 1, .5, .5, "Mutated tiny Pauli interval"))
+            return false;
+        noise = original;
+    }
+    return true;
+}
+
 static bool TestKrausConditioning()
 {
     using Matrix = Eigen::MatrixXcd;
@@ -3337,7 +3524,8 @@ static bool TestExplicitKrausRandomStream()
 static bool TestExtStabilizerKraus()
 {
     if (!TestKrausAgainstStatevector() || !TestRandomKrausTrajectories() || !TestKrausNoiseChannels() ||
-        !TestKrausConditioning() || !TestKrausBoundaries() || !TestExplicitKrausRandomStream())
+        !TestCorrelatedKraus(3, 0) || !TestCorrelatedKraus(3, 2, 0) || !TestKrausConditioning() ||
+        !TestKrausBoundaries() || !TestExplicitKrausRandomStream())
         return false;
     using Matrix = Eigen::MatrixXcd;
     const Matrix id = Matrix::Identity(2, 2), zero = Matrix::Zero(2, 2);

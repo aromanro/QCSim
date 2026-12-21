@@ -5,6 +5,7 @@
 #include "LocalCliffordRecognition.h"
 #include "LocalPauli.h"
 #include <Eigen/Eigen>
+#include <cstring>
 
 namespace QC
 {
@@ -53,6 +54,170 @@ class FrameKraus
         size_t index;
         int exponent;
         std::shared_ptr<const LocalGate> clifford;
+    };
+
+    // A matrix with at most one nonzero entry per row has diagonal K†K.
+    // Its contribution to the draw is a dot product of its column weights
+    // with the *joint* populations of the targets. No factorization of the
+    // channel or of the input state is assumed.
+    template <unsigned Arity> class SparseChannel
+    {
+        static constexpr unsigned Dimension = 1U << Arity;
+        static constexpr size_t Capacity = Dimension * Dimension;
+        using Columns = std::array<double, Dimension>;
+
+      public:
+        static const SparseChannel *Lookup(const std::vector<Eigen::MatrixXcd> &operators)
+        {
+            if (operators.size() > Capacity)
+                return nullptr;
+            // Noise models often reuse a family on many different targets.
+            // Cache only operator data. Check dimensions and every byte on
+            // reuse, since callers can change the matrices in place.
+            thread_local SparseChannel last;
+            if (last.Matches(operators) || last.Compile(operators))
+                return &last;
+            return nullptr;
+        }
+
+        bool ConstantWeight(size_t i) const
+        {
+            return constant[i];
+        }
+
+        // A selected constant-weight matrix has one nonzero entry per
+        // column and per row. For X^x Z^z, column c has row c xor x and
+        // sign (-1)^(z.c) relative to column zero, including Y factors.
+        static bool Pauli(const Eigen::MatrixXcd &op, LocalPauli &pauli)
+        {
+            unsigned x = 0;
+            while (x < Dimension && op(x, 0) == Complex{})
+                ++x;
+            if (x == Dimension)
+                return false;
+            const auto a = op(x, 0);
+            unsigned z = 0;
+            for (unsigned c = 1; c < Dimension; ++c)
+            {
+                const auto v = op(x ^ c, c);
+                // Columns with one set bit determine z. All remaining
+                // columns must agree with the resulting parity.
+                if ((c & (c - 1)) == 0 && v == -a)
+                    z |= c;
+                if (v != ((Clifford::detail::Popcount(c & z) & 1U) ? -a : a))
+                    return false;
+            }
+            pauli = {uint8_t(x), uint8_t(z)};
+            return true;
+        }
+
+        // Return size for the scaled fallback, including at a rounded cut.
+        template <class Populations> size_t Draw(double random, size_t components, Populations populations) const
+        {
+            const auto &total = cumulative[size - 1];
+            const double largest = *std::max_element(total.begin(), total.end());
+            const double margin = Rounding * largest;
+            for (size_t i = 0; i < size; ++i)
+            {
+                // If every column crosses the threshold at the same index,
+                // so does every nonnegative combination of the columns.
+                // This covers correlated Paulis and many no-jump draws.
+                const double first = cumulative[i][0] - random * total[0];
+                if (independent)
+                {
+                    if (std::abs(first) <= margin)
+                        return size;
+                    if (first > 0.)
+                        return i;
+                    continue;
+                }
+                double lower = first, upper = first;
+                for (unsigned c = 1; c < Dimension; ++c)
+                {
+                    const double delta = cumulative[i][c] - random * total[c];
+                    lower = std::min(lower, delta);
+                    upper = std::max(upper, delta);
+                }
+                if (lower > margin)
+                    return i;
+                if (upper < -margin)
+                    continue;
+
+                // Different columns disagree. Allow for absolute rounding
+                // in the Pauli expectations, even near a zero sector.
+                const auto p = populations();
+                for (; i < size; ++i)
+                {
+                    double delta = 0.;
+                    for (unsigned c = 0; c < Dimension; ++c)
+                        delta += p[c] * (cumulative[i][c] - random * total[c]);
+                    if (std::abs(delta) <= margin * (double(components) + 1.))
+                        return size;
+                    if (delta > 0.)
+                        return i;
+                }
+                break;
+            }
+            return size;
+        }
+
+      private:
+        bool Matches(const std::vector<Eigen::MatrixXcd> &operators) const
+        {
+            if (size != operators.size())
+                return false;
+            for (size_t i = 0; i < size; ++i)
+                if (operators[i].rows() != Dimension || operators[i].cols() != Dimension ||
+                    std::memcmp(keys[i].data(), operators[i].data(), Dimension * Dimension * sizeof(Complex)) != 0)
+                    return false;
+            return true;
+        }
+
+        bool Compile(const std::vector<Eigen::MatrixXcd> &operators)
+        {
+            size = 0;
+            independent = true;
+            keys.resize(operators.size());
+            Columns sum{};
+            for (size_t i = 0; i < operators.size(); ++i)
+            {
+                const auto &op = operators[i];
+                if (op.rows() != Dimension || op.cols() != Dimension || !op.allFinite())
+                    return false;
+                Columns weights{};
+                for (unsigned r = 0; r < Dimension; ++r)
+                {
+                    bool occupied = false;
+                    for (unsigned c = 0; c < Dimension; ++c)
+                        if (op(r, c) != Complex{})
+                        {
+                            const double w = std::norm(op(r, c));
+                            // Leave headroom for every row of every operator
+                            // to contribute to the same column.
+                            if (occupied || w < std::numeric_limits<double>::min() ||
+                                w > std::numeric_limits<double>::max() / (2 * Dimension * Capacity))
+                                return false;
+                            occupied = true;
+                            weights[c] += w;
+                        }
+                }
+                constant[i] =
+                    std::all_of(weights.begin() + 1, weights.end(), [&](double w) { return w == weights[0]; });
+                independent &= constant[i];
+                for (unsigned c = 0; c < Dimension; ++c)
+                    sum[c] += weights[c];
+                cumulative[i] = sum;
+                std::memcpy(keys[i].data(), op.data(), Dimension * Dimension * sizeof(Complex));
+            }
+            size = operators.size();
+            return true;
+        }
+
+        size_t size = 0;
+        bool independent = false;
+        std::vector<std::array<Complex, Dimension * Dimension>> keys;
+        std::array<Columns, Capacity> cumulative;
+        std::array<bool, Capacity> constant;
     };
 
     // A common scalar cancels on normalization. Only use this relative

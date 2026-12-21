@@ -817,6 +817,13 @@ class ExtendedStabilizer
             throw std::invalid_argument("A Kraus draw must be in [0, 1)");
         if (kraus.empty())
             throw std::invalid_argument("A channel must contain at least one Kraus operator");
+        if (arity > 1)
+        {
+            const size_t selected =
+                arity == 2 ? TrySparseKraus<2>(kraus, random, qubits) : TrySparseKraus<3>(kraus, random, qubits);
+            if (selected < kraus.size())
+                return selected;
+        }
         const Eigen::Index dimension = Eigen::Index{1} << arity;
         for (const auto &op : kraus)
             if (op.rows() != dimension || op.cols() != dimension || !op.allFinite())
@@ -956,14 +963,77 @@ class ExtendedStabilizer
             // Leave scaled phase gates to the Clifford/normalized paths.
             if (std::norm(a) == std::norm(b))
                 return n;
-            const auto &action = CompileMatrixAction(op, 1, {});
-            if (!action->cannotAnnihilate || (approximationStatistics.traceDistanceErrorBound > 0. &&
-                                              action->preservesBound != detail::FrameKraus::PreservesBound(op)))
+            if (!TryKrausFilter(op, &qubit, 1))
                 return n;
-            ClearUnitaryHistory();
-            ApplyMatrixSum(*action, &qubit, 1);
         }
         return chosen;
+    }
+
+    // The sparse shortcut validates every operator on compilation and only
+    // reuses a byte-for-byte match. A miss falls through to the general
+    // validation, including for invalid later branches.
+    template <unsigned Arity>
+    size_t TrySparseKraus(const std::vector<Eigen::MatrixXcd> &kraus, double random, const size_t *qubits)
+    {
+        using Channel = detail::FrameKraus::SparseChannel<Arity>;
+        const auto *channel = Channel::Lookup(kraus);
+        if (!channel)
+            return kraus.size();
+        auto &frame = frames.front();
+        const size_t selected = channel->Draw(random, frame.GetFrameSize(), [&] {
+            // Recover the joint populations by a Walsh-Hadamard transform
+            // of all target Z products. Bit zero is the first target.
+            const auto &basis = frame.cliffordBasis;
+            std::array<double, 1U << Arity> p{};
+            p[0] = 1.;
+            for (unsigned mask = 1; mask < p.size(); ++mask)
+            {
+                basis.ClearImage();
+                for (unsigned q = 0; q < Arity; ++q)
+                    if ((mask >> q) & 1U)
+                        basis.MultiplyImage(qubits[q], 'Z');
+                p[mask] = PauliExpectation(frame, basis.Image());
+            }
+            for (unsigned bit = 1; bit < p.size(); bit <<= 1)
+                for (unsigned c = 0; c < p.size(); ++c)
+                    if (!(c & bit))
+                    {
+                        const double a = p[c], b = p[c | bit];
+                        p[c] = .5 * (a + b);
+                        p[c | bit] = .5 * (a - b);
+                    }
+            return p;
+        });
+        if (selected == kraus.size())
+            return selected;
+        if (!channel->ConstantWeight(selected))
+            return TryKrausFilter(kraus[selected], qubits, Arity) ? selected : kraus.size();
+
+        // Recognize only the selected Pauli. Other equal-weight gates
+        // still go through the full scaled-Clifford recognition.
+        detail::LocalPauli pauli;
+        if (!Channel::Pauli(kraus[selected], pauli))
+            return kraus.size();
+        ClearUnitaryHistory();
+        for (unsigned q = 0; q < Arity; ++q)
+        {
+            if ((pauli.z >> q) & 1U)
+                frame.cliffordBasis.ApplyZ(qubits[q]);
+            if ((pauli.x >> q) & 1U)
+                frame.cliffordBasis.ApplyX(qubits[q]);
+        }
+        return selected;
+    }
+
+    bool TryKrausFilter(const Eigen::MatrixXcd &op, const size_t *qubits, unsigned arity)
+    {
+        const auto &action = CompileMatrixAction(op, arity, {});
+        if (!action->cannotAnnihilate || (approximationStatistics.traceDistanceErrorBound > 0. &&
+                                          action->preservesBound != detail::FrameKraus::PreservesBound(op)))
+            return false;
+        ClearUnitaryHistory();
+        ApplyMatrixSum(*action, qubits, arity);
+        return true;
     }
 
     static void CompactProjectedBits(detail::FrameComponents &branch, const std::vector<size_t> &pivots, size_t row)
