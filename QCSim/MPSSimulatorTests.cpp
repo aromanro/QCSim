@@ -1454,6 +1454,123 @@ static std::shared_ptr<QC::TensorNetworks::MPSSimulatorBaseState> CorrelatedStat
     return state;
 }
 
+static void CheckCanonicalCutsMPS()
+{
+    using namespace QC::TensorNetworkRegression;
+    using QC::TensorNetworks::MPSSimulatorImpl;
+    std::vector<QC::TensorNetworks::TensorCut> cuts;
+    const auto observe = [&](const auto &cut) { cuts.push_back(cut); };
+
+    // Both product states have a one-dimensional bond. Only the occupied
+    // second physical slice adds a zero singular value to the reported cut.
+    for (bool plus : {false, true})
+    {
+        MPSSimulatorImpl sim(2);
+        sim.ApplyGate(QC::Gates::HadamardGate<>(), 0);
+        if (plus)
+            sim.ApplyGate(QC::Gates::HadamardGate<>(), 1);
+        cuts.clear();
+        sim.setCutObserver(observe);
+        sim.ReCanonicalize();
+        Require(cuts.size() == 1 && cuts[0].rows == 2 && cuts[0].cols == 2 && cuts[0].numericalRank == 1 &&
+                    cuts[0].retainedRank == 1 && cuts[0].firstOmitted == 0. && cuts[0].discardedWeight == 0.,
+                "Product sweep changed the physical cut");
+        Close(cuts[0].gap, plus ? 1. : 0., "Product cut lost its spectral gap");
+    }
+
+    MPSSimulatorImpl chain(4);
+    chain.ApplyGate(QC::Gates::RyGate<>(2. * std::asin(.6)), 0);
+    for (int q = 1; q < 4; ++q)
+        chain.ApplyGate(QC::Gates::CNOTGate<>(), q, q - 1);
+    cuts.clear();
+    chain.setCutObserver(observe);
+    chain.ReCanonicalize();
+    Require(cuts.size() == 3 && cuts[1].bond == 1 && cuts[1].rows == 4 && cuts[1].cols == 4 &&
+                cuts[1].retainedRank == 2 && cuts[1].numericalRank == 2 && cuts[1].firstOmitted == 0.,
+            "The thin spectrum changed the middle cut");
+    Close(cuts[1].gap, .75, "The middle cut omitted its implicit zero tail");
+    Require(cuts.front().gap == 0. && cuts.back().gap == 0., "Full edge cuts reported a gap");
+
+    // Either Schmidt vector is optimal at a tie. Check the approximation
+    // error and the recorded loss independently of the chosen basis.
+    MPSSimulatorImpl bell(2);
+    bell.ApplyGate(QC::Gates::HadamardGate<>(), 0);
+    bell.ApplyGate(QC::Gates::CNOTGate<>(), 1, 0);
+    bell.ApplyGate(QC::Gates::PauliXGate<>(), 1);
+    const Eigen::VectorXcd before = bell.getRegisterStorage();
+    bell.setLimitBondDimension(1);
+    cuts.clear();
+    bell.setCutObserver(observe);
+    bell.ReCanonicalize();
+    double deviation = 0.;
+    Require(bell.getBondDimension(0) == 1 && CheckCanonicalFormMPS(bell, 1E-12, deviation),
+            "Tied cut did not produce a canonical product state");
+    Require(cuts.size() == 1 && cuts[0].numericalRank == 2 && cuts[0].retainedRank == 1,
+            "Tied cut reported the wrong ranks");
+    Close(std::norm(before.dot(bell.getRegisterStorage())), .5, "Tied cut lost more than half the weight");
+    Close(cuts[0].discardedWeight, .5, "Tied cut reported the wrong loss");
+    Close(cuts[0].firstOmitted, 1., "Tied cut lost its omitted singular value");
+    Close(cuts[0].gap, 0., "Tied cut reported a gap");
+}
+
+static void CheckWeakSiteSweepMPS()
+{
+    using QC::TensorNetworkRegression::Require;
+    using Impl = QC::TensorNetworks::MPSSimulatorImpl;
+    using State = QC::TensorNetworks::MPSSimulatorBaseState;
+    // At equality Eigen's Householder step still treats the squared tail as zero.
+    const double boundary = std::sqrt(std::numeric_limits<double>::min());
+    auto ghz = std::make_shared<State>();
+    ghz->gammas = {Impl::GammaType(1, 2, 2), Impl::GammaType(2, 2, 2), Impl::GammaType(2, 2, 1)};
+    ghz->lambdas.assign(2, Impl::LambdaType::Ones(2));
+    for (auto &b : ghz->gammas)
+        b.setZero();
+    for (int p = 0; p < 2; ++p)
+    {
+        ghz->gammas[0](0, p, p) = p ? boundary : 1.;
+        ghz->gammas[1](p, p, p) = ghz->gammas[2](p, p, 0) = 1.;
+    }
+    Impl edge(3);
+    edge.setState(ghz);
+    edge.ReCanonicalize();
+    Require(std::abs(edge.getRegisterStorage()[7] / boundary - 1.) < 1E-12, "Site sweep lost a boundary amplitude");
+
+    // The small entry can disappear while constructing the right basis
+    // or when a rectangular SVD squares a column below sqrt(DBL_MIN).
+    for (double d : {1E-20, 1E-200})
+    {
+        auto state = std::make_shared<State>();
+        state->canonicalFormExact = false;
+        state->gammas = {Impl::GammaType(1, 2, 2), Impl::GammaType(2, 2, 2), Impl::GammaType(2, 2, 2),
+                         Impl::GammaType(2, 2, 1)};
+        state->lambdas.assign(3, Impl::LambdaType::Ones(2));
+        auto &g = state->gammas;
+        for (auto &b : g)
+            b.setZero();
+        g[0](0, 0, 0) = .8;
+        g[0](0, 1, 1) = .6;
+        g[1](0, 1, 0) = g[1](1, 0, 0) = 1.;
+        g[1](1, 0, 1) = d;
+        g[2](0, 0, 0) = g[2](1, 1, 1) = 1.;
+        g[3](0, 0, 0) = g[3](1, 1, 0) = 1.;
+        for (bool positive : {false, true})
+            for (bool repair : {false, true})
+            {
+                Impl sim(4);
+                sim.setState(state);
+                sim.setKeepNonzeroSingularValues(positive);
+                if (repair)
+                    sim.RepairGauge();
+                else
+                    sim.ReCanonicalize();
+                double deviation = 0.;
+                Require(CheckCanonicalFormMPS(sim, 1E-12, deviation), "Weak site lost canonical form");
+                const Eigen::VectorXcd actual = sim.getRegisterStorage();
+                Require(std::abs(actual[13] / (.6 * d) - 1.) < 1E-12, "Site sweep erased a weak amplitude");
+            }
+    }
+}
+
 bool ReCanonicalizeRegressionTestMPS()
 {
     using Impl = QC::TensorNetworks::MPSSimulatorImpl;
@@ -1466,6 +1583,8 @@ bool ReCanonicalizeRegressionTestMPS()
     };
     try
     {
+        CheckCanonicalCutsMPS();
+        CheckWeakSiteSweepMPS();
         for (int fixture = 0; fixture < 4; ++fixture)
         {
             auto state = std::make_shared<State>();

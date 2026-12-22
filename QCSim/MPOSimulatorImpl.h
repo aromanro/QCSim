@@ -1130,66 +1130,14 @@ class MPOSimulatorImpl : public MPOSimulatorBase,
         return result(jacobiSVD);
     }
 
-    // A rectangular SVD first reduces the tall orientation by QR. A
-    // supported column can be normal while the squares used to build its
-    // Householder reflector underflow. Stop scanning each ordinary column
-    // on the first appreciable entry.
-    template <class Matrix> static bool NeedsScaledQR(const Matrix &tall)
-    {
-        // Eigen divides by the matrix maximum first. Both the local
-        // block and its optional Schmidt weights can reach the window.
-        const double limit = std::ldexp(0x1p-511, 2 * scaleWindowExponent);
-        for (IndexType j = 0; j < tall.cols(); ++j)
-        {
-            double peak = 0.;
-            for (IndexType i = 0; i < tall.rows() && peak < limit; ++i)
-            {
-                const auto z = tall(i, j);
-                peak = std::max({peak, std::abs(z.real()), std::abs(z.imag())});
-            }
-            if (peak > 0. && peak < limit)
-                return true;
-        }
-        return false;
-    }
-
     RightSpectrum FactorRight(const MatrixClass &input, MatrixClass &rightBasis)
     {
-        const bool wide = input.rows() < input.cols();
-        if (input.rows() == input.cols() || !(wide ? NeedsScaledQR(input.transpose()) : NeedsScaledQR(input)))
-            return SolveRight(input);
-
-        // Factor A D = Q R, then undo the column powers on R before
-        // measuring singular values. The physical metric is unchanged.
-        MatrixClass tall;
-        if (wide)
-            tall = input.adjoint();
-        else
-            tall = input;
-        const IndexType n = tall.cols();
-        std::vector<int> powers(n);
-        for (IndexType j = 0; j < n; ++j)
-        {
-            auto column = tall.col(j);
-            const double peak = MaxAbs(column);
-            powers[j] = peak > 0. ? std::ilogb(peak) : 0;
-            ThreeSite::ScalePowerOfTwo(column, -powers[j]);
-        }
-        const Eigen::HouseholderQR<MatrixClass> qr(tall);
-        MatrixClass reduced = qr.matrixQR().topRows(n).template triangularView<Eigen::Upper>();
-        for (IndexType j = 0; j < n; ++j)
-        {
-            auto column = reduced.col(j);
-            ThreeSite::ScalePowerOfTwo(column, powers[j]);
-        }
-        if (!wide)
-            return SolveRight(reduced);
-        reduced.adjointInPlace();
-        const auto spectrum = SolveRight(reduced);
-        rightBasis = MatrixClass::Zero(tall.rows(), n);
-        rightBasis.topRows(n) = spectrum.vectors;
-        rightBasis.applyOnTheLeft(qr.householderQ());
-        return {rightBasis, spectrum.values, spectrum.nonzero, spectrum.threshold};
+        // Both the local block and its optional Schmidt weights can reach the scale window.
+        const double limit = std::ldexp(0x1p-511, 2 * scaleWindowExponent);
+        detail::ScaledBondQR qr;
+        const auto spectrum = SolveRight(qr.Reduce(input, limit));
+        return {qr.RightVectors(spectrum.vectors, input.cols(), rightBasis), spectrum.values, spectrum.nonzero,
+                spectrum.threshold};
     }
 
     // Both exteriors are isometries, so this site's singular values are
