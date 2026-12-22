@@ -1500,6 +1500,38 @@ bool ReCanonicalizeRegressionTestMPS()
             }
         }
 
+        // A Hadamard spreads the weak GHZ branch over two physical states. Losing one
+        // half barely changes the total norm but destroys the right isometry at site 1.
+        for (bool positive : {false, true})
+        {
+            Impl sim(4);
+            sim.setLimitBondDimension(2);
+            sim.setKeepNonzeroSingularValues(positive);
+            sim.ApplyGate(QC::Gates::RyGate<>(2E-20), 0);
+            for (int q = 1; q < 4; ++q)
+                sim.ApplyGate(QC::Gates::CNOTGate<>(), q, q - 1);
+            sim.ApplyGate(QC::Gates::HadamardGate<>(), 2);
+
+            const Eigen::VectorXcd before = sim.getRegisterStorage();
+            int cuts = 0;
+            sim.setCutObserver([&](const auto &) { ++cuts; });
+            const auto check = [&]() {
+                double deviation = 0.;
+                require(CheckCanonicalFormMPS(sim, 1E-12, deviation), "Weak Schmidt branch lost its right isometry");
+                const Eigen::VectorXcd after = sim.getRegisterStorage();
+                for (int index : {11, 15})
+                    require(std::abs(before[index]) > 1E-21 && std::abs(after[index] / before[index] - 1.) < 1E-12,
+                            "Canonical sweep lost a weak amplitude");
+            };
+            sim.ReCanonicalize();
+            check();
+            require(cuts == 3, "Canonical sweep did not report one cut per bond");
+            sim.setLimitBondDimension(1);
+            sim.RepairGauge();
+            check();
+            require(cuts == 3, "Gauge repair reported an extra cut");
+        }
+
         // Rank 16 exercises BDCSVD; complex amplitudes check conjugation and tensor layouts.
         for (int half : {1, 4})
         {
