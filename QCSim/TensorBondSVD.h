@@ -1,11 +1,14 @@
 #pragma once
 
+#include "ThreeSiteTensor.h"
+
 #include <Eigen/LU>
 #include <Eigen/SVD>
 #include <algorithm>
 #include <cmath>
 #include <complex>
 #include <limits>
+#include <vector>
 
 #ifdef QCSIM_USE_LAPACKE
 #include <stdexcept>
@@ -34,6 +37,82 @@ namespace QC
 {
 namespace TensorNetworks
 {
+namespace detail
+{
+// The QR step of a rectangular SVD can underflow when it squares a weak
+// column. Balance the columns only during QR, then restore their physical
+// scales on the triangular factor before computing the singular values.
+class ScaledBondQR
+{
+  public:
+    const Eigen::MatrixXcd &Reduce(const Eigen::MatrixXcd &input, double limit)
+    {
+        const bool wide = input.rows() < input.cols();
+        if (input.rows() == input.cols() ||
+            !(wide ? NeedsScaling(input.transpose(), limit) : NeedsScaling(input, limit)))
+            return input;
+
+        Eigen::MatrixXcd tall;
+        if (wide)
+            tall = input.adjoint();
+        else
+            tall = input;
+        const Eigen::Index n = tall.cols();
+        std::vector<int> powers(n);
+        for (Eigen::Index j = 0; j < n; ++j)
+        {
+            auto column = tall.col(j);
+            const double peak = std::max(column.real().cwiseAbs().maxCoeff(), column.imag().cwiseAbs().maxCoeff());
+            powers[j] = peak > 0. ? std::ilogb(peak) : 0;
+            ThreeSite::ScalePowerOfTwo(column, -powers[j]);
+        }
+        qr.compute(tall);
+        reduced = qr.matrixQR().topRows(n).template triangularView<Eigen::Upper>();
+        for (Eigen::Index j = 0; j < n; ++j)
+        {
+            auto column = reduced.col(j);
+            ThreeSite::ScalePowerOfTwo(column, powers[j]);
+        }
+        if (wide)
+            reduced.adjointInPlace();
+        return reduced;
+    }
+
+    // For wide inputs the reduction acted on the right. Lift V back into
+    // the original basis, using caller storage that outlives the factorization.
+    const Eigen::MatrixXcd &RightVectors(const Eigen::MatrixXcd &vectors, Eigen::Index cols,
+                                         Eigen::MatrixXcd &basis) const
+    {
+        if (vectors.rows() == cols)
+            return vectors;
+        basis = Eigen::MatrixXcd::Zero(cols, vectors.cols());
+        basis.topRows(vectors.rows()) = vectors;
+        basis.applyOnTheLeft(qr.householderQ());
+        return basis;
+    }
+
+  private:
+    template <class Matrix> static bool NeedsScaling(const Matrix &tall, double limit)
+    {
+        for (Eigen::Index j = 0; j < tall.cols(); ++j)
+        {
+            double peak = 0.;
+            for (Eigen::Index i = 0; i < tall.rows() && peak <= limit; ++i)
+            {
+                const auto z = tall(i, j);
+                peak = std::max({peak, std::abs(z.real()), std::abs(z.imag())});
+            }
+            if (peak > 0. && peak <= limit)
+                return true;
+        }
+        return false;
+    }
+
+    Eigen::HouseholderQR<Eigen::MatrixXcd> qr;
+    Eigen::MatrixXcd reduced;
+};
+} // namespace detail
+
 // Numerical rank limits which directions may survive. Their budget still
 // includes every singular value within the structural extent, including
 // the tail already filtered out. Match MakeTensorCut's normalization and

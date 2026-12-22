@@ -647,17 +647,15 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                 const auto previousDimensions = getBondDimensions();
                 // Repair the basis without trusting old Schmidt weights or dropping directions.
                 for (IndexType site = static_cast<IndexType>(gammas.size()) - 1; site > 0; --site)
-                    RightCanonicalizeSite(site);
+                    if (!IsSparseRightIsometry(gammas[site]))
+                        RightCanonicalizeSite(site);
 
-                // The right block is now orthonormal. Starting at bond zero makes each
-                // newly computed lambda the valid left environment of the following bond.
+                // The right block is isometric, so adjoining the next tensor would
+                // leave the nonzero singular values unchanged. Split just this site
+                // and use its new Schmidt weights at the following bond.
+                const auto purpose = applyUserCompression ? SplitPurpose::Update : SplitPurpose::Gauge;
                 for (IndexType bond = 0; bond < static_cast<IndexType>(lambdas.size()); ++bond)
-                {
-                    const MatrixClass theta = ReshapeTheta(ContractTwoQubits(bond));
-                    DecomposeAndSetGammasImpl(theta, bond, bond + 1,
-                                              applyUserCompression ? SplitPurpose::Update : SplitPurpose::Gauge,
-                                              lambdas[bond].size());
-                }
+                    AdvanceLeftSpectrum(bond, purpose);
 
                 // Truncation can stale earlier Schmidt spectra. Refresh until a pass
                 // changes no dimensions; no bond can grow, so this terminates.
@@ -782,12 +780,17 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         return result;
     }
 
+    bool WeakIncomingBond(IndexType site) const
+    {
+        return site > 0 && lambdas[site - 1].tail(1)[0] < std::sqrt(std::numeric_limits<double>::epsilon());
+    }
+
     // Projecting orthonormal rows onto the columns of V loses a positive
     // semidefinite Gram matrix. Its diagonal bounds every off-diagonal.
     // A weak incoming Schmidt value can hide this loss in the weighted norm.
     bool LostRightIsometry(IndexType site) const
     {
-        if (site == 0 || lambdas[site - 1].tail(1)[0] >= std::sqrt(std::numeric_limits<double>::epsilon()))
+        if (!WeakIncomingBond(site))
             return false;
         const auto &b = gammas[site];
         const Eigen::Map<const MatrixClass> rows(b.data(), b.dimension(0), 2 * b.dimension(2));
@@ -2610,6 +2613,26 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         return prefix;
     }
 
+    // Householder reconstruction can round a tiny entry of an already isometric
+    // tensor to zero. Disjoint row support certifies orthogonality without a Gram
+    // product. Dense sites usually fail on the second entry of the first column.
+    static bool IsSparseRightIsometry(const GammaType &gamma)
+    {
+        const Eigen::Map<const MatrixClass> rows(gamma.data(), gamma.dimension(0), 2 * gamma.dimension(2));
+        for (IndexType j = 0; j < rows.cols(); ++j)
+        {
+            bool occupied = false;
+            for (IndexType i = 0; i < rows.rows(); ++i)
+                if (rows(i, j) != std::complex<double>{})
+                {
+                    if (occupied)
+                        return false;
+                    occupied = true;
+                }
+        }
+        return (rows.rowwise().squaredNorm().array() == 1.).all();
+    }
+
     // M = B_i reshaped as (L, 2R). QR of M^dagger gives M = R^dagger Q^dagger:
     // keep Q^dagger at this site and move R^dagger left. No lambda or rank cutoff.
     void RightCanonicalizeSite(IndexType site, bool direct = false)
@@ -2812,6 +2835,22 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
                 SolverRank(jacobiSVD, input, preserveSupport, rankBound)};
     }
 
+    // Removing structurally zero directions must not lower the numerical
+    // cutoff. Test weak support in the original metric after applying it.
+    IndexType CompactRank(const MatrixClass &input, const SplitFactors &split, IndexType extent, IndexType bound) const
+    {
+        IndexType rank = split.rank;
+        const double cutoff = std::max(extent * std::numeric_limits<double>::epsilon() * split.values[0],
+                                       std::numeric_limits<double>::min());
+        if (!keepNonzeroSingularValues && rank > 0 && split.values[rank - 1] < cutoff)
+        {
+            while (rank > 0 && split.values[rank - 1] < cutoff)
+                --rank;
+            rank = SupportedRank(input, split.values, rank, bound);
+        }
+        return rank;
+    }
+
     // Measurement or routing can leave one physical slice of the right site exactly zero. The left
     // product theta * V preserves zero rows, but an SVD of the full matrix can mix roundoff into the
     // rows of V for zero columns. A later projection would then normalize this noise. Factor just the
@@ -2838,17 +2877,8 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         for (IndexType r = 0; r < R; ++r)
             expandedV.row(start + stride * r) = factors.V.row(r);
 
-        // Keep the original diagSize * epsilon * sigma_max threshold even when removing columns
-        // reduced the solver's diagonal size. Its rank already includes the absolute floor.
-        const double cutoff =
-            std::min(theta.rows(), theta.cols()) * std::numeric_limits<double>::epsilon() * factors.values[0];
-        if (!preserveSupport && !keepNonzeroSingularValues && factors.rank > 0 &&
-            factors.values[factors.rank - 1] < cutoff)
-        {
-            while (factors.rank > 0 && factors.values[factors.rank - 1] < cutoff)
-                --factors.rank;
-            factors.rank = SupportedRank(compact, factors.values, factors.rank, rankBound);
-        }
+        if (!preserveSupport)
+            factors.rank = CompactRank(compact, factors, std::min(theta.rows(), theta.cols()), rankBound);
         return {expandedV, factors.values, factors.rank};
     }
 
@@ -2960,32 +2990,82 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         bondDimensions.Update(site, rank);
     }
 
-    // Advance a diagonal left Gram across a skipped site without splitting the next bond
-    // under user limits. If diag(lambda) B = U S V*, store B V and pass V* to the next
-    // site. The new Gram is S^2. Keep the entire thin basis, including weak directions.
-    void AdvanceLeftSpectrum(IndexType site)
+    enum class SplitPurpose
+    {
+        Update,
+        Gauge,
+        Projection,
+        Transport
+    };
+
+    // If diag(lambda) B = U S V*, store B V and pass V* to the next site. When
+    // the bond dimension stays fixed V is square, so even the weakest row keeps
+    // its norm. Moving across a skipped site keeps the entire thin basis.
+    void AdvanceLeftSpectrum(IndexType site, SplitPurpose purpose = SplitPurpose::Transport)
     {
         const auto &gamma = gammas[site];
         const IndexType L = gamma.dimension(0), R = gamma.dimension(2);
         const Eigen::Map<const MatrixClass> B(gamma.data(), 2 * L, R);
         MatrixClass weighted(2 * L, R);
-        const auto &scale = lambdas[site - 1];
-        for (IndexType s = 0; s < 2; ++s)
-            weighted.middleRows(s * L, L) = scale.asDiagonal() * B.middleRows(s * L, L);
-        const auto factors = ComputeSplitSVD(weighted);
-        const auto &V = factors.V;
-        const auto &values = factors.values;
-        const IndexType kept = values.size();
+        if (site == 0)
+            weighted = B;
+        else
+        {
+            const auto &scale = lambdas[site - 1];
+            for (IndexType s = 0; s < 2; ++s)
+                weighted.middleRows(s * L, L) = scale.asDiagonal() * B.middleRows(s * L, L);
+        }
         const auto &next = gammas[site + 1];
         const IndexType nextR = next.dimension(2);
+        const bool update = purpose == SplitPurpose::Update;
+        const bool transport = purpose == SplitPurpose::Transport;
+        detail::ScaledBondQR qr;
+        MatrixClass rightBasis;
+        const auto split = ComputeSplitSVD(qr.Reduce(weighted, std::sqrt(std::numeric_limits<double>::min())), true);
+        const auto &values = split.values;
+        const auto &vectors = qr.RightVectors(split.V, R, rightBasis);
+        const IndexType rank =
+            update ? CompactRank(weighted, split, std::min(2 * L, 2 * nextR), SupportBound(true, R)) : split.rank;
+        const IndexType kept = transport ? values.size() : KeptBondDimension(values, rank, update, R);
+        const auto V = vectors.leftCols(kept);
+        LambdaType newLambda = values.head(kept);
+        const double norm = transport ? 1. : newLambda.stableNorm();
+        if (!(norm > 0.) || !std::isfinite(norm))
+            throw std::domain_error("MPS split has no finite nonzero norm");
+        if (norm != 1.)
+            newLambda /= norm;
         GammaType left(L, 2, kept), right(kept, 2, nextR);
-        Eigen::Map<MatrixClass>(left.data(), 2 * L, kept).noalias() = B * V;
+        Eigen::Map<MatrixClass> leftB(left.data(), 2 * L, kept);
+        leftB.noalias() = B * V;
+        if (norm != 1.)
+            leftB /= norm;
         Eigen::Map<MatrixClass>(right.data(), kept, 2 * nextR).noalias() =
             V.adjoint() * Eigen::Map<const MatrixClass>(next.data(), R, 2 * nextR);
         gammas[site] = std::move(left);
         gammas[site + 1] = std::move(right);
-        lambdas[site] = values;
+        lambdas[site] = std::move(newLambda);
         bondDimensions.Update(site, kept);
+        if (!transport)
+            canonicalBond = site;
+        if (update)
+        {
+            if (kept < rank)
+            {
+                canonicalFormExact = false;
+                schmidtValuesDiscarded = true;
+            }
+            if (cutObserver)
+            {
+                // The observer sees the physical two-site cut. Its spectrum may
+                // include zeros beyond the thin basis, except for an absent slice.
+                auto cut = MakeTensorCut(site, 2 * L, 2 * nextR, values, rank, kept);
+                if (kept == values.size() && kept < std::min(2 * L, 2 * nextR) &&
+                    (kept < nextR || (!EmptyPhysicalSlice(Slice(gammas[site + 1], 0)) &&
+                                      !EmptyPhysicalSlice(Slice(gammas[site + 1], 1)))))
+                    cut.gap = values[kept - 1] / values[0];
+                ReportTensorCut(cutObserver, cut);
+            }
+        }
     }
 
     // At the last split, with an isometry to its left, B already has orthogonal
@@ -4574,7 +4654,7 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
             MatrixClass factors[3];
             if ((placement && (ClassifyScalarAction(m) != ScalarAction::Other || detail::DropSpectator(m, 0, nullptr) ||
                                detail::DropSpectator(m, 1, nullptr) || detail::ExactLocalProduct(m, factors))) ||
-                (first && lambdas[first - 1].tail(1)[0] < std::sqrt(std::numeric_limits<double>::epsilon())))
+                WeakIncomingBond(first))
                 break;
             if (std::abs(a - b) != 1 || std::any_of(pairs.begin(), pairs.begin() + count,
                                                     [&](const Pair &p) { return std::abs(p.first - first) < 2; }))
@@ -4641,17 +4721,9 @@ class MPSSimulatorImpl : public MPSSimulatorBase,
         return weighted;
     }
 
-    enum class SplitPurpose
-    {
-        Update,
-        Gauge,
-        Projection
-    };
-
     // SVD the (already built) theta matrix and write back the two new B tensors and the lambda
-    // in between. Shared by two-qubit gates, Trim, and ReCanonicalize. User-requested
-    // cuts are applied only to updates. ReCanonicalize disables them during its
-    // final gauge refresh (except relative-cutoff cleanup).
+    // in between. Shared by two-qubit gates, Trim and local repairs. User-requested
+    // cuts are applied only to updates.
     //
     // This is Hastings' method: theta = B1 B2 (with the gate applied) does not contain the left lambda.
     // The SVD is done on lambda_left * theta = U S V^dagger, which is the two site tensor in the Schmidt basis of the
