@@ -96,6 +96,24 @@
     <Filter Include="Header Files\Simulators\MPO">
       <UniqueIdentifier>{de92a100-2af0-41b2-ba94-93677f93c1ba}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Header Files\Simulators\Statevector">
+      <UniqueIdentifier>{afea850e-127e-41d0-92e9-828ae7d09e8b}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Header Files\Simulators\DensityMatrix">
+      <UniqueIdentifier>{dccbcf4a-a0a5-4b98-9324-58fb137922ff}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Header Files\Simulators\Stabilizers">
+      <UniqueIdentifier>{7fe312e1-614a-4b4c-8567-2058eaaacf8e}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Header Files\Simulators\Frame">
+      <UniqueIdentifier>{33ace058-191b-4e68-bf5a-7f528ad77741}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Header Files\Simulators\Pauli">
+      <UniqueIdentifier>{ee88240a-6ecc-4d28-a11c-42efeb27a173}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Header Files\Simulators\PathIntegral">
+      <UniqueIdentifier>{c2d95e07-b783-46e5-bb69-ebcb2433f7bf}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="QCSim\BernsteinVazirani.h">
@@ -248,45 +266,6 @@
     <ClInclude Include="QCSim\BitOps.h">
       <Filter>Header Files\Simulators</Filter>
     </ClInclude>
-    <ClInclude Include="QCSim\Clifford.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\CliffordProbability.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\CliffordTableau.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\DenseGateBatch.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\DensityMatrix.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\ExtendedStabilizer.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\Frame.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\CompiledKraus.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\FrameKraus.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\KrausDraw.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\GateStructure.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\LocalPauli.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\LocalPauliSum.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
     <ClInclude Include="QCSim\MPSCompressionTests.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -305,50 +284,8 @@
     <ClInclude Include="QCSim\MPSThreeSiteAuditTests.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="QCSim\PathIntegral.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
     <ClInclude Include="QCSim\PathStructuredRegressionTests.h">
       <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\PathIntegralGate.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\PathIntegralStorage.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\PauliPropagationEngine.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\PauliPropagator.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\PauliPropOper.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\PauliPropTypes.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\PauliString.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\PauliStringXZ.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\PauliStringXZCoeff.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\PauliTransfer.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\QubitRegister.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\QubitRegisterCalculator.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\StabilizerState.h">
-      <Filter>Header Files\Simulators</Filter>
     </ClInclude>
     <ClInclude Include="QCSim\SingleThreaded.h">
       <Filter>Header Files\Simulators</Filter>
@@ -392,17 +329,8 @@
     <ClInclude Include="QCSim\PauliLightconeRegressionTests.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="QCSim\PathIntegralExpectation.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
     <ClInclude Include="QCSim\GateCoverageRegressionTests.h">
       <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\GateAngles.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\UnitaryGate.h">
-      <Filter>Header Files\Simulators</Filter>
     </ClInclude>
     <ClInclude Include="QCSim\AppliedUnitaryRegressionTests.h">
       <Filter>Header Files</Filter>
@@ -410,14 +338,8 @@
     <ClInclude Include="QCSim\ExtendedUnitaryRegressionTests.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="QCSim\LocalCliffordRecognition.h">
-      <Filter>Header Files\Simulators</Filter>
-    </ClInclude>
     <ClInclude Include="QCSim\PauliGatePrecisionRegressionTests.h">
       <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="QCSim\LocalGateExtensions.h">
-      <Filter>Header Files\Simulators</Filter>
     </ClInclude>
     <ClInclude Include="QCSim\StructuredGateRegressionTests.h">
       <Filter>Header Files</Filter>
@@ -493,6 +415,102 @@
     </ClInclude>
     <ClInclude Include="QCSim\TensorFactors.h">
       <Filter>Header Files\Simulators\MPSMPOCommon</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\GateAngles.h">
+      <Filter>Header Files\Simulators\Operators</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\GateStructure.h">
+      <Filter>Header Files\Simulators\Operators</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\QubitRegister.h">
+      <Filter>Header Files\Simulators\Statevector</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\QubitRegisterCalculator.h">
+      <Filter>Header Files\Simulators\Statevector</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\CompiledKraus.h">
+      <Filter>Header Files\Simulators\Operators</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\KrausDraw.h">
+      <Filter>Header Files\Simulators\Operators</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\DenseGateBatch.h">
+      <Filter>Header Files\Simulators\Operators</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\DensityMatrix.h">
+      <Filter>Header Files\Simulators\DensityMatrix</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\UnitaryGate.h">
+      <Filter>Header Files\Simulators\Operators</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\LocalCliffordRecognition.h">
+      <Filter>Header Files\Simulators\Operators</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\Clifford.h">
+      <Filter>Header Files\Simulators\Stabilizers</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\StabilizerState.h">
+      <Filter>Header Files\Simulators\Stabilizers</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\CliffordTableau.h">
+      <Filter>Header Files\Simulators\Stabilizers</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\CliffordProbability.h">
+      <Filter>Header Files\Simulators\Stabilizers</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\FrameKraus.h">
+      <Filter>Header Files\Simulators\Frame</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\Frame.h">
+      <Filter>Header Files\Simulators\Frame</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\ExtendedStabilizer.h">
+      <Filter>Header Files\Simulators\Frame</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\LocalPauli.h">
+      <Filter>Header Files\Simulators\Frame</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\LocalPauliSum.h">
+      <Filter>Header Files\Simulators\Frame</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\PauliPropagator.h">
+      <Filter>Header Files\Simulators\Pauli</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\PauliPropagationEngine.h">
+      <Filter>Header Files\Simulators\Pauli</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\PauliPropOper.h">
+      <Filter>Header Files\Simulators\Pauli</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\PauliPropTypes.h">
+      <Filter>Header Files\Simulators\Pauli</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\PauliStringXZ.h">
+      <Filter>Header Files\Simulators\Pauli</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\PauliStringXZCoeff.h">
+      <Filter>Header Files\Simulators\Pauli</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\PauliTransfer.h">
+      <Filter>Header Files\Simulators\Pauli</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\LocalGateExtensions.h">
+      <Filter>Header Files\Simulators\Frame</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\PauliString.h">
+      <Filter>Header Files\Simulators\Operators</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\PathIntegral.h">
+      <Filter>Header Files\Simulators\PathIntegral</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\PathIntegralExpectation.h">
+      <Filter>Header Files\Simulators\PathIntegral</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\PathIntegralGate.h">
+      <Filter>Header Files\Simulators\PathIntegral</Filter>
+    </ClInclude>
+    <ClInclude Include="QCSim\PathIntegralStorage.h">
+      <Filter>Header Files\Simulators\PathIntegral</Filter>
     </ClInclude>
   </ItemGroup>
 </Project>
